@@ -18,6 +18,9 @@ public struct AppData: Codable, Sendable {
     /// Built-in game types already introduced to this library. Missing means
     /// the snapshot predates catalog tracking, not that no games were seen.
     public var knownBuiltInGameTypes: [String]?
+    /// User-facing rail order, keyed by stable GameType raw values rather than
+    /// installed-game IDs. Empty preserves the catalog order for older data.
+    nonisolated public var gameRailOrder: [String]
     public var backgroundModes: [String: String]
     public var customImagePaths: [String: String]
     public var performanceOptions: [String: [PerformanceOptionDTO]]
@@ -33,8 +36,11 @@ public struct AppData: Codable, Sendable {
     /// Authoritative record for the single managed runtime. A nil value means
     /// setup has not committed a runtime pair yet.
     public var managedWineRuntime: ManagedWineRuntimeRecord?
-    /// Authoritative record for the single prefix shared by all supported games.
+    /// Legacy shared prefix retained as a migration seed for isolated games.
     public var sharedWinePrefix: SharedWinePrefixRecord?
+    /// Launch ownership recorded with the launching state, so restart recovery
+    /// distinguishes isolated sessions from older shared-prefix sessions.
+    public var wineLaunchScopes: [String: String]
     /// 影响游戏运行的应用级设置（Metal HUD、帧率解锁、Retina、左 Command）。
     public var gameEnvironmentSettings: GameEnvironmentSettings
 
@@ -42,6 +48,7 @@ public struct AppData: Codable, Sendable {
         schemaVersion: Int = AppData.currentSchemaVersion,
         games: [Game] = [],
         knownBuiltInGameTypes: [String]? = nil,
+        gameRailOrder: [String] = [],
         backgroundModes: [String: String] = [:],
         customImagePaths: [String: String] = [:],
         performanceOptions: [String: [PerformanceOptionDTO]] = [:],
@@ -55,11 +62,13 @@ public struct AppData: Codable, Sendable {
         recoveryRecords: [RecoveryRecord] = [],
         managedWineRuntime: ManagedWineRuntimeRecord? = nil,
         sharedWinePrefix: SharedWinePrefixRecord? = nil,
+        wineLaunchScopes: [String: String] = [:],
         gameEnvironmentSettings: GameEnvironmentSettings = GameEnvironmentSettings()
     ) {
         self.schemaVersion = schemaVersion
         self.games = games
         self.knownBuiltInGameTypes = knownBuiltInGameTypes
+        self.gameRailOrder = gameRailOrder
         self.backgroundModes = backgroundModes
         self.customImagePaths = customImagePaths
         self.performanceOptions = performanceOptions
@@ -73,6 +82,7 @@ public struct AppData: Codable, Sendable {
         self.recoveryRecords = recoveryRecords
         self.managedWineRuntime = managedWineRuntime
         self.sharedWinePrefix = sharedWinePrefix
+        self.wineLaunchScopes = wineLaunchScopes
         self.gameEnvironmentSettings = gameEnvironmentSettings
     }
 
@@ -89,6 +99,7 @@ public struct AppData: Codable, Sendable {
         self.schemaVersion = version
         self.games = try container.decodeIfPresent([Game].self, forKey: .games) ?? []
         self.knownBuiltInGameTypes = try container.decodeIfPresent([String].self, forKey: .knownBuiltInGameTypes)
+        self.gameRailOrder = try container.decodeIfPresent([String].self, forKey: .gameRailOrder) ?? []
         self.backgroundModes = try container.decodeIfPresent([String: String].self, forKey: .backgroundModes) ?? [:]
         self.customImagePaths = try container.decodeIfPresent([String: String].self, forKey: .customImagePaths) ?? [:]
         self.performanceOptions = try container.decodeIfPresent([String: [PerformanceOptionDTO]].self, forKey: .performanceOptions) ?? [:]
@@ -102,6 +113,7 @@ public struct AppData: Codable, Sendable {
         self.recoveryRecords = try container.decodeIfPresent([RecoveryRecord].self, forKey: .recoveryRecords) ?? []
         self.managedWineRuntime = try container.decodeIfPresent(ManagedWineRuntimeRecord.self, forKey: .managedWineRuntime)
         self.sharedWinePrefix = try container.decodeIfPresent(SharedWinePrefixRecord.self, forKey: .sharedWinePrefix)
+        self.wineLaunchScopes = try container.decodeIfPresent([String: String].self, forKey: .wineLaunchScopes) ?? [:]
         self.gameEnvironmentSettings = try container.decodeIfPresent(GameEnvironmentSettings.self, forKey: .gameEnvironmentSettings) ?? GameEnvironmentSettings()
     }
 
@@ -110,6 +122,7 @@ public struct AppData: Codable, Sendable {
         try container.encode(schemaVersion, forKey: .schemaVersion)
         try container.encode(games, forKey: .games)
         try container.encodeIfPresent(knownBuiltInGameTypes, forKey: .knownBuiltInGameTypes)
+        try container.encode(gameRailOrder, forKey: .gameRailOrder)
         try container.encode(backgroundModes, forKey: .backgroundModes)
         try container.encode(customImagePaths, forKey: .customImagePaths)
         try container.encode(performanceOptions, forKey: .performanceOptions)
@@ -120,6 +133,7 @@ public struct AppData: Codable, Sendable {
         try container.encode(recoveryRecords, forKey: .recoveryRecords)
         try container.encodeIfPresent(managedWineRuntime, forKey: .managedWineRuntime)
         try container.encodeIfPresent(sharedWinePrefix, forKey: .sharedWinePrefix)
+        try container.encode(wineLaunchScopes, forKey: .wineLaunchScopes)
         try container.encode(gameEnvironmentSettings, forKey: .gameEnvironmentSettings)
     }
 
@@ -127,6 +141,7 @@ public struct AppData: Codable, Sendable {
         case schemaVersion
         case games
         case knownBuiltInGameTypes
+        case gameRailOrder
         case backgroundModes
         case customImagePaths
         case performanceOptions
@@ -137,7 +152,7 @@ public struct AppData: Codable, Sendable {
         case perGameSettings
         case lastCachedBackgroundIds
         case taskHistory, recoveryRecords
-        case managedWineRuntime, sharedWinePrefix
+        case managedWineRuntime, sharedWinePrefix, wineLaunchScopes
         case gameEnvironmentSettings
     }
 }
@@ -151,6 +166,7 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
     public var compatibilityCapabilityStatus: [String: String]
     public var lastFailure: String?
     public var lsfg: LSFGSettings
+    public var graphicsBackend: GraphicsBackend
 
     public init(
         gameID: String,
@@ -158,7 +174,8 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         wineVersionOverride: String? = nil,
         compatibilityCapabilityStatus: [String: String] = [:],
         lastFailure: String? = nil,
-        lsfg: LSFGSettings = LSFGSettings()
+        lsfg: LSFGSettings = LSFGSettings(),
+        graphicsBackend: GraphicsBackend = .defaultBackend
     ) {
         self.gameID = gameID
         self.metadataDisplayEnabled = metadataDisplayEnabled
@@ -166,6 +183,7 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         self.compatibilityCapabilityStatus = compatibilityCapabilityStatus
         self.lastFailure = lastFailure
         self.lsfg = lsfg
+        self.graphicsBackend = graphicsBackend
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -175,6 +193,7 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         case compatibilityCapabilityStatus
         case lastFailure
         case lsfg
+        case graphicsBackend
     }
 
     public init(from decoder: any Decoder) throws {
@@ -185,6 +204,7 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         self.compatibilityCapabilityStatus = try container.decodeIfPresent([String: String].self, forKey: .compatibilityCapabilityStatus) ?? [:]
         self.lastFailure = try container.decodeIfPresent(String.self, forKey: .lastFailure)
         self.lsfg = try container.decodeIfPresent(LSFGSettings.self, forKey: .lsfg) ?? LSFGSettings()
+        self.graphicsBackend = try container.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .defaultBackend
     }
 
     /// The old override remains decodable for schema migration, but never
@@ -196,6 +216,7 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         try container.encode(compatibilityCapabilityStatus, forKey: .compatibilityCapabilityStatus)
         try container.encodeIfPresent(lastFailure, forKey: .lastFailure)
         try container.encode(lsfg, forKey: .lsfg)
+        try container.encode(graphicsBackend, forKey: .graphicsBackend)
     }
 }
 

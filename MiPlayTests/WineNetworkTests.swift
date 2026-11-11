@@ -3,6 +3,7 @@ import XCTest
 import Observation
 import CryptoKit
 import Darwin
+import AppKit
 @testable import MiPlay
 
 private final class SophonResumeProgressEvidence: @unchecked Sendable {
@@ -474,6 +475,107 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertFalse(updateRequests.contains("chunk-"), "The released build must reuse verified pre-download chunks")
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("YuanShen.exe")), files["YuanShen.exe"])
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("resource.bin")), files["resource.bin"])
+    }
+
+    func testSophonCommittedUpdateCleansLegacyAndSameReleasePredownloadContextsOnly() async throws {
+        for scenario in ["clean", "unknown", "invalid-marker"] {
+            let base = try makeTemporaryDirectory().resolvingSymlinksInPath()
+            defer { try? FileManager.default.removeItem(at: base) }
+            let destination = base.appendingPathComponent("game", isDirectory: true)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+            _ = try seedSophonMainlandInstallation(at: destination)
+            let files = ["YuanShen.exe": Data("updated executable".utf8), "resource.bin": Data("release data".utf8)]
+            let preSession = try makeSophonInstallerSession(files: files, branchVersion: "1.0.0", preDownloadVersion: "9.9.0")
+            defer { preSession.invalidateAndCancel() }
+            let pre = SophonInstaller(session: preSession)
+            _ = try await pre.preDownload(game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") { _ in }
+            let cacheDestination = try await pre.canonicalDestination(destination)
+            let cacheRoot = destination.appendingPathComponent(SophonInstaller.resumeDirectoryName)
+            let contexts = cacheRoot.appendingPathComponent("contexts")
+            let context = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: contexts, includingPropertiesForKeys: nil).first)
+            let marker = context.appendingPathComponent("context.json")
+            var markerJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: marker)) as? [String: Any])
+            let identity = try XCTUnwrap(markerJSON["installIdentity"] as? String)
+            let sourceIdentity = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(identity.utf8)) as? [String: Any])
+            func extraCache(target: String, manifest: String) throws -> (SophonResumeCache, URL) {
+                var value = sourceIdentity
+                value["targetVersion"] = target; value["manifests"] = [manifest]
+                let raw = String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), as: UTF8.self)
+                let cache = try SophonResumeCache.open(destination: cacheDestination, game: .genshinImpact,
+                                                       identity: raw, filePaths: ["unused.bin"])
+                let data = try cache.locations(for: "unused.bin").data
+                try Data("preloaded, not needed by the final plan".utf8).write(to: data)
+                return (cache, data)
+            }
+            let (sameRelease, _) = try extraCache(target: "9.9.0", manifest: "older-official-manifest")
+            let (future, futureFile) = try extraCache(target: "10.0.0", manifest: "next-release-manifest")
+            let patches = context.appendingPathComponent("patches")
+            try FileManager.default.createDirectory(at: patches, withIntermediateDirectories: false)
+            let payload = Data("unused predownload patch segment".utf8)
+            let key = String(repeating: "a", count: 64)
+            let segment = patches.appendingPathComponent(key + "-0.part")
+            try (Data(SHA256.hash(data: payload)) + payload).write(to: segment)
+            try Data().write(to: patches.appendingPathComponent(key + ".lock"))
+            let unknown = patches.appendingPathComponent("user-note.txt")
+            let external = base.appendingPathComponent("external.txt")
+            try Data("outside cache".utf8).write(to: external)
+            if scenario == "unknown" {
+                try Data("keep".utf8).write(to: unknown)
+                try FileManager.default.createSymbolicLink(at: patches.appendingPathComponent("linked.txt"), withDestinationURL: external)
+            }
+            let updateSession = try makeSophonInstallerSession(files: files)
+            defer { updateSession.invalidateAndCancel() }
+            let update = SophonInstaller(session: updateSession)
+            _ = try await update.run(game: .genshinImpact, destination: destination, mode: .update) { _ in }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: segment.path), "Unused predownload data stays until registration/finalization")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sameRelease.context.path))
+            let pendingBeforeFinalization = await update.hasPendingTransaction(destination: destination)
+            XCTAssertTrue(pendingBeforeFinalization)
+            // Simulate an old already-committed journal with a hash-only cache
+            // marker. Its exact identity is still available in that journal.
+            markerJSON.removeValue(forKey: "installIdentity")
+            try (scenario == "invalid-marker" ? Data("invalid".utf8) : JSONSerialization.data(withJSONObject: markerJSON))
+                .write(to: marker, options: .atomic)
+            let warnings = try await update.finalizeCommittedUpdate(destination: destination, game: .genshinImpact)
+            let pendingAfterFinalization = await update.hasPendingTransaction(destination: destination)
+            XCTAssertFalse(pendingAfterFinalization, "Cache cleanup cannot undo a committed update")
+            XCTAssertTrue(try String(contentsOf: destination.appendingPathComponent("config.ini"), encoding: .utf8).contains("game_version=9.9.0"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: sameRelease.context.path))
+            XCTAssertEqual(try Data(contentsOf: futureFile), Data("preloaded, not needed by the final plan".utf8))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: future.context.path))
+            XCTAssertEqual(try Data(contentsOf: external), Data("outside cache".utf8))
+            if scenario == "clean" {
+                XCTAssertTrue(warnings.isEmpty)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: context.path))
+            } else {
+                XCTAssertFalse(warnings.isEmpty)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: context.path))
+                if scenario == "unknown" {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: segment.path))
+                    XCTAssertEqual(try Data(contentsOf: unknown), Data("keep".utf8))
+                } else {
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: segment.path), "An unreadable ownership marker must be preserved")
+                }
+            }
+        }
+    }
+
+    func testSophonResumeContextUpgradesLegacyIdentityWithoutInvalidatingDownloads() throws {
+        let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: destination) }
+        let identity = #"{"game":"GenshinImpact","region":"cn","mode":"update","targetVersion":"9.9.0"}"#
+        let cache = try SophonResumeCache.open(destination: destination, game: .genshinImpact, identity: identity, filePaths: ["file.bin"])
+        let data = try cache.locations(for: "file.bin").data
+        try Data("resume me".utf8).write(to: data)
+        let marker = cache.context.appendingPathComponent("context.json")
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: marker)) as? [String: Any])
+        json.removeValue(forKey: "installIdentity")
+        try JSONSerialization.data(withJSONObject: json).write(to: marker)
+        let reopened = try SophonResumeCache.open(destination: destination, game: .genshinImpact, identity: identity, filePaths: ["file.bin"])
+        XCTAssertEqual(reopened.context, cache.context)
+        XCTAssertEqual(try Data(contentsOf: data), Data("resume me".utf8))
+        let upgraded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: marker)) as? [String: Any])
+        XCTAssertEqual(upgraded["installIdentity"] as? String, identity)
     }
 
     func testSophonPreDownloadRejectsChangedVersionBeforeCreatingCache() async throws {
@@ -2389,7 +2491,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         let genshinOther = await cache.cachedFileURL(forKey: "background.webp", inDirectory: "\(genshin)/other")
         let starRailOther = await cache.cachedFileURL(forKey: "background.webp", inDirectory: "\(starRail)/other")
         XCTAssertFalse(FileManager.default.fileExists(atPath: genshinOther.path))
-        XCTAssertEqual(try Data(contentsOf: starRailOther), Data("media fixture".utf8))
+        XCTAssertEqual(try Data(contentsOf: starRailOther), Self.backgroundWebPFixture)
         let genshinGroups = try await cache.groupDirectoryNames(forGameId: genshin)
         let starRailGroups = try await cache.groupDirectoryNames(forGameId: starRail)
         XCTAssertFalse(genshinGroups.contains("outdated"), "Disabled retention prunes this game's old group")
@@ -2405,7 +2507,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         defaults.set(true, forKey: genshinKey)
         service.retentionSettingDidChange(forGameID: genshin)
         await service.waitForRetainedBackgrounds(for: genshin)
-        XCTAssertEqual(try Data(contentsOf: genshinOther), Data("media fixture".utf8),
+        XCTAssertEqual(try Data(contentsOf: genshinOther), Self.backgroundWebPFixture,
                        "Enabling one game should fill already fetched groups without reloading the foreground")
 
         defaults.set(false, forKey: BackgroundMediaService.retainOutdatedBackgroundsKey)
@@ -2544,7 +2646,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             ] {
                 for file in files {
                     let cached = await cache.cachedFileURL(forKey: file, inDirectory: "\(gameID)/\(group)")
-                    XCTAssertEqual(try Data(contentsOf: cached), Data("media fixture".utf8),
+                    XCTAssertEqual(try Data(contentsOf: cached), file.hasSuffix(".webp") ? Self.backgroundWebPFixture : Data("media fixture".utf8),
                                    "Missing API asset \(group)/\(file) in \(mode) mode")
                 }
             }
@@ -2672,7 +2774,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         defaults.set(true, forKey: BackgroundMediaService.retainOutdatedBackgroundsKey)
         settings.backgroundRetentionSettingDidChange()
         await service.waitForRetainedBackgrounds(for: gameID)
-        XCTAssertEqual(try Data(contentsOf: still), Data("media fixture".utf8))
+        XCTAssertEqual(try Data(contentsOf: still), Self.backgroundWebPFixture)
         guard case .ready(let path, let isVideo) = service.getMediaState(for: gameID) else {
             return XCTFail("The previously selected background must stay visible")
         }
@@ -2766,7 +2868,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertEqual(try Data(contentsOf: refreshed), Data("new media fixture".utf8))
         let archive = await cache.cacheMetadataURL(forGameId: gameID, filename: ".archive")
         let archived = FileManager.default.enumerator(at: archive, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
-        XCTAssertTrue(archived.contains { $0.lastPathComponent == "background.webp" && (try? Data(contentsOf: $0)) == Data("media fixture".utf8) },
+        XCTAssertTrue(archived.contains { $0.lastPathComponent == "background.webp" && (try? Data(contentsOf: $0)) == Self.backgroundWebPFixture },
                       "The prior raw resource must remain archived after its URL changes")
         guard case .ready(let path, let isVideo) = service.getMediaState(for: gameID) else {
             return XCTFail("The selected background must remain available")
@@ -2805,7 +2907,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertEqual(try Data(contentsOf: stillPNG), Data("background fixture".utf8),
                        "Adding optional icon metadata must not archive an otherwise unchanged legacy group")
         let icon = await cache.cachedFileURL(forKey: "icon.webp", inDirectory: "\(gameID)/bg-still")
-        XCTAssertEqual(try Data(contentsOf: icon), Data("media fixture".utf8))
+        XCTAssertEqual(try Data(contentsOf: icon), Self.backgroundWebPFixture)
 
         let newMetadata = richBackgroundResponse(iconURL: "https://example.com/still-icon-v2.webp")
         MockURLProtocol.configure { request in
@@ -2818,7 +2920,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertEqual(try Data(contentsOf: icon), Data("updated icon fixture".utf8))
         let archive = await cache.cacheMetadataURL(forGameId: gameID, filename: ".archive")
         let archived = FileManager.default.enumerator(at: archive, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
-        XCTAssertTrue(archived.contains { $0.lastPathComponent == "icon.webp" && (try? Data(contentsOf: $0)) == Data("media fixture".utf8) },
+        XCTAssertTrue(archived.contains { $0.lastPathComponent == "icon.webp" && (try? Data(contentsOf: $0)) == Self.backgroundWebPFixture },
                       "Changing only the icon URL must preserve the previous icon in history")
     }
 
@@ -2989,7 +3091,8 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         MockURLProtocol.configure { request in
             switch request.url?.lastPathComponent {
             case "getAllGameBasicInfo": return .init(data: response)
-            case "bg-video.webp", "bg-video.webm": return .init(data: Data("media fixture".utf8))
+            case "bg-video.webp": return .init(data: Self.backgroundWebPFixture)
+            case "bg-video.webm": return .init(data: Data("media fixture".utf8))
             default: return .init(data: Data(), statusCode: 404)
             }
         }
@@ -3013,8 +3116,8 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertTrue(path.hasSuffix("/bg-video/video.mp4"))
         XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "stub-transcode")
         let stillPath = try XCTUnwrap(service.getBackgroundStillImagePath(for: gameID))
-        XCTAssertTrue(stillPath.hasSuffix("/bg-video/background.png"))
-        XCTAssertEqual(try String(contentsOfFile: stillPath, encoding: .utf8), "stub-transcode")
+        XCTAssertTrue(stillPath.hasSuffix("/bg-video/background.webp"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: stillPath)), Self.backgroundWebPFixture)
     }
 
     func testBackgroundCachePrunesRemovedGroupsWhenRetentionDisabled() async throws {
@@ -3254,8 +3357,8 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             return XCTFail("Expected updated resources to be loaded instead of reusing the archived files")
         }
         XCTAssertFalse(isVideo)
-        XCTAssertTrue(path.hasSuffix("/bg-1/background.png"))
-        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "stub-transcode")
+        XCTAssertTrue(path.hasSuffix("/bg-1/background.webp"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), Self.backgroundWebPFixture)
         let currentIdentity = await service.loadGroupFingerprint(for: gameID, backgroundId: "bg-1")
         XCTAssertEqual(currentIdentity?.backgroundIdentity, newResource)
         let groups = try await cache.groupDirectoryNames(forGameId: gameID)
@@ -3309,8 +3412,8 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         guard case .ready(let path, _) = returning.getMediaState(for: gameID) else {
             return XCTFail("Expected the returning group to load its updated resource")
         }
-        XCTAssertTrue(path.hasSuffix("/bg-returning/background.png"))
-        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "stub-transcode")
+        XCTAssertTrue(path.hasSuffix("/bg-returning/background.webp"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), Self.backgroundWebPFixture)
     }
 
     func testDisablingBackgroundRetentionPersistsAndPrunesUnchangedCollection() async throws {
@@ -3551,6 +3654,166 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertTrue(accepted)
     }
 
+    func testOfficialWebPBackgroundAndTransparentThemeDisplayWithoutFFmpeg() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appendingPathComponent("Support", isDirectory: true)
+        let cache = MediaCacheManager(baseURL: support)
+        let gameID = GameType.genshinImpact.rawValue
+        let store = PersistenceStore(baseURL: root.appendingPathComponent("State", isDirectory: true))
+        try await store.writeAppData(AppData(backgroundModes: [gameID: BackgroundMediaService.BackgroundMode.static.rawValue]))
+        let service = try makeBackgroundService(
+            cacheBase: support, store: store,
+            network: makeBackgroundDownloadNetwork(metadata: directWebPResponse()),
+            ffmpegPath: root.appendingPathComponent("missing-ffmpeg").path,
+            userDefaults: makeBackgroundDefaults(retainOutdated: false)
+        )
+        await service.loadSettings()
+        await service.loadMedia(for: gameID)
+
+        guard case .ready(let background, false) = service.getMediaState(for: gameID) else {
+            return XCTFail("Official still images must load without an FFmpeg installation")
+        }
+        let theme = try XCTUnwrap(service.getThemeImagePath(for: gameID))
+        XCTAssertTrue(background.hasSuffix("/bg-direct/background.webp"))
+        XCTAssertTrue(theme.hasSuffix("/bg-direct/theme.webp"))
+        for path in [background, theme] {
+            let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+            XCTAssertEqual(bytes, Self.backgroundWebPFixture, "Presentation must preserve original response bytes")
+            let nativeImage = try XCTUnwrap(NSImage(data: bytes))
+            var rect = CGRect(origin: .zero, size: nativeImage.size)
+            let decoded = try XCTUnwrap(nativeImage.cgImage(forProposedRect: &rect, context: nil, hints: nil))
+            let bitmap = NSBitmapImageRep(cgImage: decoded)
+            XCTAssertEqual(decoded.width, 2)
+            XCTAssertEqual(decoded.height, 2)
+            XCTAssertTrue(bitmap.hasAlpha)
+            XCTAssertLessThan(try XCTUnwrap(bitmap.colorAt(x: 0, y: 0)).alphaComponent, 1,
+                              "The theme's transparency must survive direct decoding")
+        }
+        for file in ["background.png", "theme.png"] {
+            let png = await cache.cachedFileURL(forKey: file, inDirectory: "\(gameID)/bg-direct")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: png.path), "Direct presentation must not create a converted duplicate")
+        }
+    }
+
+    func testWebPPresentationPrefersOriginalAndReusesLegacyPNG() async throws {
+        for includeWebP in [false, true] {
+            let root = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let cache = MediaCacheManager(baseURL: root)
+            let gameID = GameType.genshinImpact.rawValue
+            try await seedBackgroundCache(cache: cache, gameID: gameID, groupID: "bg-direct")
+            let oldTheme = await cache.cachedFileURL(forKey: "theme.png", inDirectory: "\(gameID)/bg-direct")
+            try Data("legacy theme".utf8).write(to: oldTheme)
+            if includeWebP {
+                for file in ["background.webp", "theme.webp"] {
+                    let url = await cache.cachedFileURL(forKey: file, inDirectory: "\(gameID)/bg-direct")
+                    try Self.backgroundWebPFixture.write(to: url)
+                }
+            }
+            let metadata = directWebPResponse()
+            MockURLProtocol.configure { request in
+                .init(data: request.url?.lastPathComponent == "getAllGameBasicInfo" ? metadata : Data(),
+                      statusCode: request.url?.lastPathComponent == "getAllGameBasicInfo" ? 200 : 503)
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [MockURLProtocol.self]
+            let store = PersistenceStore(baseURL: root.appendingPathComponent("State", isDirectory: true))
+            try await store.writeAppData(AppData(backgroundModes: [gameID: BackgroundMediaService.BackgroundMode.static.rawValue]))
+            let service = try makeBackgroundService(
+                cacheBase: root, store: store,
+                network: NetworkDownloadProvider(session: URLSession(configuration: configuration)),
+                ffmpegPath: root.appendingPathComponent("missing-ffmpeg").path
+            )
+            await service.loadSettings()
+            await service.loadMedia(for: gameID)
+            guard case .ready(let path, false) = service.getMediaState(for: gameID) else {
+                return XCTFail("A usable cached image should not depend on downloading or transcoding")
+            }
+            let ext = includeWebP ? "webp" : "png"
+            XCTAssertTrue(path.hasSuffix("/bg-direct/background.\(ext)"))
+            XCTAssertTrue(service.getThemeImagePath(for: gameID)?.hasSuffix("/bg-direct/theme.\(ext)") == true)
+            XCTAssertEqual(try Data(contentsOf: oldTheme), Data("legacy theme".utf8))
+        }
+    }
+
+    func testCorruptWebPIsRejectedAndFallsBackToLegacyPNG() async throws {
+        for includePNG in [false, true] {
+            let root = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let gameID = GameType.genshinImpact.rawValue
+            let cache = MediaCacheManager(baseURL: root)
+            if includePNG { try await seedBackgroundCache(cache: cache, gameID: gameID, groupID: "bg-direct") }
+            let badImage = await cache.cachedFileURL(forKey: "background.webp", inDirectory: "\(gameID)/bg-direct")
+            try Data("not a decodable WebP".utf8).write(to: badImage)
+            let metadata = directWebPResponse()
+            MockURLProtocol.configure { request in
+                .init(data: request.url?.lastPathComponent == "getAllGameBasicInfo" ? metadata : Data("invalid image".utf8))
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [MockURLProtocol.self]
+            let store = PersistenceStore(baseURL: root.appendingPathComponent("State", isDirectory: true))
+            try await store.writeAppData(AppData(backgroundModes: [gameID: BackgroundMediaService.BackgroundMode.static.rawValue]))
+            let service = try makeBackgroundService(
+                cacheBase: root, store: store,
+                network: NetworkDownloadProvider(session: URLSession(configuration: configuration)),
+                ffmpegPath: root.appendingPathComponent("missing-ffmpeg").path
+            )
+            await service.loadSettings()
+            let accepted = await service.hasSubCache(for: gameID, backgroundId: "bg-direct", type: .background, ext: "webp")
+            XCTAssertFalse(accepted, "Nonempty corrupt files must not satisfy image readiness")
+            await service.loadMedia(for: gameID)
+            if includePNG {
+                guard case .ready(let path, false) = service.getMediaState(for: gameID) else {
+                    return XCTFail("A bad WebP should not hide an existing legacy PNG")
+                }
+                XCTAssertTrue(path.hasSuffix("/bg-direct/background.png"))
+            } else {
+                guard case .failed = service.getMediaState(for: gameID) else {
+                    return XCTFail("An undecodable original must not be published as a ready image")
+                }
+                let png = await cache.cachedFileURL(forKey: "background.png", inDirectory: "\(gameID)/bg-direct")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: png.path))
+            }
+        }
+    }
+
+    func testDisabledHistoryRetainsCurrentWebPWhilePruningOldGroup() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gameID = GameType.genshinImpact.rawValue
+        let cache = MediaCacheManager(baseURL: root)
+        try await seedBackgroundCache(cache: cache, gameID: gameID, groupID: "bg-old")
+        try await writeFingerprint(cache: cache, gameID: gameID, groupIDs: ["bg-old"])
+        let store = PersistenceStore(baseURL: root.appendingPathComponent("State", isDirectory: true))
+        try await store.writeAppData(AppData(backgroundModes: [gameID: BackgroundMediaService.BackgroundMode.static.rawValue]))
+        let service = try makeBackgroundService(
+            cacheBase: root, store: store, network: makeBackgroundDownloadNetwork(metadata: directWebPResponse()),
+            ffmpegPath: root.appendingPathComponent("missing-ffmpeg").path,
+            userDefaults: makeBackgroundDefaults(retainOutdated: false)
+        )
+        await service.loadSettings()
+        await service.loadMedia(for: gameID)
+        await service.loadMedia(for: gameID)
+        guard case .ready(let path, false) = service.getMediaState(for: gameID) else {
+            return XCTFail("The original image remains a required presentation cache with history disabled")
+        }
+        XCTAssertTrue(path.hasSuffix("/bg-direct/background.webp"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), Self.backgroundWebPFixture)
+        let groups = try await cache.groupDirectoryNames(forGameId: gameID)
+        XCTAssertEqual(groups, ["bg-direct"])
+        let theme = try XCTUnwrap(service.getThemeImagePath(for: gameID))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: theme)), Self.backgroundWebPFixture)
+    }
+
+    private func directWebPResponse() -> Data {
+        Data("""
+        {"retcode":0,"message":"OK","data":{"game_info_list":[{"game":{"id":"hk4e","biz":"hk4e_cn"},"backgrounds":[
+          {"id":"bg-direct","type":"BACKGROUND_TYPE_STATIC","background":{"url":"https://example.com/background.webp"},"theme":{"url":"https://example.com/theme.webp"}}
+        ]}]}}
+        """.utf8)
+    }
+
     func testVideoCacheRequiresCurrentEncodingQuality() async throws {
         let baseURL = try makeTemporaryDirectory()
         let supportURL = try makeTemporaryDirectory()
@@ -3570,12 +3833,174 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         try "h264-crf18-slow".write(toFile: videoURL.path + ".quality", atomically: true, encoding: .utf8)
         accepted = await service.hasSubCache(for: gameID, backgroundId: "bg-1", type: .video, ext: "mp4")
         XCTAssertFalse(accepted)
+        try "h264-crf14-veryslow-yuv420p-v1".write(toFile: videoURL.path + ".quality", atomically: true, encoding: .utf8)
+        accepted = await service.hasSubCache(for: gameID, backgroundId: "bg-1", type: .video, ext: "mp4")
+        XCTAssertFalse(accepted, "The previous CRF 14 output must be regenerated at the new quality")
         try MediaTranscoder.videoQualityProfile.write(toFile: videoURL.path + ".quality", atomically: true, encoding: .utf8)
         accepted = await service.hasSubCache(for: gameID, backgroundId: "bg-1", type: .video, ext: "mp4")
         XCTAssertTrue(accepted)
         try Data().write(to: videoURL)
         accepted = await service.hasSubCache(for: gameID, backgroundId: "bg-1", type: .video, ext: "mp4")
         XCTAssertFalse(accepted, "A quality marker cannot make an empty video valid")
+    }
+
+    func testBackgroundPublishesStillWhileVideoTranscodesThenUpgradesToVideo() async throws {
+        let fixture = try await makeProgressiveBackgroundFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let obsoleteVideo = await fixture.cache.cachedFileURL(
+            forKey: "video.mp4", inDirectory: "\(fixture.gameID)/bg-video"
+        )
+        try Data("obsolete video".utf8).write(to: obsoleteVideo)
+        try "outdated-quality-profile".write(toFile: obsoleteVideo.path + ".quality", atomically: true, encoding: .utf8)
+        var returned = false
+        let loading = Task {
+            await fixture.service.loadMedia(for: fixture.gameID)
+            returned = true
+        }
+        defer {
+            try? Data().write(to: fixture.release)
+            loading.cancel()
+        }
+        let started = await waitForProgressiveVideoStart(fixture)
+        XCTAssertTrue(started)
+        XCTAssertFalse(returned, "The scheduled load still owns the unfinished transcode")
+        guard case .ready(let still, let isVideo) = fixture.service.getMediaState(for: fixture.gameID) else {
+            return XCTFail("The image must be usable before video transcoding completes")
+        }
+        XCTAssertFalse(isVideo)
+        XCTAssertTrue(still.hasSuffix("/bg-video/background.webp"))
+        XCTAssertEqual(fixture.service.getBackgroundStillImagePath(for: fixture.gameID), still)
+
+        try Data().write(to: fixture.release)
+        await loading.value
+        guard case .ready(let video, let finishedAsVideo) = fixture.service.getMediaState(for: fixture.gameID) else {
+            return XCTFail("Expected the video to replace the intermediate image")
+        }
+        XCTAssertTrue(finishedAsVideo)
+        XCTAssertTrue(video.hasSuffix("/bg-video/video.mp4"))
+        XCTAssertEqual(fixture.service.getBackgroundStillImagePath(for: fixture.gameID), still)
+        XCTAssertEqual(try String(contentsOfFile: video, encoding: .utf8), "progressive-video")
+    }
+
+    func testBackgroundVideoFailureKeepsAlreadyPublishedStill() async throws {
+        let fixture = try await makeProgressiveBackgroundFixture(videoExitCode: 71)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let loading = Task { await fixture.service.loadMedia(for: fixture.gameID) }
+        defer {
+            try? Data().write(to: fixture.release)
+            loading.cancel()
+        }
+        let started = await waitForProgressiveVideoStart(fixture)
+        XCTAssertTrue(started)
+        guard case .ready(let still, false) = fixture.service.getMediaState(for: fixture.gameID) else {
+            return XCTFail("The still image must be available while video work is pending")
+        }
+        try Data().write(to: fixture.release)
+        await loading.value
+        guard case .ready(let result, false) = fixture.service.getMediaState(for: fixture.gameID) else {
+            return XCTFail("Video failure must not replace an available image with a failed state")
+        }
+        XCTAssertEqual(result, still)
+        let video = await fixture.cache.cachedFileURL(forKey: "video.mp4", inDirectory: "\(fixture.gameID)/bg-video")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: video.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: MediaTranscoder.temporaryOutputPath(for: video.path)))
+    }
+
+    func testOlderBackgroundVideoCannotReplaceNewStaticOrCustomSelection() async throws {
+        for mode in [BackgroundMediaService.BackgroundMode.static, .custom] {
+            let fixture = try await makeProgressiveBackgroundFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let loading = Task { await fixture.service.loadMedia(for: fixture.gameID) }
+            defer {
+                try? Data().write(to: fixture.release)
+                loading.cancel()
+            }
+            let started = await waitForProgressiveVideoStart(fixture)
+            XCTAssertTrue(started)
+            let custom = fixture.root.appendingPathComponent("chosen-custom.png")
+            try Data("custom background".utf8).write(to: custom)
+            await fixture.service.setBackgroundMode(for: fixture.gameID, mode: mode, customPath: mode == .custom ? custom.path : nil)
+            guard case .ready(let selected, false) = fixture.service.getMediaState(for: fixture.gameID) else {
+                return XCTFail("The new image selection must be immediately usable")
+            }
+            if mode == .custom { XCTAssertEqual(selected, custom.path) }
+            try Data().write(to: fixture.release)
+            await loading.value
+            guard case .ready(let final, false) = fixture.service.getMediaState(for: fixture.gameID) else {
+                return XCTFail("An obsolete video load must not override the new mode")
+            }
+            XCTAssertEqual(final, selected)
+            XCTAssertEqual(fixture.service.getBackgroundMode(for: fixture.gameID), mode)
+        }
+    }
+
+    func testProgressiveBackgroundReusesValidCachedVideoWithoutTranscoding() async throws {
+        let fixture = try await makeProgressiveBackgroundFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try await seedBackgroundCache(cache: fixture.cache, gameID: fixture.gameID, groupID: "bg-video", includeVideo: true)
+        await fixture.service.loadMedia(for: fixture.gameID)
+        guard case .ready(let video, true) = fixture.service.getMediaState(for: fixture.gameID) else {
+            return XCTFail("A valid cached video should be presented directly")
+        }
+        XCTAssertEqual(try String(contentsOfFile: video, encoding: .utf8), "video fixture")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.started.path))
+    }
+
+    private struct ProgressiveBackgroundFixture {
+        let root: URL
+        let cache: MediaCacheManager
+        let service: BackgroundMediaService
+        let gameID = GameType.genshinImpact.rawValue
+        var started: URL { root.appendingPathComponent("video-started") }
+        var release: URL { root.appendingPathComponent("release-video") }
+    }
+
+    private func makeProgressiveBackgroundFixture(videoExitCode: Int = 0) async throws -> ProgressiveBackgroundFixture {
+        let root = try makeTemporaryDirectory()
+        let support = root.appendingPathComponent("Support", isDirectory: true)
+        let script = root.appendingPathComponent("gated-ffmpeg.sh")
+        let contents = #"""
+        #!/bin/sh
+        root=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+        for output; do :; done
+        case "$output" in
+          *.mp4)
+            printf started > "$root/video-started"
+            attempts=0
+            while [ ! -f "$root/release-video" ]; do
+              sleep 0.02
+              attempts=$((attempts + 1))
+              [ "$attempts" -lt 500 ] || exit 75
+            done
+            [ \#(videoExitCode) -eq 0 ] || exit \#(videoExitCode)
+            printf progressive-video > "$output"
+            ;;
+          *.png) printf progressive-image > "$output" ;;
+          *) exit 76 ;;
+        esac
+        """#
+        try Data(contents.utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let store = PersistenceStore(baseURL: root.appendingPathComponent("State", isDirectory: true))
+        try await store.writeAppData(AppData())
+        let response = Self.backgroundResponseJSON(
+            groupIDs: ["bg-video"],
+            videoURLs: ["bg-video": "https://example.com/bg-video.webm"]
+        )
+        let service = try makeBackgroundService(
+            cacheBase: support, store: store,
+            network: makeBackgroundDownloadNetwork(metadata: response), ffmpegPath: script.path
+        )
+        return ProgressiveBackgroundFixture(root: root, cache: MediaCacheManager(baseURL: support), service: service)
+    }
+
+    private func waitForProgressiveVideoStart(_ fixture: ProgressiveBackgroundFixture) async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if FileManager.default.fileExists(atPath: fixture.started.path) { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return false
     }
 
     private func makeStubFFmpeg(in directory: URL, exitCode: Int32) throws -> URL {
@@ -3636,7 +4061,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             if request.url?.lastPathComponent == "getAllGameBasicInfo" {
                 return .init(data: metadata)
             }
-            return .init(data: Data("media fixture".utf8))
+            return .init(data: request.url?.pathExtension == "webp" ? Self.backgroundWebPFixture : Data("media fixture".utf8))
         }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]

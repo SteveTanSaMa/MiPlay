@@ -33,7 +33,11 @@ extern char **environ;
 static int controlled_runtime_key(const char *key) {
     return strncmp(key, "MTL_", 4) == 0 || strncmp(key, "METAL_", 6) == 0 ||
            strncmp(key, "DYLD_", 5) == 0 || strncmp(key, "LSFGM_", 6) == 0 ||
-           strncmp(key, "MIPLAY_LSFG_", 12) == 0 || strcmp(key, "DISABLE_LSFGM") == 0;
+           strncmp(key, "MIPLAY_LSFG_", 12) == 0 || strcmp(key, "DISABLE_LSFGM") == 0 ||
+           strncmp(key, "DXMT_", 5) == 0 || strncmp(key, "DXVK_", 5) == 0 ||
+           strncmp(key, "D3DM", 4) == 0 || strcmp(key, "WINEDLLPATH") == 0 || strcmp(key, "WINEDLLPATH_PREPEND") == 0 ||
+           strcmp(key, "CX_ACTIVE_GRAPHICS_BACKEND") == 0 ||
+           strcmp(key, "CX_APPLEGPTK_LIBD3DSHARED_PATH") == 0;
 }
 
 static int valid_runtime_key(const char *key) {

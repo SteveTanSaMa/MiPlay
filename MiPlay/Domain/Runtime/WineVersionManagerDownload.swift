@@ -329,6 +329,14 @@ extension WineVersionManager {
         }
 
         do {
+            // The shared prefix is now a migration seed. A launcher restart
+            // must not touch its registry or renderer while an older game
+            // still owns Wine, even though the old MiPlay lease has vanished.
+            let sharedURL = lease.prefix.url
+            if FileManager.default.fileExists(atPath: sharedURL.path) {
+                try await wineRuntimeProvider.confirmSharedPrefixStopped(runtime: runtime, lease: lease)
+                try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime.rootURL, prefixURL: sharedURL)
+            }
             let prepared = try await wineRuntimeProvider.prepareSharedPrefix(
                 runtime: runtime,
                 lease: lease
@@ -336,6 +344,9 @@ extension WineVersionManager {
             guard await wineRuntimeProvider.isSharedPrefixReady() else {
                 throw VersionManagerError.recoveryRequired("共享 prefix 准备后结构验证失败")
             }
+            // Flush wineboot/registry changes before exposing the seed to the
+            // first game's clone; this process owns the setup lease.
+            try await wineRuntimeProvider.shutdownSharedPrefix(runtime: runtime, lease: lease)
             let appSupport = await fileSystemRepository.appSupportDirectory()
             let prefixURL = prepared.url.resolvingSymlinksInPath().standardizedFileURL
             let canonicalSupport = appSupport.resolvingSymlinksInPath().standardizedFileURL

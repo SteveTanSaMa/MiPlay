@@ -54,7 +54,7 @@ public actor MediaTranscoder {
     }
 
     /// Included in the video cache marker so previous lossy outputs are regenerated.
-    nonisolated internal static let videoQualityProfile = "h264-crf14-veryslow-yuv420p-v1"
+    nonisolated internal static let videoQualityProfile = "h264-crf12-veryslow-yuv420p-v1"
 
     // MARK: - 转码
 
@@ -72,7 +72,7 @@ public actor MediaTranscoder {
     }
 
     /// 将 webm 高品质转码为 mp4。
-    /// CRF 14 在高画质与体积之间取平衡，veryslow 提高压缩效率；
+    /// CRF 12 比此前 CRF 14 保留更多细节，veryslow 提高压缩效率；
     /// 保留原始分辨率与帧率，不通过放大制造细节。
     /// PNG/WebP 转换仍是无损输出，不受该视频质量参数影响。
     /// - Parameters:
@@ -122,7 +122,7 @@ public actor MediaTranscoder {
                     "-map", "0:v:0",
                     "-c:v", "libx264",
                     "-preset", "veryslow",
-                    "-crf", "14",
+                    "-crf", "12",
                     "-pix_fmt", "yuv420p",
                     "-movflags", "+faststart",
                     "-an",

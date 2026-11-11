@@ -17,14 +17,21 @@ public final class LibraryViewModel {
     // MARK: - Published State
     /// 所有游戏列表
     private(set) var games: [Game] = []
+    /// Stable presentation order, independent of library and background order.
+    private(set) var gameRailOrder: [GameType] = GameType.allCases
     /// 当前选中游戏的 ID（nil 表示库为空，由 UI 层处理占位选中）
     private(set) var selectedGameId: String?
     /// 是否正在加载
     internal var isLoading = true
     /// 错误信息
     private(set) var errorMessage: String?
-    /// 启动进度
-    private(set) var launchProgress: LaunchProgress?
+    /// Each game owns its launch progress; switching selection never transfers
+    /// a running launch or cancellation target to another game's panel.
+    private var launchProgressByGame: [String: LaunchProgress] = [:]
+    private var launchTaskIDsByGame: [String: ScheduledTaskID] = [:]
+    public var launchProgress: LaunchProgress? {
+        selectedGameId.flatMap { launchProgressByGame[$0] }
+    }
     /// 游戏库是否已初始化
     private(set) var isInitialized = false
     /// 启动准备阶段（Wine 与背景素材并行 → 就绪）。首帧即为 `.preparingWine`，
@@ -36,7 +43,9 @@ public final class LibraryViewModel {
     private(set) var startupProgress: Double?
     /// 启动准备失败原因（非 nil 时遮罩展示"重试"入口，且不放行到主页）。
     private(set) var startupFailure: String?
-    private(set) var activeTaskId: ScheduledTaskID?
+    public var activeTaskId: ScheduledTaskID? {
+        selectedGameId.flatMap { launchTaskIDsByGame[$0] }
+    }
     private(set) var recoveryRecords: [RecoveryRecord] = []
     private(set) var recoveryRequired: String?
     private(set) var gameDownloadTasks: [String: ScheduledTask] = [:]
@@ -81,7 +90,7 @@ public final class LibraryViewModel {
         case .notInstalled:
             return .enabled(label: "定位游戏", action: .locate)
         case .installed:
-            return .enabled(label: "启动", action: .launch)
+            return .enabled(label: "启动游戏", action: .launch)
         case .updateAvailable:
             guard game.type.definition.contentCapabilities.sophonUpdate else {
                 return .disabled("暂不支持更新")
@@ -90,7 +99,7 @@ public final class LibraryViewModel {
                 ? .enabled(label: "下载更新", action: .update)
                 : .disabled("仅支持国服官方客户端更新")
         case .launchFailed:
-            return .enabled(label: "启动", action: .launch)
+            return .enabled(label: "启动游戏", action: .launch)
         case .gameUpdating:
             return .enabled(label: "继续更新", action: .recoverGame)
         case .launching:
@@ -119,7 +128,7 @@ public final class LibraryViewModel {
     private let persistenceStore: PersistenceStore
     private let taskScheduler: TaskScheduler
     private let logWriter: LogWriter
-    /// Wine 运行时/共享 prefix 的决策者。启动准备的 Wine 阶段由它驱动；
+    /// Wine 基础安装与迁移种子的决策者。启动准备的 Wine 阶段由它驱动；
     /// nil（测试或未接线）时只等待背景素材准备。
     private let wineVersionManager: WineVersionManager?
     /// 官方游戏图标获取（best-effort）。nil（测试或未接线）时跳过图标补齐，
@@ -134,6 +143,7 @@ public final class LibraryViewModel {
     private var selectionGeneration: UInt64 = 0
     private var selectionMediaTask: Task<Void, Never>?
     private var selectionPersistenceTask: Task<Void, Never>?
+    private var gameRailOrderRevision = UUID()
     private var backgroundMediaTaskIDs: [String: ScheduledTaskID] = [:]
     private var versionCheckTaskIDs: [String: ScheduledTaskID] = [:]
     /// Use a monotonic clock so repeated activation events or wall-clock
@@ -169,7 +179,7 @@ public final class LibraryViewModel {
 
     // MARK: - Startup preparation
 
-    /// Wine 与素材并行准备；Wine 先完成时显示剩余素材进度。
+    /// Wine 与素材并行准备；只等待可显示的背景，视频转码继续在后台完成。
     public enum StartupPhase: Sendable, Equatable {
         case preparingWine
         case preparingMedia
@@ -178,19 +188,21 @@ public final class LibraryViewModel {
 
     // MARK: - Initialization
 
-    /// 初始化视图模型。背景下载/转码与 Wine 下载/解压/配置重叠，
-    /// 全屏遮罩等待 Wine 就绪以及素材任务进入终态。
+    /// 初始化视图模型。全屏遮罩等待 Wine 就绪及背景图片可显示，
+    /// 素材任务仍由调度器管理到视频转码结束，终态事件自动切换视频。
     public func initialize() async {
         guard !isInitialized else { return }
         isLoading = true
         startupPhase = .preparingWine
-        startupDetail = "正在检查 Wine 环境…"
+        startupDetail = "正在恢复游戏与任务状态…"
         startupProgress = nil
 
         // A recovery error must not be replaced with a default user setting.
         do {
-            let appData = try await persistenceStore.readAppData()
-            selectedGameId = appData.lastSelectedGame ?? GameType.genshinImpact.rawValue
+            try await loadLibraryPreferences()
+        } catch is CancellationError {
+            isLoading = false
+            return
         } catch {
             selectedGameId = nil
             errorMessage = error.localizedDescription
@@ -203,7 +215,10 @@ public final class LibraryViewModel {
         await startTaskObservation()
         await refreshGames()
         await restoreGameDownloadProjections()
-        await refreshRecoveryRecords()
+        startupDetail = "正在检查 Wine 环境…"
+        // Wine readiness is independent of version checks and media task
+        // submission. Do not put their persistence/network work in its way.
+        async let wineReady = prepareWineEnvironment()
         lastAutomaticVersionRefresh = ContinuousClock.now
         await scheduleAutomaticVersionChecks()
         for game in games where game.location?.bookmarkData != nil && game.state != .notInstalled {
@@ -215,15 +230,14 @@ public final class LibraryViewModel {
         // 调度器独立管理素材后台任务，不占 Wine runtime / prefix 的资源锁。
         // 提前提交，让下载与转码覆盖 Wine 下载、解压和配置的等待时间。
         let mediaTaskIDs = await startBackgroundMediaPreparation()
-        let wineReady = await prepareWineEnvironment()
-        guard wineReady else {
+        guard await wineReady else {
             // Wine 失败时保留遮罩；素材任务继续填充缓存，重试复用进行中的任务。
             isLoading = false
             isInitialized = true
             return
         }
 
-        // Wine 先结束时只等待尚未完成的素材；素材已结束则立即通过。
+        // 图片已就绪即可放行；尚未完成的视频下载/转码保留在后台。
         startupPhase = .preparingMedia
         await finishBackgroundMediaPreparation(mediaTaskIDs)
 
@@ -247,8 +261,9 @@ public final class LibraryViewModel {
         startupDetail = "正在重试…"
         startupProgress = nil
 
+        async let wineReady = prepareWineEnvironment()
         let mediaTaskIDs = await startBackgroundMediaPreparation()
-        guard await prepareWineEnvironment() else { return }
+        guard await wineReady else { return }
 
         startupPhase = .preparingMedia
         await finishBackgroundMediaPreparation(mediaTaskIDs)
@@ -260,7 +275,7 @@ public final class LibraryViewModel {
 
     // MARK: - 启动准备阶段
 
-    /// 阶段 1：确保固定 Wine runtime 与共享 prefix 就绪。
+    /// 阶段 1：确保基础 Wine 与迁移种子就绪；游戏独立环境首次启动时创建。
     /// 已就绪时立即返回；否则提交（或复用）Wine 环境准备任务并等待其进入终态，
     /// 期间把任务的阶段与进度投影到全屏遮罩。
     /// - Returns: 环境是否可用（false 时调用方应停在准备界面）。
@@ -268,14 +283,12 @@ public final class LibraryViewModel {
         guard let wineVersionManager else { return true }
         await wineVersionManager.initialize()
 
-        // 下载已完成但应用被中断：先恢复本地安装，避免网络失败挡住已完整的运行时。
-        _ = try? await wineVersionManager.setupExistingManagedRuntimeIfPresent()
-
-        if await wineVersionManager.validatedRuntime() != nil,
-           await wineVersionManager.validatedSharedPrefix() != nil {
+        if case .ready = await wineVersionManager.checkStartupReadiness() {
             return true
         }
 
+        // The setup task first recovers any existing local installation. Keep
+        // repairs under the scheduler and do not silently repeat a failed one.
         startupDetail = "正在准备 Wine 运行时…"
         do {
             let taskID = try await wineSetupTaskID()
@@ -293,9 +306,8 @@ public final class LibraryViewModel {
         }
 
         // 任务终态 + 结果复核：任务报告完成但运行时仍不可用同样算失败。
-        guard await wineVersionManager.validatedRuntime() != nil,
-              await wineVersionManager.validatedSharedPrefix() != nil else {
-            let detail = startupFailure ?? "Wine 运行时或共享 prefix 未就绪"
+        guard case .ready = await wineVersionManager.checkStartupReadiness() else {
+            let detail = startupFailure ?? "Wine 基础环境未就绪"
             startupFailure = detail
             startupDetail = detail
             await logWriter.error("Wine 环境准备失败: \(detail)", module: "LibraryViewModel")
@@ -352,17 +364,17 @@ public final class LibraryViewModel {
                 taskIDs.insert(taskID)
             }
         }
-        // 使用本次任务 ID 的独立快照：终态事件会清理字典，但不能丢失等待条件。
+        // 使用本次任务 ID 的独立快照：任务终态会清理字典，但不能丢失首图等待条件。
         return taskIDs
     }
 
     private func finishBackgroundMediaPreparation(_ taskIDs: Set<ScheduledTaskID>) async {
         guard let mediaService = backgroundMediaService else { return }
         if !taskIDs.isEmpty {
-            await waitForTasks(taskIDs)
+            await waitForStartupMediaPresentation(taskIDs)
         }
 
-        // 全部结束后刷新当前选中游戏的素材状态
+        // 刷新当前选中游戏的首图；后台视频任务结束后由事件流刷新。
         if let sid = selectedGameId {
             backgroundMediaState = mediaService.getMediaState(for: sid)
             backgroundThemePath = mediaService.getThemeImagePath(for: sid)
@@ -384,9 +396,9 @@ public final class LibraryViewModel {
         }
     }
 
-    /// 等待一组后台任务进入终态，按「已完成/总数」更新遮罩进度。
-    /// 设 20 分钟上限，避免个别任务卡住时遮罩永不消失（失败/取消同样计入完成）。
-    private func waitForTasks(_ taskIDs: Set<ScheduledTaskID>) async {
+    /// 首张图片（或已缓存视频）就绪即满足启动条件，不能为了视频转码
+    /// 继续遮住主页。失败/取消同样结束等待，但不取消仍在运行的素材任务。
+    internal func waitForStartupMediaPresentation(_ taskIDs: Set<ScheduledTaskID>) async {
         let total = taskIDs.count
         guard total > 0 else { return }
         var pending = taskIDs
@@ -394,6 +406,11 @@ public final class LibraryViewModel {
         while !pending.isEmpty, ContinuousClock.now < deadline, !Task.isCancelled {
             for taskID in pending {
                 guard let task = try? await taskScheduler.taskSnapshot(id: taskID) else {
+                    pending.remove(taskID)
+                    continue
+                }
+                if let gameID = task.gameId,
+                   case .ready = backgroundMediaService?.getMediaState(for: gameID) {
                     pending.remove(taskID)
                     continue
                 }
@@ -405,8 +422,11 @@ public final class LibraryViewModel {
                 }
             }
             let finished = total - pending.count
+            // 图片发布不是任务终态；在等待期间也要投影素材，保证遮罩
+            // 消失时已有静态背景。视频完成仍复用现有终态事件的刷新逻辑。
+            await refreshBackgroundMedia()
             startupProgress = Double(finished) / Double(total)
-            startupDetail = "正在准备背景素材…（\(finished)/\(total)）"
+            startupDetail = "正在准备背景图片…（\(finished)/\(total)）"
             if pending.isEmpty { break }
             try? await Task.sleep(for: .milliseconds(400))
         }
@@ -476,6 +496,49 @@ public final class LibraryViewModel {
     }
 
     // MARK: - Game Selection
+
+    /// Loading may overlap a new drag; only apply the stored order if no newer
+    /// edit was made while awaiting the previous window's pending writes.
+    func loadLibraryPreferences() async throws {
+        let revision = gameRailOrderRevision
+        await waitForGameRailOrderSave()
+        try Task.checkCancellation()
+        let appData = try await persistenceStore.readAppData()
+        try Task.checkCancellation()
+        selectedGameId = appData.lastSelectedGame ?? GameType.genshinImpact.rawValue
+        if gameRailOrderRevision == revision {
+            gameRailOrder = GameRailOrder.normalized(appData.gameRailOrder)
+        }
+    }
+
+    func setGameRailOrder(_ types: [GameType]) {
+        let order = GameRailOrder.normalized(types.map(\.rawValue))
+        guard gameRailOrder != order else { return }
+        gameRailOrder = order
+        let revision = UUID()
+        gameRailOrderRevision = revision
+        let rawValues = order.map(\.rawValue)
+        let store = persistenceStore
+        GameRailOrderPersistence.enqueue(store: store) { [weak self] in
+            do {
+                try await store.updateAppData { $0.gameRailOrder = rawValues }
+            } catch {
+                guard let self, self.gameRailOrderRevision == revision else { return }
+                // Roll back to the last committed value, not an earlier
+                // optimistic drag which might also have failed to save.
+                let saved = try? await store.readAppData()
+                guard self.gameRailOrderRevision == revision else { return }
+                if let saved {
+                    self.gameRailOrder = GameRailOrder.normalized(saved.gameRailOrder)
+                }
+                self.errorMessage = "无法保存游戏图标顺序：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func waitForGameRailOrderSave() async {
+        await GameRailOrderPersistence.flush(store: persistenceStore)
+    }
 
     /// 选择游戏（切换背景素材展示，已预加载的素材直接从缓存读取，持久化选中状态）
     public func selectGame(id: String) {
@@ -608,7 +671,7 @@ public final class LibraryViewModel {
     }
 
     /// 处理主按钮操作
-    public func performPrimaryAction() async {
+    public func performPrimaryAction(requestUpdateDirectory: ((Game) async -> URL?)? = nil) async {
         guard let game = selectedGame else { return }
         guard case .enabled(_, let action) = primaryButtonState else { return }
 
@@ -624,19 +687,42 @@ public final class LibraryViewModel {
         case .resumeDownload:
             await resumeGameDownload(for: game.id)
         case .recoverGame:
-            await recoverGameFiles(for: game.id)
+            await recoverGameFiles(for: game.id, requestUpdateDirectory: requestUpdateDirectory)
         }
     }
 
-    public func recoverGameFiles(for gameID: String) async {
+    public func recoverGameFiles(for gameID: String, requestUpdateDirectory: ((Game) async -> URL?)? = nil) async {
         guard let game = await gameRegistry.getGame(by: gameID), game.state == .gameUpdating,
               !gameDownloadSubmissions.contains(gameID), !GameDownloadPresentation.isActive(gameDownloadTasks[gameID]) else { return }
         gameDownloadSubmissions.insert(gameID)
         defer { gameDownloadSubmissions.remove(gameID) }
         do {
+            try Task.checkCancellation()
+            if let requestUpdateDirectory, !hasUpdateDirectoryAccess(game) {
+                guard GameDownloadPresentation.canReauthorizeDirectory(for: game, task: gameDownloadTasks[gameID]) else {
+                    errorMessage = "找不到原游戏目录，无法继续更新。"
+                    return
+                }
+                guard let selectedURL = await requestUpdateDirectory(game) else { return }
+                try Task.checkCancellation()
+                try await gameRegistry.reauthorizePendingGame(id: gameID, selectedURL: selectedURL)
+            }
+            try Task.checkCancellation()
             let receipt = try await taskScheduler.enqueueReceipt(type: .gameUpdate, gameId: gameID, context: ["recoveryOnly": "true"])
             await projectGameDownload(try await taskScheduler.taskSnapshot(id: receipt.taskID))
-        } catch { errorMessage = error.localizedDescription }
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func hasUpdateDirectoryAccess(_ game: Game) -> Bool {
+        let repository = gameRegistry.fileSystemRepository
+        guard let location = game.location, location.scope == .readWrite,
+              let access = try? repository.acquireSecurityScopedAccess(location) else { return false }
+        defer { access.stop() }
+        return repository.isDirectory(access.url.path)
     }
 
     /// Discover future releases without touching the installed game or blocking launch.
@@ -873,12 +959,20 @@ public final class LibraryViewModel {
 
     /// 启动游戏 — P1-007: 通过 TaskScheduler.enqueue(.gameLaunch) 提交
     public func launchGame(game: Game) async {
-        launchProgress = LaunchProgress(phase: "已提交，等待执行", progress: nil)
+        guard launchProgressByGame[game.id] == nil else { return }
+        launchProgressByGame[game.id] = LaunchProgress(phase: "已提交，等待执行", progress: nil)
 
         do {
-            activeTaskId = try await taskScheduler.enqueue(type: .gameLaunch, gameId: game.id)
+            let taskID = try await taskScheduler.enqueue(type: .gameLaunch, gameId: game.id)
+            launchTaskIDsByGame[game.id] = taskID
+            // A fast failure can arrive while enqueue is suspended. Reconcile
+            // from its committed task instead of leaving a queued placeholder.
+            if let snapshot = try? await taskScheduler.taskSnapshot(id: taskID) {
+                await project(snapshot)
+            }
         } catch {
-            errorMessage = error.localizedDescription
+            launchProgressByGame[game.id] = nil
+            if selectedGameId == game.id { errorMessage = error.localizedDescription }
             await refreshGames()
         }
     }
@@ -1091,14 +1185,13 @@ public final class LibraryViewModel {
             }
             return
         }
-        guard task.type == .gameLaunch,
-              task.gameId == selectedGameId || task.id == activeTaskId else { return }
+        guard task.type == .gameLaunch, let gameID = task.gameId else { return }
         guard task.state == .pending || task.state == .running else {
             await project(task)
             return
         }
-        activeTaskId = task.id
-        launchProgress = LaunchProgress(phase: progress.phase, progress: progress.progress)
+        launchTaskIDsByGame[gameID] = task.id
+        launchProgressByGame[gameID] = LaunchProgress(phase: progress.phase, progress: progress.progress)
     }
 
     private func consume(_ event: TaskEvent) async {
@@ -1133,7 +1226,6 @@ public final class LibraryViewModel {
             return
         }
         guard event.snapshot.type == .gameLaunch else { return }
-        guard event.snapshot.gameId == selectedGameId || event.snapshot.id == activeTaskId else { return }
         if lastTaskEventSequence != 0, event.sequence > lastTaskEventSequence + 1 {
             // A dropped event is repaired from the scheduler-owned snapshot.
             if let snapshot = try? await taskScheduler.taskSnapshot(id: event.snapshot.id) {
@@ -1144,35 +1236,36 @@ public final class LibraryViewModel {
         await project(event.snapshot)
     }
 
-    private func project(_ snapshot: ScheduledTask) async {
-        guard snapshot.type == .gameLaunch else { return }
-        guard snapshot.gameId == selectedGameId || snapshot.id == activeTaskId else { return }
-        activeTaskId = snapshot.id
-        launchProgress = LaunchProgress(
+    internal func project(_ snapshot: ScheduledTask) async {
+        guard snapshot.type == .gameLaunch, let gameID = snapshot.gameId else { return }
+        launchTaskIDsByGame[gameID] = snapshot.id
+        launchProgressByGame[gameID] = LaunchProgress(
             phase: snapshot.phaseDescription,
             progress: snapshot.progress
         )
         switch snapshot.state {
         case .failed:
-            errorMessage = snapshot.error ?? "启动未完成"
-            recoveryRequired = snapshot.recovery
-            launchProgress = nil
+            if selectedGameId == gameID {
+                errorMessage = snapshot.error ?? "启动未完成"
+                recoveryRequired = snapshot.recovery
+            }
+            launchProgressByGame[gameID] = nil
             await refreshGames()
         case .completed:
             guard snapshot.outcome != nil else {
-                errorMessage = "任务已结束，但结果无法确认"
-                launchProgress = nil
+                if selectedGameId == gameID { errorMessage = "任务已结束，但结果无法确认" }
+                launchProgressByGame[gameID] = nil
                 return
             }
-            launchProgress = nil
+            launchProgressByGame[gameID] = nil
             await refreshGames()
         case .cancelled:
             guard snapshot.outcome == "cleanupVerified" else {
-                errorMessage = snapshot.error ?? "取消清理未确认"
-                launchProgress = nil
+                if selectedGameId == gameID { errorMessage = snapshot.error ?? "取消清理未确认" }
+                launchProgressByGame[gameID] = nil
                 return
             }
-            launchProgress = nil
+            launchProgressByGame[gameID] = nil
             await refreshGames()
         case .pending, .running:
             break
@@ -1196,9 +1289,9 @@ public final class LibraryViewModel {
         var resolvedAny = false
         for record in pending {
             guard !autoRecoveryAttemptedRecordIDs.contains(record.id) else { continue }
-            // 启动进行中先不恢复：共享 prefix lease 与进程守卫属于当前启动，
-            // 本次跳过，待启动任务结束后的下一次刷新再提交。
-            guard launchProgress == nil else { return }
+            // Defer only this game's recovery while its launch owns the prefix.
+            // Another game's launch must not block an independent recovery.
+            if let gameID = record.gameID, launchProgressByGame[gameID] != nil { continue }
             autoRecoveryAttemptedRecordIDs.insert(record.id)
             do {
                 try await launchOrchestrator.retryProcessExitRecovery(recordID: record.id)

@@ -23,7 +23,8 @@ import XCTest
         latestVersions: [GameType: String] = [:],
         integrityManifests: [GameType: FileIntegrityVerifier.Manifest] = [:],
         store: PersistenceStore? = nil,
-        networkProvider: NetworkDownloadProvider? = nil
+        networkProvider: NetworkDownloadProvider? = nil,
+        backgroundFFmpegPath: String? = nil
     ) async throws -> SchedulerFixture {
         let persistence: PersistenceStore
         if let store {
@@ -99,7 +100,7 @@ import XCTest
             gameRegistry: registry
         )
         let backgroundMediaService = BackgroundMediaService(
-            mediaTranscoder: MediaTranscoder(processManager: process, logWriter: logger),
+            mediaTranscoder: MediaTranscoder(processManager: process, logWriter: logger, ffmpegPath: backgroundFFmpegPath),
             mediaCacheManager: MediaCacheManager(baseURL: try makeTemporaryDirectory()),
             networkProvider: network,
             persistenceStore: persistence,
@@ -278,6 +279,12 @@ import XCTest
             let script = #"""
             #!/bin/sh
             case "$1" in
+              --version) printf 'wine-fixture-11.0\n'; exit 0 ;;
+              reg) exit 0 ;;
+              wineboot)
+                mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/dosdevices"
+                exit 0
+                ;;
               'C:\windows\system32\steam.exe')
                 shift
                 target="${1#Z:}"
@@ -290,6 +297,23 @@ import XCTest
             """#
             try Data(script.utf8).write(to: binary)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        }
+
+        // Launch staging now validates the renderer as a complete transaction.
+        // These shell-only Wine fixtures still need pristine builtin placeholders
+        // to exercise the real prefix/runtime replacement and recovery boundary.
+        let windowsLibraries = runtimeRoot.appendingPathComponent("lib/wine/x86_64-windows")
+        try FileManager.default.createDirectory(at: windowsLibraries, withIntermediateDirectories: true)
+        for name in ["d3d10core.dll", "d3d11.dll", "dxgi.dll"] {
+            let builtin = windowsLibraries.appendingPathComponent(name)
+            if !FileManager.default.fileExists(atPath: builtin.path) {
+                try Data("wine-builtin-fixture-\(name)".utf8).write(to: builtin)
+            }
+        }
+        let server = binaryDirectory.appendingPathComponent("wineserver")
+        if !FileManager.default.fileExists(atPath: server.path) {
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: server)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: server.path)
         }
 
         let prefixURL = appSupport
@@ -356,6 +380,12 @@ import XCTest
           {"id":14,"tag_name":"wine-11.8-signed","name":"Wine 11.8 Signed","assets":[{"name":"wine-devel-11.8-osx64-signed.tar.xz","browser_download_url":"https://github.com/yaagl/anime-game-wine/releases/download/wine-11.8-signed/wine-devel-11.8-osx64-signed.tar.xz","size":\(assetSize)}],"published_at":"2026-08-03T00:00:00Z"}
         ]
         """.utf8)
+    }
+
+    /// 2×2 lossless WebP with a half-transparent red pixel, decoded by the
+    /// same native ImageIO/AppKit path as production backgrounds.
+    nonisolated static var backgroundWebPFixture: Data {
+        Data(base64Encoded: "UklGRhwAAABXRUJQVlA4TA8AAAAvAUAAEAcQ/Y/+BSKi/wEA")!
     }
 
     static func backgroundResponseJSON() -> Data {

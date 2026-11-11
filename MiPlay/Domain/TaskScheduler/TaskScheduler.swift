@@ -253,8 +253,10 @@ public actor TaskScheduler {
             }
         }
         if type == .gameLaunch, let gameId {
-            let pendingRecovery = await gameRegistry.pendingRecoveryRecords(gameID: gameId)
-            if let recovery = pendingRecovery.first {
+            let pendingRecovery = await gameRegistry.pendingRecoveryRecords()
+            if let recovery = pendingRecovery.first(where: {
+                $0.gameID == gameId || LaunchOrchestrator.recoveryBlocksLaunch($0, gameID: gameId)
+            }) {
                 throw SchedulerError.recoveryRequired(
                     "游戏存在未完成恢复事实: \(recovery.detail)"
                 )
@@ -390,7 +392,7 @@ public actor TaskScheduler {
         if task.type == .gameLaunch {
             // Let LaunchOrchestrator return its concrete cancellation/recovery
             // result so cleanup failure cannot be reported as cancelled.
-            await launchOrchestrator.cancelLaunch()
+            if let gameID = task.gameId { await launchOrchestrator.cancelLaunch(gameID: gameID) }
         } else if task.type == .wineRuntimeSetup {
             if let sessionID = wineSessionIDs[taskId] {
                 await wineVersionManager?.cancelDownload(taskID: sessionID)

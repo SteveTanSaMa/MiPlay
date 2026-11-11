@@ -179,6 +179,7 @@ enum LaunchCompatibilityEnvironment {
         runtimeRootURL: URL,
         assetRootURL: URL = resolvedAssetSourceRootURL(),
         enableVendorExtensions: Bool = false,
+        stageRenderer: Bool = true,
         fileManager: FileManager = .default
     ) -> StagingResult {
         var stagedFileCount = 0
@@ -205,92 +206,95 @@ enum LaunchCompatibilityEnvironment {
             }
         }
 
-        // 2. DXMT renderer frontend. The prefix keeps the pristine build copy
-        // while the managed runtime receives the DXMT files.
-        for name in rendererFileNames {
-            let assetURL = dxmtURL.appendingPathComponent(name)
-            guard fileManager.fileExists(atPath: assetURL.path) else {
-                missingAssetNames.append(name)
-                continue
-            }
-            let runtimeFileURL = windowsRuntimeLibURL.appendingPathComponent(name)
-            let backupURL = URL(fileURLWithPath: runtimeFileURL.path + ".bak")
-            if !fileManager.fileExists(atPath: backupURL.path),
-               fileManager.fileExists(atPath: runtimeFileURL.path) {
-                try? fileManager.copyItem(at: runtimeFileURL, to: backupURL)
-            }
-            if copyOutcome(from: backupURL, to: system32URL.appendingPathComponent(name), fileManager: fileManager) == .copied {
-                stagedFileCount += 1
-            }
-            if copyOutcome(from: assetURL, to: runtimeFileURL, fileManager: fileManager) == .copied {
-                stagedFileCount += 1
-            }
-        }
-
-        // 3. winemetal bridge (PE side in the runtime and prefix, unix side in
-        // the runtime lib directory).
-        let winemetalFiles: [(assetName: String, destination: URL, backupOriginal: Bool)] = [
-            ("winemetal.dll", windowsRuntimeLibURL.appendingPathComponent("winemetal.dll"), true),
-            ("winemetal.dll", system32URL.appendingPathComponent("winemetal.dll"), false),
-            ("winemetal.so", unixRuntimeLibURL.appendingPathComponent("winemetal.so"), true),
-        ]
-        for file in winemetalFiles {
-            let assetURL = dxmtURL.appendingPathComponent(file.assetName)
-            guard fileManager.fileExists(atPath: assetURL.path) else {
-                missingAssetNames.append(file.assetName)
-                continue
-            }
-            if file.backupOriginal {
-                let backupURL = URL(fileURLWithPath: file.destination.path + ".bak")
+        if stageRenderer {
+            // 2. DXMT renderer frontend. The prefix keeps the pristine build copy
+            // while the managed runtime receives the DXMT files.
+            for name in rendererFileNames {
+                let assetURL = dxmtURL.appendingPathComponent(name)
+                guard fileManager.fileExists(atPath: assetURL.path) else {
+                    missingAssetNames.append(name)
+                    continue
+                }
+                let runtimeFileURL = windowsRuntimeLibURL.appendingPathComponent(name)
+                let backupURL = URL(fileURLWithPath: runtimeFileURL.path + ".bak")
                 if !fileManager.fileExists(atPath: backupURL.path),
-                   fileManager.fileExists(atPath: file.destination.path) {
-                    try? fileManager.copyItem(at: file.destination, to: backupURL)
+                   fileManager.fileExists(atPath: runtimeFileURL.path) {
+                    try? fileManager.copyItem(at: runtimeFileURL, to: backupURL)
+                }
+                if copyOutcome(from: backupURL, to: system32URL.appendingPathComponent(name), fileManager: fileManager) == .copied {
+                    stagedFileCount += 1
+                }
+                if copyOutcome(from: assetURL, to: runtimeFileURL, fileManager: fileManager) == .copied {
+                    stagedFileCount += 1
                 }
             }
-            if copyOutcome(from: assetURL, to: file.destination, fileManager: fileManager) == .copied {
-                stagedFileCount += 1
-            }
-        }
 
-        // 4. Prefix-level stubs that the verified runtime layout expects next
-        // to the renderer frontend.
-        for name in ["nvapi64.dll", "nvngx.dll"] {
-            let destinationURL = system32URL.appendingPathComponent(name)
-            guard !fileManager.fileExists(atPath: destinationURL.path) else { continue }
-            if copyOutcome(from: windowsRuntimeLibURL.appendingPathComponent(name), to: destinationURL, fileManager: fileManager) == .copied {
-                stagedFileCount += 1
-            }
-        }
-
-        // Opt-in NGX/NVAPI deployment. Use the bundled pair in BOTH locations;
-        // stale prefix copies must not win over the selected renderer's assets.
-        if enableVendorExtensions {
-            let names = ["nvapi64.dll", "nvngx.dll"]
-            let required = rendererFileNames + ["winemetal.dll", "winemetal.so"] + names
-            let missing = required.filter { !fileManager.fileExists(atPath: dxmtURL.appendingPathComponent($0).path) }
-            missingAssetNames.append(contentsOf: missing)
-            if missing.isEmpty {
-                vendorExtensionsReady = true
-                for name in names {
-                    let source = dxmtURL.appendingPathComponent(name)
-                    let runtimeFile = windowsRuntimeLibURL.appendingPathComponent(name)
-                    let backup = URL(fileURLWithPath: runtimeFile.path + ".bak")
-                    if !fileManager.fileExists(atPath: backup.path), fileManager.fileExists(atPath: runtimeFile.path) {
-                        try? fileManager.copyItem(at: runtimeFile, to: backup)
+            // 3. winemetal bridge (PE side in the runtime and prefix, unix side in
+            // the runtime lib directory).
+            let winemetalFiles: [(assetName: String, destination: URL, backupOriginal: Bool)] = [
+                ("winemetal.dll", windowsRuntimeLibURL.appendingPathComponent("winemetal.dll"), true),
+                ("winemetal.dll", system32URL.appendingPathComponent("winemetal.dll"), false),
+                ("winemetal.so", unixRuntimeLibURL.appendingPathComponent("winemetal.so"), true),
+            ]
+            for file in winemetalFiles {
+                let assetURL = dxmtURL.appendingPathComponent(file.assetName)
+                guard fileManager.fileExists(atPath: assetURL.path) else {
+                    missingAssetNames.append(file.assetName)
+                    continue
+                }
+                if file.backupOriginal {
+                    let backupURL = URL(fileURLWithPath: file.destination.path + ".bak")
+                    if !fileManager.fileExists(atPath: backupURL.path),
+                       fileManager.fileExists(atPath: file.destination.path) {
+                        try? fileManager.copyItem(at: file.destination, to: backupURL)
                     }
-                    for destination in [runtimeFile, system32URL.appendingPathComponent(name)] {
-                        switch copyOutcome(from: source, to: destination, fileManager: fileManager) {
-                        case .copied: stagedFileCount += 1
-                        case .unchanged: break
-                        case .sourceMissing:
-                            vendorExtensionsReady = false
-                            missingAssetNames.append(name)
+                }
+                if copyOutcome(from: assetURL, to: file.destination, fileManager: fileManager) == .copied {
+                    stagedFileCount += 1
+                }
+            }
+
+            // 4. Prefix-level stubs that the verified runtime layout expects next
+            // to the renderer frontend.
+            for name in ["nvapi64.dll", "nvngx.dll"] {
+                let destinationURL = system32URL.appendingPathComponent(name)
+                guard !fileManager.fileExists(atPath: destinationURL.path) else { continue }
+                if copyOutcome(from: windowsRuntimeLibURL.appendingPathComponent(name), to: destinationURL, fileManager: fileManager) == .copied {
+                    stagedFileCount += 1
+                }
+            }
+
+            // Opt-in NGX/NVAPI deployment. Use the bundled pair in BOTH locations;
+            // stale prefix copies must not win over the selected renderer's assets.
+            if enableVendorExtensions {
+                let names = ["nvapi64.dll", "nvngx.dll"]
+                let required = rendererFileNames + ["winemetal.dll", "winemetal.so"] + names
+                let missing = required.filter { !fileManager.fileExists(atPath: dxmtURL.appendingPathComponent($0).path) }
+                missingAssetNames.append(contentsOf: missing)
+                if missing.isEmpty {
+                    vendorExtensionsReady = true
+                    for name in names {
+                        let source = dxmtURL.appendingPathComponent(name)
+                        let runtimeFile = windowsRuntimeLibURL.appendingPathComponent(name)
+                        let backup = URL(fileURLWithPath: runtimeFile.path + ".bak")
+                        if !fileManager.fileExists(atPath: backup.path), fileManager.fileExists(atPath: runtimeFile.path) {
+                            try? fileManager.copyItem(at: runtimeFile, to: backup)
+                        }
+                        for destination in [runtimeFile, system32URL.appendingPathComponent(name)] {
+                            switch copyOutcome(from: source, to: destination, fileManager: fileManager) {
+                            case .copied: stagedFileCount += 1
+                            case .unchanged: break
+                            case .sourceMissing:
+                                vendorExtensionsReady = false
+                                missingAssetNames.append(name)
+                            }
                         }
                     }
+                    // Core staging errors must also prevent enabling the extension.
+                    vendorExtensionsReady = vendorExtensionsReady && missingAssetNames.allSatisfy { !required.contains($0) }
                 }
-                // Core staging errors must also prevent enabling the extension.
-                vendorExtensionsReady = vendorExtensionsReady && missingAssetNames.allSatisfy { !required.contains($0) }
             }
+
         }
 
         // 5. The game-bundled Vulkan runtime loader conflicts with the DXMT

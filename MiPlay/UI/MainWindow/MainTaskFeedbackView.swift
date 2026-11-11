@@ -32,7 +32,7 @@ struct MainTaskFeedbackView: View {
                             }
                         }
                         if let value = progress.progress {
-                            ProgressView(value: value).tint(.white)
+                            ProgressView(value: value)
                         }
                     }
                     .accessibilityElement(children: .ignore)
@@ -53,6 +53,7 @@ struct MainTaskFeedbackView: View {
                             .lineLimit(3)
                             .help(recovery.detail)
                         Button("重试恢复") { retry(recovery.id) }
+                            .focusEffectDisabled()
                             .buttonStyle(.bordered)
                             .controlSize(.regular)
                             .font(.body)
@@ -62,6 +63,7 @@ struct MainTaskFeedbackView: View {
                     .accessibilityValue(recovery.detail)
                 }
             }
+            .modifier(AdaptiveForegroundProtection())
             .padding(12)
             .frame(width: 280, alignment: .leading)
             .foregroundStyle(.primary)

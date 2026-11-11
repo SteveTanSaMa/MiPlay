@@ -15,6 +15,10 @@ enum UnitTestHost {
     }
 }
 
+enum AppWindowID {
+    static let settings = "settings"
+}
+
 // Source: Architecture Design → 分层架构
 // Source: UI Design → Screen Inventory → 主界面/设置窗口
 
@@ -22,7 +26,7 @@ enum UnitTestHost {
 // Source: UI-9 — 窗口固定不可缩放
 // Source: 用户反馈 — 设置窗口关闭 + 位置突变
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    /// 主窗口与设置窗口引用（设置窗口由 Settings 场景在建立后注册）。
+    /// 主窗口与设置窗口引用（设置工具窗口在建立后注册）。
     private weak var mainWindow: NSWindow?
     private weak var settingsWindow: NSWindow?
 
@@ -47,46 +51,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 设置窗口建立后注册自己。
     func registerSettingsWindow(_ window: NSWindow) {
-        if let settingsWindow {
-            NotificationCenter.default.removeObserver(
-                self, name: NSWindow.didBecomeMainNotification, object: settingsWindow
-            )
+        // 工具窗口会复用已关闭的窗口；只调整 frame 不会改变其 Space。
+        // 在显示前设置激活策略，让工具栏、菜单和快捷键都将设置带到当前桌面。
+        window.collectionBehavior.remove(.canJoinAllSpaces)
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        if let panel = window as? NSPanel {
+            // UtilityWindow stays eligible for keyboard focus but never takes
+            // main from the launcher. Keep ordinary Settings stacking/visibility.
+            panel.isFloatingPanel = false
+            panel.hidesOnDeactivate = false
+            panel.becomesKeyOnlyIfNeeded = false
         }
+        window.level = .normal
         settingsWindow = window
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(settingsWindowDidBecomeMain(_:)),
-            name: NSWindow.didBecomeMainNotification,
-            object: window
-        )
-        if window.isMainWindow {
-            preserveMainWindowAppearance()
-        }
     }
 
-    @objc private func settingsWindowDidBecomeMain(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
-        preserveMainWindowAppearance()
-    }
-
-    /// key 决定键盘输入，main 决定主窗口的活动外观；设置只接管 key。
-    /// makeMain 不转移键盘焦点，因此设置仍可正常输入，主窗口的 Liquid Glass 也保留。
-    private func preserveMainWindowAppearance() {
-        // 等 AppKit 完成本次 main/key 切换，避免在 didBecomeMain 通知中重入 makeMain。
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let mainWindow = self.mainWindow,
-                  let settingsWindow = self.settingsWindow,
-                  mainWindow.isVisible, settingsWindow.isVisible, settingsWindow.isKeyWindow,
-                  mainWindow !== settingsWindow else { return }
-            mainWindow.makeMain()
-        }
-    }
-
-    /// 菜单和 ⌘, 共用切换逻辑；关闭后仍可通过 Settings 场景重新打开。
+    /// 菜单和 ⌘, 共用切换逻辑；关闭后仍可再次打开工具窗口。
     func toggleSettings(openSettings: () -> Void) {
-        if let settingsWindow, settingsWindow.isVisible {
+        if let settingsWindow, settingsWindow.isVisible, settingsWindow.isOnActiveSpace {
             settingsWindow.close()
         } else {
+            // 其它 Space 中的可见窗口也需要激活，不能将这次“打开”当作关闭。
             openSettings()
         }
     }
@@ -290,7 +275,9 @@ struct MiPlayApp: App {
         }
 
         // Source: ADR 020 — 设置独立窗口，⌘, 由 SettingsCommands 切换打开/关闭。
-        Settings {
+        // A utility panel accepts key focus without ever becoming main, so
+        // native glass stays active throughout opening/closing Settings.
+        UtilityWindow("设置", id: AppWindowID.settings) {
             SettingsWindowScene(
                 settingsViewModel: settingsViewModel,
                 registerWindow: appDelegate.registerSettingsWindow
@@ -298,17 +285,20 @@ struct MiPlayApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .commandsRemoved()
     }
 }
 
 private struct SettingsCommands: Commands {
     let appDelegate: AppDelegate
-    @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
             Button("设置…") {
-                appDelegate.toggleSettings { openSettings() }
+                appDelegate.toggleSettings { openWindow(id: AppWindowID.settings) }
             }
             .keyboardShortcut(",", modifiers: .command)
         }

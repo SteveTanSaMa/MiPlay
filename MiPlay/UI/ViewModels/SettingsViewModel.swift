@@ -56,7 +56,7 @@ public final class SettingsViewModel {
     private(set) var activeWineDownloadTag: String?
     private(set) var wineDownloadTask: ScheduledTask?
     private(set) var wineRecoveryRequired: String?
-    /// Fixed Wine target and shared prefix projection for the simplified UI.
+    /// Fixed Wine installation and migration-seed status for the setup UI.
     private(set) var fixedRuntimeTag = WineVersionManager.fixedRuntimeTag
     /// Wine 运行时来源的仓库页面地址（设置页「来源」展示并用浏览器打开）。
     var wineSourceRepositoryURL: URL { BuiltInWineVersions.officialSource.repositoryWebURL }
@@ -72,8 +72,33 @@ public final class SettingsViewModel {
     private(set) var lsfgSettingsByGame: [String: LSFGSettings] = [:]
     private(set) var lsfgComponentInstalled = false
     private(set) var lsfgShaderImported = false
+    private(set) var lsfgShaderVersion: String?
+    private(set) var lsfgShaderPackages: [LSFGResources.ShaderPackage] = []
+    private(set) var selectedLSFGShaderID: String?
+    private(set) var isManagingLSFGShaders = false
     private(set) var isImportingLSFGShader = false
+    private var lsfgResourceRefreshRevision = UUID()
     private var lsfgSaveTasks: [String: Task<Void, Never>] = [:]
+    /// Per-game renderer requests; changing this never rewrites LSFG preferences.
+    private(set) var graphicsBackendsByGame: [String: GraphicsBackend] = [:]
+    private var graphicsSaveTasks: [String: Task<Void, Never>] = [:]
+    private var graphicsSaveRevisions: [String: UUID] = [:]
+    private(set) var graphicsComponentsByBackend: [GraphicsBackend: [GraphicsComponentStore.Component]] = [:]
+    private(set) var selectedGraphicsComponents: [GraphicsBackend: GraphicsComponentStore.Component] = [:]
+    private(set) var isManagingGraphicsComponents = false
+    private(set) var graphicsComponentOperationBackend: GraphicsBackend?
+    private var cachedGraphicsComponentStore: GraphicsComponentStore?
+    private let graphicsComponentImporter = GraphicsComponentImporter()
+    private let bundledDXMTDirectory: URL?
+    private(set) var bundledDXMTComponent: GraphicsComponentStore.Component?
+    private(set) var dxmtReleases: [DXMTRelease] = []
+    private(set) var isLoadingDXMTReleases = false
+    private(set) var dxmtReleaseError: String?
+    private(set) var downloadingDXMTReleaseID: String?
+    private(set) var dxmtDownloadProgress: DXMTDownloadProgress?
+    private let dxmtReleaseService = DXMTReleaseService()
+    private var dxmtDownloadTask: Task<Void, Never>?
+    private var dxmtDownloadRevision: UUID?
     /// 手动"校验文件完整性"任务的快照（每游戏）
     private(set) var integrityCheckTasks: [String: ScheduledTask] = [:]
     /// 游戏内容下载任务与瞬时网络进度（每游戏）。
@@ -83,8 +108,11 @@ public final class SettingsViewModel {
 
     /// 刷新 Wine 状态
     public func refreshWineState() async {
+        guard !Task.isCancelled else { return }
         let readiness = await wineVersionManager.checkReadiness()
+        guard !Task.isCancelled else { return }
         let prefix = await wineVersionManager.validatedSharedPrefix()
+        guard !Task.isCancelled else { return }
         sharedPrefixReady = prefix != nil
         sharedPrefixPath = prefix?.path ?? ""
         switch readiness {
@@ -183,29 +211,6 @@ public final class SettingsViewModel {
         guard let game = managedGames.first(where: { $0.id == gameID }),
               !isDownloadingGame(for: gameID), !isCheckingVersion(for: gameID), !isVerifyingFiles(for: gameID) else { return false }
         return GameDownloadPresentation.canResume(gameDownloadTasks[gameID], for: game)
-    }
-
-    public func canReauthorizeGameDirectory(for gameID: String) -> Bool {
-        guard let game = managedGames.first(where: { $0.id == gameID }),
-              !isDownloadingGame(for: gameID), !isCheckingVersion(for: gameID), !isVerifyingFiles(for: gameID) else { return false }
-        return GameDownloadPresentation.canReauthorizeDirectory(for: game, task: gameDownloadTasks[gameID])
-    }
-
-    public func reauthorizeGameDirectory(for gameID: String, selectedURL: URL) async {
-        guard canReauthorizeGameDirectory(for: gameID), let game = await gameRegistry.getGame(by: gameID),
-              !isDownloadingGame(for: gameID),
-              GameDownloadPresentation.canReauthorizeDirectory(for: game, task: gameDownloadTasks[gameID]) else {
-            errorMessage = "请先等待当前下载结束；仅可为尚未恢复的更新重新授权原目录。"
-            return
-        }
-        gameDownloadSubmissions.insert(gameID)
-        defer { gameDownloadSubmissions.remove(gameID) }
-        do {
-            _ = try await gameRegistry.reauthorizePendingGame(id: gameID, selectedURL: selectedURL)
-            managedGames = await gameRegistry.getAllGames()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
     }
 
     /// 继续下载创建新的任务；此前取消/失败事实与原目录授权均保留在历史中。
@@ -320,9 +325,11 @@ public final class SettingsViewModel {
     private let taskScheduler: TaskScheduler
     private let performanceOptionManager: PerformanceOptionManager
     private let backgroundMediaService: BackgroundMediaService?
+    private let screenshotDirectoryOpener: @MainActor @Sendable (URL) -> Bool
     private var taskObservation: Task<Void, Never>?
     private var progressObservation: Task<Void, Never>?
     private var lastTaskEventSequence: UInt64 = 0
+    private var settingsLoad: (id: UUID, task: Task<Void, Never>)?
 
     public init(
         systemDetector: SystemEnvironmentDetector,
@@ -331,7 +338,9 @@ public final class SettingsViewModel {
         fileSystemRepository: GameFileSystemRepository,
         taskScheduler: TaskScheduler,
         performanceOptionManager: PerformanceOptionManager,
-        backgroundMediaService: BackgroundMediaService? = nil
+        backgroundMediaService: BackgroundMediaService? = nil,
+        bundledDXMTDirectory: URL? = nil,
+        screenshotDirectoryOpener: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) }
     ) {
         self.systemDetector = systemDetector
         self.wineVersionManager = wineVersionManager
@@ -340,6 +349,9 @@ public final class SettingsViewModel {
         self.taskScheduler = taskScheduler
         self.performanceOptionManager = performanceOptionManager
         self.backgroundMediaService = backgroundMediaService
+        self.screenshotDirectoryOpener = screenshotDirectoryOpener
+        self.bundledDXMTDirectory = bundledDXMTDirectory
+            ?? LaunchCompatibilityEnvironment.bundledAssetRootURL()?.appendingPathComponent("dxmt", isDirectory: true)
     }
 
     /// Apply a changed background retention preference to active cache work.
@@ -352,16 +364,40 @@ public final class SettingsViewModel {
     /// 加载设置
     // Source: QA Report → F-001 — Wine 状态接入 UI
     public func loadSettings() async {
+        guard !Task.isCancelled else { return }
+        // A newly opened window must wait for the cancelled load to release
+        // its component-operation flag before starting a fresh projection.
+        let predecessor = settingsLoad?.task
+        predecessor?.cancel()
+        let id = UUID()
+        let task = Task { [weak self] in
+            await predecessor?.value
+            guard !Task.isCancelled else { return }
+            await self?.reloadSettings()
+        }
+        settingsLoad = (id, task)
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if settingsLoad?.id == id { settingsLoad = nil }
+    }
+
+    private func reloadSettings() async {
         currentLanguage = UserDefaults.standard.stringArray(forKey: "AppleLanguages")?.first ?? "zh-Hans"
         systemVersion = systemDetector.getOSVersion()
         chipName = systemDetector.getChipName()
         modelIdentifier = systemDetector.getModelIdentifier()
         machineName = systemDetector.getMachineName()
         physicalMemoryText = systemDetector.getPhysicalMemoryText()
-        managedGames = await gameRegistry.getAllGames()
+        let games = await gameRegistry.getAllGames()
+        guard !Task.isCancelled else { return }
+        managedGames = games
 
         // 检测 Wine（统一通过 WineVersionManager）
         await refreshWineState()
+        guard !Task.isCancelled else { return }
 
         // 磁盘空间
         do {
@@ -374,12 +410,249 @@ public final class SettingsViewModel {
         aboutInfo = AboutInfo()
 
         await startTaskObservation()
+        guard !Task.isCancelled else { return }
         await restoreWineTaskProjection()
+        guard !Task.isCancelled else { return }
         await restoreCheckTaskProjections()
+        guard !Task.isCancelled else { return }
         await restoreGameDownloadProjections()
+        guard !Task.isCancelled else { return }
         await loadPerformanceOptions()
-        gameEnvironmentSettings = await wineVersionManager.gameEnvironmentSettings()
+        let environment = await wineVersionManager.gameEnvironmentSettings()
+        guard !Task.isCancelled else { return }
+        gameEnvironmentSettings = environment
+        await loadGraphicsSettings()
+        guard !Task.isCancelled else { return }
         await loadLSFGSettings()
+    }
+
+    // MARK: - Graphics backend requests (each game, next launch)
+
+    func graphicsBackend(for gameID: String) -> GraphicsBackend {
+        graphicsBackendsByGame[gameID] ?? .defaultBackend
+    }
+
+    func loadGraphicsSettings() async {
+        guard !Task.isCancelled else { return }
+        await waitForGraphicsSettingsSave()
+        guard !Task.isCancelled else { return }
+        do {
+            let data = try await gameRegistry.persistenceStore.readAppData()
+            try Task.checkCancellation()
+            graphicsBackendsByGame = data.perGameSettings.mapValues(\.graphicsBackend)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            errorMessage = error.localizedDescription
+        }
+        await loadGraphicsComponents()
+    }
+
+    private func graphicsComponentStore() async -> GraphicsComponentStore {
+        if let cachedGraphicsComponentStore { return cachedGraphicsComponentStore }
+        let directory = await fileSystemRepository.appSupportDirectory()
+        if let cachedGraphicsComponentStore { return cachedGraphicsComponentStore }
+        let store = GraphicsComponentStore(supportDirectory: directory)
+        cachedGraphicsComponentStore = store
+        return store
+    }
+
+    func loadGraphicsComponents() async {
+        guard !Task.isCancelled, !isManagingGraphicsComponents else { return }
+        isManagingGraphicsComponents = true
+        defer { isManagingGraphicsComponents = false }
+        let store = await graphicsComponentStore()
+        do {
+            try Task.checkCancellation()
+            if let bundled = bundledDXMTDirectory {
+                bundledDXMTComponent = try await store.ensureBundledDXMTAvailable(bundledDirectory: bundled)
+                _ = try await store.prepareDXMT(bundledDirectory: bundled)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            errorMessage = error.localizedDescription
+        }
+        await refreshGraphicsComponents(from: store)
+    }
+
+    private func refreshGraphicsComponents(from store: GraphicsComponentStore) async {
+        for backend in GraphicsBackend.allCases {
+            // Read current independently: a corrupt inactive version must not
+            // hide a successful explicit rollback to the bundled renderer.
+            do {
+                try Task.checkCancellation()
+                let selected = try await store.selected(backend: backend)
+                try Task.checkCancellation()
+                selectedGraphicsComponents[backend] = selected
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                selectedGraphicsComponents.removeValue(forKey: backend)
+                errorMessage = error.localizedDescription
+            }
+            do {
+                try Task.checkCancellation()
+                let versions = try await store.installedVersions(backend: backend)
+                try Task.checkCancellation()
+                graphicsComponentsByBackend[backend] = versions
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                graphicsComponentsByBackend[backend] = selectedGraphicsComponents[backend].map { [$0] } ?? []
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func importGraphicsComponent(from url: URL, backend: GraphicsBackend) async {
+        guard !isManagingGraphicsComponents else { return }
+        isManagingGraphicsComponents = true
+        graphicsComponentOperationBackend = backend
+        defer {
+            isManagingGraphicsComponents = false
+            graphicsComponentOperationBackend = nil
+        }
+        let store = await graphicsComponentStore()
+        do {
+            let imported = try await graphicsComponentImporter.importComponent(from: url, backend: backend, store: store)
+            await refreshGraphicsComponents(from: store)
+            if let warning = imported.cleanupWarning { errorMessage = "组件已导入；\(warning)" }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func selectGraphicsComponent(id: String, backend: GraphicsBackend) async {
+        guard !isManagingGraphicsComponents else { return }
+        isManagingGraphicsComponents = true
+        graphicsComponentOperationBackend = backend
+        defer {
+            isManagingGraphicsComponents = false
+            graphicsComponentOperationBackend = nil
+        }
+        let store = await graphicsComponentStore()
+        do {
+            _ = try await store.select(id: id, backend: backend)
+            await refreshGraphicsComponents(from: store)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func openGraphicsComponentDirectory(backend: GraphicsBackend) {
+        guard let component = selectedGraphicsComponents[backend] else { return }
+        NSWorkspace.shared.open(component.directoryURL)
+    }
+
+    /// Only an explicit refresh requests GitHub; opening Settings stays local.
+    func refreshDXMTReleases() async {
+        guard !isLoadingDXMTReleases else { return }
+        isLoadingDXMTReleases = true
+        dxmtReleaseError = nil
+        defer { isLoadingDXMTReleases = false }
+        do {
+            let releases = try await dxmtReleaseService.fetchReleases()
+            try Task.checkCancellation()
+            dxmtReleases = releases
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            dxmtReleaseError = error.localizedDescription
+        }
+    }
+
+    /// Owned by the shared model so closing Settings does not cancel a download.
+    /// The existing component-operation gate also excludes imports/version changes.
+    func downloadDXMTRelease(_ release: DXMTRelease) {
+        guard !isManagingGraphicsComponents, dxmtDownloadTask == nil else { return }
+        isManagingGraphicsComponents = true
+        graphicsComponentOperationBackend = .dxmt
+        downloadingDXMTReleaseID = release.id
+        dxmtDownloadProgress = nil
+        let revision = UUID()
+        dxmtDownloadRevision = revision
+        dxmtDownloadTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.dxmtDownloadRevision = nil
+                self.dxmtDownloadTask = nil
+                self.downloadingDXMTReleaseID = nil
+                self.dxmtDownloadProgress = nil
+                self.isManagingGraphicsComponents = false
+                self.graphicsComponentOperationBackend = nil
+            }
+            let store = await self.graphicsComponentStore()
+            do {
+                // Ensure the tested built-in renderer remains an explicit choice
+                // even when the first installed component came from an import.
+                if let bundled = self.bundledDXMTDirectory {
+                    self.bundledDXMTComponent = try await store.ensureBundledDXMTAvailable(bundledDirectory: bundled)
+                }
+                try Task.checkCancellation()
+                let installed = try await self.dxmtReleaseService.downloadAndInstall(release, store: store) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.dxmtDownloadRevision == revision,
+                              self.dxmtDownloadTask?.isCancelled == false else { return }
+                        self.dxmtDownloadProgress = progress
+                    }
+                }
+                // A returned component is already committed. A late cancel must
+                // not leave the picker showing the previous selection.
+                self.selectedGraphicsComponents[.dxmt] = installed
+                var versions = self.graphicsComponentsByBackend[.dxmt] ?? []
+                if !versions.contains(where: { $0.id == installed.id }) { versions.append(installed) }
+                self.graphicsComponentsByBackend[.dxmt] = versions
+                await self.refreshGraphicsComponents(from: store)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelDXMTDownload() {
+        dxmtDownloadTask?.cancel()
+    }
+
+    func applyGraphicsBackend(_ backend: GraphicsBackend, for gameID: String) {
+        let previous = graphicsBackend(for: gameID)
+        guard backend != previous else { return }
+        graphicsBackendsByGame[gameID] = backend
+        let revision = UUID()
+        graphicsSaveRevisions[gameID] = revision
+        let store = gameRegistry.persistenceStore
+        graphicsSaveTasks[gameID] = GraphicsSettingsPersistence.enqueue(store: store, gameID: gameID) { [weak self] in
+            do {
+                try await store.updateAppData { data in
+                    var settings = data.perGameSettings[gameID] ?? PerGameSettings(gameID: gameID)
+                    settings.graphicsBackend = backend
+                    data.perGameSettings[gameID] = settings
+                }
+            } catch {
+                guard let self else { return }
+                if self.graphicsSaveRevisions[gameID] == revision {
+                    let saved = try? await store.readAppData()
+                    // A rapid DXMT → GPTK → DXMT cycle can repeat a value;
+                    // only this exact latest edit may roll back the Picker.
+                    if self.graphicsSaveRevisions[gameID] == revision {
+                        self.graphicsBackendsByGame[gameID] = saved?.perGameSettings[gameID]?.graphicsBackend ?? previous
+                    }
+                }
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func waitForGraphicsSettingsSave() async {
+        for task in graphicsSaveTasks.values { await task.value }
     }
 
     // MARK: - LSFG requests (each game, next launch)
@@ -389,28 +662,67 @@ public final class SettingsViewModel {
     }
 
     func loadLSFGSettings() async {
+        guard !Task.isCancelled else { return }
         await waitForLSFGSettingsSave()
+        guard !Task.isCancelled else { return }
         do {
             let data = try await gameRegistry.persistenceStore.readAppData()
+            try Task.checkCancellation()
             lsfgSettingsByGame = data.perGameSettings.mapValues(\.lsfg)
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
-        refreshLSFGResourceStatus()
+        await refreshLSFGResourceStatus()
     }
 
-    private func refreshLSFGResourceStatus() {
-        lsfgComponentInstalled = LSFGResources.isInstalled
-        lsfgShaderImported = FileManager.default.fileExists(atPath: LSFGResources.shaderPackageURL.path)
+    private func refreshLSFGResourceStatus(publishingCommittedSelection: Bool = false) async {
+        let revision = UUID()
+        lsfgResourceRefreshRevision = revision
+        let status = await Task.detached(priority: .utility) {
+            let packages = (try? LSFGResources.shaderPackages()) ?? []
+            let selectedID = LSFGResources.selectedShaderID()
+            let selected = packages.first { $0.id == selectedID }
+            let shader = LSFGResources.shaderPackageURL
+            return (installed: LSFGResources.isInstalled,
+                    imported: FileManager.default.fileExists(atPath: shader.path),
+                    version: selected?.version ?? LSFGResources.shaderFileVersion(at: shader),
+                    packages: packages, selectedID: selected?.id)
+        }.value
+        guard (publishingCommittedSelection || !Task.isCancelled), lsfgResourceRefreshRevision == revision else { return }
+        lsfgComponentInstalled = status.installed
+        lsfgShaderImported = status.imported
+        lsfgShaderVersion = status.version
+        lsfgShaderPackages = status.packages
+        selectedLSFGShaderID = status.selectedID
     }
 
     func importLSFGShader(from url: URL) async {
-        guard !isImportingLSFGShader else { return }
+        guard !isManagingLSFGShaders else { return }
+        isManagingLSFGShaders = true
         isImportingLSFGShader = true
-        defer { isImportingLSFGShader = false }
+        defer { isImportingLSFGShader = false; isManagingLSFGShaders = false }
         do {
             try await LSFGResources.importShaderPackage(from: url)
-            refreshLSFGResourceStatus()
+            await refreshLSFGResourceStatus(publishingCommittedSelection: true)
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func selectLSFGShader(id: String) async {
+        guard !isManagingLSFGShaders, id != selectedLSFGShaderID else { return }
+        isManagingLSFGShaders = true
+        defer { isManagingLSFGShaders = false }
+        do {
+            try await LSFGResources.selectShaderPackage(id: id)
+            await refreshLSFGResourceStatus(publishingCommittedSelection: true)
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -902,6 +1214,44 @@ public final class SettingsViewModel {
             return
         }
         NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+    }
+
+    /// Resolve the authorized installation rather than the display-only path.
+    /// Finder gets the existing folder while the game's access scope is held.
+    public func openGameScreenshotDirectory(for gameID: String) async {
+        do {
+            try Task.checkCancellation()
+            guard let game = await gameRegistry.getGame(by: gameID),
+                  let location = game.location, location.bookmarkData != nil else {
+                errorMessage = "游戏尚未定位，请先定位游戏后再打开截图目录。"
+                return
+            }
+            try Task.checkCancellation()
+            let access = try fileSystemRepository.acquireSecurityScopedAccess(location)
+            defer { access.stop() }
+            let screenshots = access.url.appendingPathComponent("ScreenShot", isDirectory: true)
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: screenshots.path, isDirectory: &isDirectory) else {
+                errorMessage = "截图目录尚未生成，请先在游戏内保存截图。"
+                return
+            }
+            guard isDirectory.boolValue else {
+                errorMessage = "无法打开截图目录：ScreenShot 路径不是文件夹。"
+                return
+            }
+            if access.resolvedLocation.requiresPersistenceUpdate(from: location) {
+                try await gameRegistry.updateResolvedLocation(id: gameID, location: access.resolvedLocation)
+                managedGames = await gameRegistry.getAllGames()
+            }
+            try Task.checkCancellation()
+            if !screenshotDirectoryOpener(screenshots) {
+                errorMessage = "无法在访达中打开截图目录，请稍后重试。"
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = "无法打开截图目录：\(error.localizedDescription)"
+        }
     }
 
     public func openDataDirectory() async {

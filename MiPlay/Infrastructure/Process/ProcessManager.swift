@@ -175,7 +175,7 @@ public actor ProcessManager {
     ) -> [String: String] {
         // An inherited LSFG or dyld injection belongs to the parent developer
         // environment. Only an explicit, validated launch plan may inject Wine.
-        var environment = LSFGLaunchEnvironment.removingInjection(from: base)
+        var environment = GraphicsLaunchEnvironment.removingInherited(from: LSFGLaunchEnvironment.removingInjection(from: base))
         // A previous LaunchServices allowlist must never authorize a new
         // direct launch. Only the current caller may supply this relay.
         environment.removeValue(forKey: ApplicationLauncher.runtimeVariableAllowlistKey)

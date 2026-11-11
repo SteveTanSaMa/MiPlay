@@ -21,9 +21,10 @@ enum WinePreparationFailurePresentation {
 // Wine 先完成时继续显示剩余素材进度。
 //
 // 全屏阻断触控：遮罩由 `LibraryViewModel.startupPhase` 驱动，从第一帧起覆盖主页，
-// 直到 Wine 就绪与素材任务结束；Wine 阶段失败时停在遮罩上并提供重试。
+// 直到 Wine 就绪与首张背景可显示；视频转码继续在后台完成。
+// Wine 阶段失败时停在遮罩上并提供重试。
 
-/// 启动准备全屏遮罩（并行准备，等待剩余素材）。
+/// 启动准备全屏遮罩（并行准备，等待首张背景）。
 struct StartupPreparationOverlay: View {
     let phase: LibraryViewModel.StartupPhase
     let detail: String?
@@ -67,6 +68,7 @@ struct StartupPreparationOverlay: View {
 
             if failure != nil {
                 Button("重试") { retry() }
+                    .focusEffectDisabled()
                     .controlSize(.small)
                     .keyboardShortcut(.defaultAction)
             }
@@ -105,7 +107,7 @@ struct StartupPreparationOverlay: View {
         case .preparingWine:
             return failure == nil ? "正在准备 Wine 运行环境…" : "Wine 环境准备失败"
         case .preparingMedia:
-            return failure == nil ? "正在准备背景素材…" : "背景素材准备失败"
+            return failure == nil ? "正在准备背景图片…" : "背景素材准备失败"
         case .ready:
             return ""
         }

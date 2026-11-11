@@ -12,41 +12,30 @@ import AppKit
 // Source: UI Design → Screen Inventory → 设置
 // Source: UI Design → 组件树 → SettingsWindow
 
-/// 设置窗口场景。由 WindowGroup("settings") 承载为独立窗口。
+/// 设置窗口内容。由 UtilityWindow 承载，接收键盘焦点但不接管主窗口身份。
 struct SettingsWindowScene: View {
     let settingsViewModel: SettingsViewModel
     let registerWindow: (NSWindow) -> Void
     @State private var selectedSidebarItem: SettingsSidebarItem = .general
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: $selectedSidebarItem) {
-                Section("应用") {
-                    sidebarRow(.general)
-                    sidebarRow(.wineEnvironment)
-                }
-                Section("游戏") {
-                    ForEach(SettingsSidebarItem.gameItems, id: \.self) { item in
-                        sidebarRow(item)
-                    }
-                }
-                sidebarRow(.about)
-            }
-            .accessibilityLabel("设置分类")
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 240, ideal: 240, max: 240)
-        } detail: {
+        HStack(spacing: 0) {
+            SettingsSidebar(selection: $selectedSidebarItem)
+                .frame(width: 240)
+
             SettingsDetailView(
                 settingsViewModel: settingsViewModel,
                 selectedItem: selectedSidebarItem
             )
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .navigationSplitViewColumnWidth(min: 560, ideal: 560, max: 560)
+            .frame(width: 560)
+            .frame(maxHeight: .infinity, alignment: .topLeading)
         }
-        .navigationSplitViewStyle(.balanced)
-        .toolbar(.hidden)
         .task { await settingsViewModel.loadSettings() }
+        // Expand the flexible panes before fixing the content size, so the
+        // unified titlebar's safe area does not leave an empty bottom strip.
+        .ignoresSafeArea(.container, edges: .top)
         .frame(width: 800, height: 448)
+        .background(SettingsWindowChrome())
         .background(SettingsWindowPositioner())
         // 用户指令：点击主窗口时要能关闭设置窗口 —— 这里把本窗口注册给 AppDelegate。
         .background(WindowRegistrar(registerWindow: registerWindow))
@@ -59,14 +48,58 @@ struct SettingsWindowScene: View {
             Text(settingsViewModel.errorMessage ?? "")
         }
     }
-
-    private func sidebarRow(_ item: SettingsSidebarItem) -> some View {
-        Label(item.sidebarTitle, systemImage: item.icon)
-            .tag(item)
-    }
 }
 
 // MARK: - Sidebar
+
+/// A single floating surface replaces the split view's edge-to-edge sidebar
+/// and divider. The inset and corner radius follow the supplied macOS design.
+private struct SettingsSidebar: View {
+    @Binding var selection: SettingsSidebarItem
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Native traffic lights are positioned above this empty drag area.
+            Color.clear
+                .frame(height: 42)
+                .contentShape(Rectangle())
+                .gesture(WindowDragGesture())
+                .allowsWindowActivationEvents(true)
+                .accessibilityHidden(true)
+
+            List(selection: $selection) {
+                Section("应用") {
+                    sidebarRow(.general)
+                    sidebarRow(.wineEnvironment)
+                }
+                Section("游戏") {
+                    ForEach(SettingsSidebarItem.gameItems, id: \.self) { item in
+                        sidebarRow(item)
+                    }
+                }
+                Section {
+                    sidebarRow(.about)
+                }
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .contentMargins(.top, 0, for: .scrollContent)
+            .focusEffectDisabled()
+            .accessibilityLabel("设置分类")
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
+        .padding(8)
+    }
+
+    private func sidebarRow(_ item: SettingsSidebarItem) -> some View {
+        Label(item.sidebarTitle, systemImage: item.icon)
+            .font(.system(size: 13))
+            .padding(.vertical, 3)
+            .listRowSeparator(.hidden)
+            .tag(item)
+    }
+}
 
 enum SettingsSidebarItem: Hashable {
     case general
@@ -118,14 +151,18 @@ struct SettingsDetailView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(selectedItem.title)
-                .font(.title2.weight(.semibold))
+                .font(.system(size: 17, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
-            .padding(.horizontal, 24)
-            .padding(.top, 16)
-            .padding(.bottom, 8)
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             detailContent
                 .id(selectedItem)
+                // Keep scrolling content below the fixed title, including
+                // when the window extends into the native titlebar safe area.
+                .clipped()
         }
     }
 
@@ -149,8 +186,8 @@ struct SettingsDetailView: View {
 }
 
 /// Positions the Settings window when it is presented and keeps it within the
-/// current screen's visible frame. This is a window-lifecycle concern, not
-/// business state.
+/// current screen's visible frame. AppDelegate separately configures its Space
+/// activation behavior; changing screen coordinates does not move between Spaces.
 private struct SettingsWindowPositioner: NSViewRepresentable {
     func makeNSView(context: Context) -> PositioningView { PositioningView() }
 

@@ -174,7 +174,7 @@ actor SophonPatchCache {
                       index <= (object.size - 1) / Self.segmentSize else { continue }
                 let offset = index * Self.segmentSize
                 let length = Int(min(Self.segmentSize, object.size - offset))
-                try removeIntactSegment(directory, name, expected: length)
+                try Self.removeIntactSegment(directory, name, expected: length)
             }
             // Do not unlink a replaced lock file or a lock with unexpected data.
             var current = stat()
@@ -196,7 +196,49 @@ actor SophonPatchCache {
         return rmdir(root.path) == 0
     }
 
-    private func removeIntactSegment(_ directory: Int32, _ name: String, expected: Int) throws {
+    /// A committed context belongs to one release. Its remaining patch objects
+    /// may have become unnecessary after fallback or a manifest change. Inspect
+    /// only the cache's known lock/segment format; leave unknown entries alone.
+    nonisolated static func cleanupCommittedContext(at root: URL) throws -> Bool {
+        let directory = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw SophonProtocolError.corrupt("预下载差分目录无法安全打开") }
+        defer { _ = Darwin.close(directory) }
+        let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        for lockName in entries where lockName.hasSuffix(".lock") {
+            let key = String(lockName.dropLast(5))
+            guard key.count == 64, key.allSatisfy({ "0123456789abcdef".contains($0) }) else { continue }
+            let fd = openat(directory, lockName, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            defer { _ = Darwin.close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_nlink == 1, info.st_size == 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else { continue }
+            defer { _ = flock(fd, LOCK_UN) }
+            for name in entries where name.hasPrefix(key + "-") && name.hasSuffix(".part") {
+                let number = String(name.dropFirst(key.count + 1).dropLast(5))
+                var segment = stat()
+                guard let index = UInt64(number), String(index) == number,
+                      fstatat(directory, name, &segment, AT_SYMLINK_NOFOLLOW) == 0,
+                      segment.st_size > 32, segment.st_size <= Int64(segmentSize) + 32 else { continue }
+                try removeIntactSegment(directory, name, expected: Int(segment.st_size - 32))
+            }
+            let remaining = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            var named = stat()
+            if !remaining.contains(where: { $0.hasPrefix(key + "-") && $0.hasSuffix(".part") }),
+               fstatat(directory, lockName, &named, AT_SYMLINK_NOFOLLOW) == 0,
+               named.st_dev == info.st_dev, named.st_ino == info.st_ino,
+               named.st_nlink == 1, named.st_size == 0, (named.st_mode & S_IFMT) == S_IFREG {
+                _ = unlinkat(directory, lockName, 0)
+            }
+        }
+        var opened = stat(), named = stat()
+        guard fstat(directory, &opened) == 0, lstat(root.path, &named) == 0,
+              (named.st_mode & S_IFMT) == S_IFDIR,
+              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino else { return false }
+        return rmdir(root.path) == 0
+    }
+
+    nonisolated private static func removeIntactSegment(_ directory: Int32, _ name: String, expected: Int) throws {
         let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)

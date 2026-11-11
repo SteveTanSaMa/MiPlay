@@ -7,6 +7,13 @@ struct GameNewsPanel: View {
     @State private var model: GameNewsViewModel
     @Environment(\.openURL) private var openURL
 
+    // Wide enough for the native 17pt overlay scroller plus a small text gap.
+    private let horizontalInset: CGFloat = 20
+
+    private var hasVisibleBanner: Bool {
+        model.news?.game == game && !(model.news?.banners.isEmpty ?? true)
+    }
+
     init(game: GameType, provider: any GameNewsProviding, imageCache: NewsBannerImageCache) {
         self.game = game
         self.imageCache = imageCache
@@ -19,33 +26,17 @@ struct GameNewsPanel: View {
                 NewsBannerCarousel(game: game, banners: news.banners, imageCache: imageCache)
             }
             VStack(alignment: .leading, spacing: 8) {
-                Picker("新闻分类", selection: $model.category) {
-                    ForEach(GameNewsCategory.allCases, id: \.self) { category in
-                        Text(category.title).tag(category)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .pickerStyle(.segmented)
-                .controlSize(.large)
-                .font(.system(size: 14))
-                .labelsHidden()
-                .focusable()
-                .onKeyPress(keys: [.leftArrow, .rightArrow], phases: .down) { press in
-                    let categories = GameNewsCategory.allCases
-                    guard let index = categories.firstIndex(of: model.category) else { return .ignored }
-                    let next = min(max(index + (press.key == .leftArrow ? -1 : 1), 0), categories.count - 1)
-                    model.category = categories[next]
-                    return .handled
-                }
+                NewsCategoryPicker(selection: $model.category)
                 newsRows
                     .frame(height: 96, alignment: .top)
             }
-            .padding(12)
+            .padding(.horizontal, horizontalInset)
+            .padding(.vertical, 12)
         }
         // Clip the artwork itself while allowing the glass surface to draw its
         // own edge and refraction outside the panel's content.
         .clipShape(RoundedRectangle(cornerRadius: 16))
-        .modifier(DarkGlassSurface(interactive: false))
+        .modifier(DarkGlassSurface(interactive: false, samplingTopInset: hasVisibleBanner ? 160 : 0))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(game.displayName)游戏新闻")
         .task(id: game) {
@@ -66,26 +57,35 @@ struct GameNewsPanel: View {
                                 HStack(spacing: 8) {
                                     Text(post.title).lineLimit(1).truncationMode(.tail)
                                         .frame(maxWidth: .infinity, alignment: .leading)
-                                    Text(post.date).font(.body).monospacedDigit().foregroundStyle(.secondary)
+                                    Text(post.date)
+                                        .font(.body).monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                                 .font(.system(size: 14))
+                                .modifier(AdaptiveForegroundProtection())
                                 .frame(height: 32)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.link)
-                            .focusable()
+                            .focusEffectDisabled()
                             .onKeyPress(keys: [.return, .space], phases: .down) { _ in
                                 openURL(post.link)
                                 return .handled
                             }
                             .foregroundStyle(.primary)
-                            .help(post.title)
                             .accessibilityLabel(post.title)
                             .accessibilityValue(post.date)
                             .accessibilityHint("在默认浏览器中打开")
                         }
                     }
                 }
+                // Extend only the viewport into the panel's trailing padding.
+                // The matching content inset keeps titles/dates aligned with
+                // the category buttons while the scroller uses that outer lane.
+                .contentMargins(.trailing, horizontalInset, for: .scrollContent)
+                .contentMargins(.trailing, 0, for: .scrollIndicators)
+                .padding(.trailing, -horizontalInset)
                 .scrollDisabled(posts.count <= 3)
                 .id("\(game.rawValue)-\(model.category.rawValue)")
             }
@@ -95,6 +95,7 @@ struct GameNewsPanel: View {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("正在加载新闻…").font(.system(size: 14)).foregroundStyle(.secondary)
+                    .modifier(AdaptiveForegroundProtection())
             }.frame(minHeight: 56)
         }
     }
@@ -102,6 +103,7 @@ struct GameNewsPanel: View {
     private func statusRow(_ text: String, symbol: String) -> some View {
         Label(text, systemImage: symbol)
             .font(.system(size: 14)).foregroundStyle(.secondary)
+            .modifier(AdaptiveForegroundProtection())
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
     }
 }
@@ -135,7 +137,7 @@ private struct NewsBannerCarousel: View {
                     NewsBannerImageView(url: banner.imageURL, imageCache: imageCache)
                 }
                 .buttonStyle(.plain)
-                .focusable()
+                .focusEffectDisabled()
                 .onKeyPress(keys: [.return, .space], phases: .down) { _ in
                     openURL(banner.link)
                     return .handled
@@ -189,10 +191,13 @@ private struct NewsBannerCarousel: View {
                 .font(.body.weight(.semibold))
                 .frame(width: 32, height: 36)
                 .foregroundStyle(.white)
-                .modifier(DarkGlassSurface())
+                // These arrows cover the changing news banner, not the game
+                // artwork sampled for the rest of the launcher.
+                .modifier(DarkGlassSurface(adaptsToBackground: false))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .accessibilityLabel(label)
         .help(label)
     }

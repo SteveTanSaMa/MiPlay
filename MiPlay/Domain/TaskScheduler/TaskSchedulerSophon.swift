@@ -204,7 +204,10 @@ extension TaskScheduler {
             try await gameRegistry.updateGameVersion(id: game.id, version: result.version)
             try await gameRegistry.transitionGame(id: game.id, to: .installed)
             do {
-                try await installer.finalizeCommittedUpdate(destination: directory, game: game.type, holding: directoryLock)
+                let cleanupWarnings = try await installer.finalizeCommittedUpdate(destination: directory, game: game.type, holding: directoryLock)
+                for warning in cleanupWarnings {
+                    await logWriter.warning(warning, module: "SophonInstaller")
+                }
             } catch {
                 // A retained receipt must continue to block launch and expose
                 // the resume action if final cleanup could not be confirmed.

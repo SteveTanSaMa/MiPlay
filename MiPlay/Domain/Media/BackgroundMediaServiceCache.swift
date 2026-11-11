@@ -2,6 +2,7 @@
 // MiPlay
 
 @preconcurrency import Foundation
+import ImageIO
 
 // Source: Architecture Design -> ADR 012 -> cache helpers
 extension BackgroundMediaService {
@@ -190,17 +191,15 @@ extension BackgroundMediaService {
 
     /// 检查指定背景 ID 的所有缓存文件是否完整
     internal func allCacheFilesExist(for gameId: String, backgroundId: String) async -> Bool {
-        let subdir = "\(gameId)/\(backgroundId)"
-        // 动态模式需要 video.mp4 + background.png + theme.png
-        // 静态模式只需 background.png
+        // 图片优先使用原始 WebP，兼容旧版已生成的 PNG。
         let mode = backgroundModes[gameId] ?? .dynamic
         switch mode {
         case .dynamic:
             let hasVideo = await hasSubCache(for: gameId, backgroundId: backgroundId, type: .video, ext: "mp4")
-            let hasBg = await mediaCacheManager.hasCachedFile(for: subdir + "/background.png")
+            let hasBg = await cachedImageURL(for: gameId, backgroundId: backgroundId, type: .background) != nil
             return hasVideo && hasBg
         case .static:
-            return await mediaCacheManager.hasCachedFile(for: subdir + "/background.png")
+            return await cachedImageURL(for: gameId, backgroundId: backgroundId, type: .background) != nil
         case .custom:
             return false
         }
@@ -213,6 +212,31 @@ extension BackgroundMediaService {
         return await mediaCacheManager.cachedFileURL(forKey: filename, inDirectory: subdirectory)
     }
 
+    /// Prefer the exact downloaded image bytes. Old PNG-only installations
+    /// stay usable without a migration download or destructive cache cleanup.
+    internal func cachedImageURL(for gameId: String, backgroundId: String, type: AssetType) async -> URL? {
+        guard type == .background || type == .theme else { return nil }
+        for ext in ["webp", "png"] {
+            if await hasSubCache(for: gameId, backgroundId: backgroundId, type: type, ext: ext) {
+                return await cacheURL(gameId: gameId, backgroundId: backgroundId, type: type, ext: ext)
+            }
+        }
+        return nil
+    }
+
+    /// FFmpeg formerly rejected incomplete images before presentation. Keep
+    /// that boundary when displaying downloaded WebP directly, using macOS's
+    /// native decoder instead of producing another image file.
+    internal nonisolated static func isDecodableOriginalImage(at url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              CGImageSourceGetCount(source) > 0,
+              let image = CGImageSourceCreateImageAtIndex(
+                source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+              ) else { return false }
+        return image.width > 0 && image.height > 0
+    }
+
     /// ADR-019: 检查子目录缓存文件是否存在
     /// 0 字节文件视为无效（中断写入可能留下空文件），必须重新获取
     internal func hasSubCache(for gameId: String, backgroundId: String, type: AssetType, ext: String) async -> Bool {
@@ -222,6 +246,11 @@ extension BackgroundMediaService {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         let size = attributes?[.size] as? Int64 ?? 0
         guard size > 0 else { return false }
+        if ext == "webp", type == .background || type == .theme {
+            return await Task.detached(priority: .utility) {
+                Self.isDecodableOriginalImage(at: url)
+            }.value
+        }
         if type == .video, ext == "mp4" {
             let marker = await Task.detached(priority: .utility) {
                 try? String(contentsOfFile: url.path + ".quality", encoding: .utf8)

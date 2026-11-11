@@ -2,7 +2,276 @@
 import XCTest
 @testable import MiPlay
 
+@MainActor private final class ScreenshotDirectoryOpenProbe {
+    var urls: [URL] = []
+}
+
 @MainActor extension MiPlayCoreTests {
+    func testScreenshotDirectoryUsesResolvedBookmarkAndKeepsScopeUntilFinderOpens() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let screenshots = directory.appendingPathComponent("ScreenShot", isDirectory: true)
+        try FileManager.default.createDirectory(at: screenshots, withIntermediateDirectories: false)
+        var game = gameForDownloadPresentation()
+        game.location?.bookmarkData = Data([1])
+        game.location?.lastKnownPath = "/old-display-only-installation"
+        let fixture = try await makeScheduler(games: [game])
+        let counts = LockedBookmarkCounters()
+        let repository = GameFileSystemRepository(bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: directory, isStale: true) },
+            refresh: { _, _ in counts.incrementRefresh(); return Data([2]) },
+            startAccessing: { _ in counts.incrementStart(); return true },
+            stopAccessing: { _ in counts.incrementStop() }
+        ))
+        let opened = ScreenshotDirectoryOpenProbe()
+        let model = screenshotSettingsModel(fixture: fixture, repository: repository) { url in
+            XCTAssertEqual(counts.snapshot().0, 1)
+            XCTAssertEqual(counts.snapshot().1, 0, "The scope must outlive dispatch to Finder")
+            opened.urls.append(url)
+            return true
+        }
+        await model.openGameScreenshotDirectory(for: game.id)
+        XCTAssertEqual(opened.urls, [screenshots])
+        XCTAssertNil(model.errorMessage)
+        let saved = try await fixture.persistence.readAppData().games.first(where: { $0.id == game.id })
+        XCTAssertEqual(saved?.location?.lastKnownPath, directory.path)
+        XCTAssertEqual(saved?.location?.bookmarkData, Data([2]))
+        XCTAssertEqual(counts.snapshot().0, 1)
+        XCTAssertEqual(counts.snapshot().1, 1)
+        XCTAssertEqual(counts.snapshot().2, 1)
+    }
+
+    func testScreenshotDirectoryMissingFileAndFinderFailuresAreReportedWithoutCreatingFolders() async throws {
+        for kind in ["missing", "file", "finderFailure"] {
+            let directory = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let screenshots = directory.appendingPathComponent("ScreenShot", isDirectory: true)
+            if kind == "file" { try Data("not a folder".utf8).write(to: screenshots) }
+            if kind == "finderFailure" { try FileManager.default.createDirectory(at: screenshots, withIntermediateDirectories: false) }
+            var game = gameForDownloadPresentation()
+            game.location?.bookmarkData = Data([1])
+            game.location?.lastKnownPath = directory.path
+            let fixture = try await makeScheduler(games: [game])
+            let counts = LockedBookmarkCounters()
+            let repository = GameFileSystemRepository(bookmarkResolver: BookmarkResolver(
+                resolve: { _ in .init(url: directory, isStale: false) }, refresh: { _, _ in Data([2]) },
+                startAccessing: { _ in counts.incrementStart(); return true },
+                stopAccessing: { _ in counts.incrementStop() }
+            ))
+            let opened = ScreenshotDirectoryOpenProbe()
+            let model = screenshotSettingsModel(fixture: fixture, repository: repository) { url in
+                opened.urls.append(url)
+                return false
+            }
+            await model.openGameScreenshotDirectory(for: game.id)
+            switch kind {
+            case "missing":
+                XCTAssertTrue(model.errorMessage?.contains("尚未生成") == true)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: screenshots.path))
+                XCTAssertTrue(opened.urls.isEmpty)
+            case "file":
+                XCTAssertTrue(model.errorMessage?.contains("不是文件夹") == true)
+                XCTAssertTrue(opened.urls.isEmpty)
+            default:
+                XCTAssertTrue(model.errorMessage?.contains("访达") == true)
+                XCTAssertEqual(opened.urls, [screenshots])
+            }
+            XCTAssertEqual(counts.snapshot().0, 1)
+            XCTAssertEqual(counts.snapshot().1, 1)
+        }
+    }
+
+    func testScreenshotDirectoryRejectsRevokedAuthorizationAndCancellationWithoutOpeningFinder() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("ScreenShot"), withIntermediateDirectories: false)
+        var game = gameForDownloadPresentation()
+        game.location?.bookmarkData = Data([1])
+        game.location?.lastKnownPath = directory.path
+        let fixture = try await makeScheduler(games: [game])
+        let counts = LockedBookmarkCounters()
+        let repository = GameFileSystemRepository(bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: directory, isStale: false) }, refresh: { _, _ in Data([2]) },
+            startAccessing: { _ in counts.incrementStart(); return false },
+            stopAccessing: { _ in counts.incrementStop() }
+        ))
+        let opened = ScreenshotDirectoryOpenProbe()
+        let model = screenshotSettingsModel(fixture: fixture, repository: repository) { url in
+            opened.urls.append(url)
+            return true
+        }
+        await model.openGameScreenshotDirectory(for: game.id)
+        XCTAssertTrue(model.errorMessage?.contains("安全访问") == true)
+        XCTAssertEqual(counts.snapshot().0, 1)
+        XCTAssertEqual(counts.snapshot().1, 0)
+        XCTAssertTrue(opened.urls.isEmpty)
+        model.clearError()
+        let cancelled = Task { @MainActor in await model.openGameScreenshotDirectory(for: game.id) }
+        cancelled.cancel()
+        await cancelled.value
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(counts.snapshot().0, 1)
+        XCTAssertTrue(opened.urls.isEmpty)
+        await model.openGameScreenshotDirectory(for: "not-located")
+        XCTAssertTrue(model.errorMessage?.contains("尚未定位") == true)
+        XCTAssertTrue(opened.urls.isEmpty)
+    }
+
+    private func screenshotSettingsModel(
+        fixture: SchedulerFixture, repository: GameFileSystemRepository,
+        opener: @escaping @MainActor @Sendable (URL) -> Bool
+    ) -> SettingsViewModel {
+        SettingsViewModel(systemDetector: SystemEnvironmentDetector(), wineVersionManager: fixture.wineManager,
+                          gameRegistry: fixture.registry, fileSystemRepository: repository, taskScheduler: fixture.scheduler,
+                          performanceOptionManager: PerformanceOptionManager(persistenceStore: fixture.persistence, logWriter: fixture.logger),
+                          screenshotDirectoryOpener: opener)
+    }
+
+    func testGameRailMarkerUsesDestinationInkBeforeMovingAndKeepsDragAlignment() throws {
+        let image = BackgroundContrastImage(width: 2, height: 2, rgba: [
+            255, 255, 255, 255, 255, 255, 255, 255,
+            0, 0, 0, 255, 0, 0, 0, 255
+        ])
+        let background = BackgroundContrastContext(snapshot: BackgroundContrastSnapshot(image: image, theme: nil),
+                                                   viewport: CGSize(width: 300, height: 300))
+        let rail = CGRect(x: 30, y: 0, width: 76, height: 306)
+        let before = GameRailMarkerPlacement(railFrame: rail, slotIndex: 0)
+        let after = GameRailMarkerPlacement(railFrame: rail, slotIndex: 2)
+        XCTAssertEqual(before.samplingFrame, CGRect(x: 31, y: 32, width: 3, height: 20))
+        XCTAssertEqual(after.samplingFrame, CGRect(x: 31, y: 184, width: 3, height: 20))
+        XCTAssertFalse(GameSelectionMarkerStyle(background: background, frame: before.samplingFrame).palette.usesLightText)
+        XCTAssertTrue(GameSelectionMarkerStyle(background: background, frame: after.samplingFrame).palette.usesLightText,
+                      "The destination ink is available in the same update, without observing the moved marker")
+        var drag = try XCTUnwrap(GameRailDragSession(type: .genshinImpact, order: GameType.allCases))
+        drag.update(translation: CGSize(width: 7, height: 150))
+        let dragged = GameRailMarkerPlacement(railFrame: rail,
+                                              slotIndex: try XCTUnwrap(drag.order.firstIndex(of: .genshinImpact)),
+                                              dragOffset: drag.offset)
+        XCTAssertEqual(dragged.samplingFrame.minX, before.samplingFrame.minX + 7)
+        XCTAssertEqual(dragged.samplingFrame.minY, before.samplingFrame.minY + 150)
+        let narrowRail = GameRailMarkerPlacement(railFrame: CGRect(x: 36, y: 0, width: 64, height: 306), slotIndex: 0)
+        XCTAssertEqual(narrowRail.samplingFrame, before.samplingFrame)
+    }
+
+    func testBackgroundContrastLibrarySwitchesWarmGamesWithoutFallbackAndBoundsHistory() throws {
+        let a = BackgroundMedia(imagePath: "/a.webp"), b = BackgroundMedia(imagePath: "/b.webp", themePath: "/theme.webp")
+        let c = BackgroundMedia(imagePath: "/c.webp")
+        let ka = try XCTUnwrap(BackgroundContrastMediaKey(a)), kb = try XCTUnwrap(BackgroundContrastMediaKey(b))
+        let kc = try XCTUnwrap(BackgroundContrastMediaKey(c))
+        let dark = BackgroundContrastSnapshot(image: BackgroundContrastImage(width: 1, height: 1, rgba: [0, 0, 0, 255]), theme: nil)
+        let light = BackgroundContrastSnapshot(image: BackgroundContrastImage(width: 1, height: 1, rgba: [255, 255, 255, 255]), theme: nil)
+        var library = BackgroundContrastLibrary(capacity: 2)
+        library.insert(dark, for: ka)
+        library.insert(light, for: kb)
+        XCTAssertEqual(library.snapshot(for: ka), dark)
+        XCTAssertEqual(library.snapshot(for: kb), light)
+        XCTAssertEqual(BackgroundContrastMediaKey.preloadOrder(selected: b, available: [c, a, b, a]), [kb, ka, kc])
+        XCTAssertEqual(BackgroundContrastMediaKey.preloadOrder(selected: b, available: [a, b, c]), [kb, ka, kc])
+        library.insert(light, for: ka)
+        XCTAssertEqual(library.snapshot(for: ka), light, "Background refresh replaces the cached colors")
+        library.insert(dark, for: kc)
+        XCTAssertEqual(library.count, 2)
+        XCTAssertNil(library.snapshot(for: kb))
+        library.remove(ka)
+        XCTAssertNil(library.snapshot(for: ka))
+    }
+
+    func testGameRailDragKeepsPointerAlignedWhenCrossingAndReversingSlots() throws {
+        let order: [GameType] = [.genshinImpact, .honkaiStarRail, .zenlessZoneZero]
+        var drag = try XCTUnwrap(GameRailDragSession(type: .genshinImpact, order: order))
+        drag.update(translation: CGSize(width: 7, height: 37))
+        XCTAssertEqual(drag.order, order)
+        drag.update(translation: CGSize(width: 7, height: 45))
+        XCTAssertEqual(drag.order, [.honkaiStarRail, .genshinImpact, .zenlessZoneZero])
+        XCTAssertEqual(drag.offset.width, 7)
+        XCTAssertEqual(GameRailDragSession.stride + drag.offset.height, 45)
+        drag.update(translation: CGSize(width: -4, height: 150))
+        XCTAssertEqual(drag.order, [.honkaiStarRail, .zenlessZoneZero, .genshinImpact])
+        XCTAssertEqual(2 * GameRailDragSession.stride + drag.offset.height, 150)
+        drag.update(translation: .zero)
+        XCTAssertEqual(drag.order, order, "Returning to the start must undo the local preview")
+        XCTAssertEqual(drag.offset, .zero)
+        XCTAssertEqual(drag.originalOrder, order, "Previewing a drag must not commit a new order")
+    }
+
+    func testGameRailDragClampsLargeMovesAndExcludesSettingsAndOutsideDrops() throws {
+        let order: [GameType] = [.genshinImpact, .honkaiStarRail, .zenlessZoneZero]
+        var drag = try XCTUnwrap(GameRailDragSession(type: .zenlessZoneZero, order: order))
+        drag.update(translation: CGSize(width: 0, height: -1000))
+        XCTAssertEqual(drag.order, [.zenlessZoneZero, .genshinImpact, .honkaiStarRail])
+        drag.update(translation: CGSize(width: 0, height: 1000))
+        XCTAssertEqual(drag.order, order)
+        let lastValid = drag
+        drag.update(translation: CGSize(width: CGFloat.infinity, height: CGFloat.nan))
+        XCTAssertEqual(drag, lastValid)
+        XCTAssertTrue(drag.acceptsDrop(at: CGPoint(x: 32, y: 42)))
+        XCTAssertTrue(drag.acceptsDrop(at: CGPoint(x: 32, y: 194)))
+        XCTAssertFalse(drag.acceptsDrop(at: CGPoint(x: 32, y: 258)), "Settings stays fixed below the game slots")
+        XCTAssertFalse(drag.acceptsDrop(at: CGPoint(x: 130, y: 118)))
+        XCTAssertFalse(drag.acceptsDrop(at: CGPoint(x: 32, y: -20)))
+        XCTAssertFalse(drag.acceptsDrop(at: CGPoint(x: CGFloat.nan, y: 42)))
+    }
+
+    func testLaunchProgressAndCancellationTargetFollowSelectedGame() async throws {
+        let a = gameForDownloadPresentation()
+        let b = gameForDownloadPresentation(type: .zenlessZoneZero)
+        let fixture = try await makeScheduler(games: [a, b])
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger)
+        await model.refreshGames()
+        model.selectGame(id: a.id)
+        var taskA = ScheduledTask(type: .gameLaunch, gameId: a.id)
+        taskA.state = .running
+        taskA.phaseDescription = "A 正在准备"
+        await model.project(taskA)
+        XCTAssertEqual(model.activeTaskId, taskA.id)
+        XCTAssertEqual(model.launchProgress?.phase, "A 正在准备")
+
+        model.selectGame(id: b.id)
+        XCTAssertNil(model.activeTaskId)
+        XCTAssertNil(model.launchProgress)
+        var taskB = ScheduledTask(type: .gameLaunch, gameId: b.id)
+        taskB.state = .running
+        taskB.phaseDescription = "B 正在准备"
+        await model.project(taskB)
+        taskA.phaseDescription = "A 已确认进程"
+        await model.project(taskA)
+        XCTAssertEqual(model.activeTaskId, taskB.id)
+        XCTAssertEqual(model.launchProgress?.phase, "B 正在准备")
+
+        taskA.state = .completed
+        taskA.outcome = "runningConfirmed"
+        await model.project(taskA)
+        XCTAssertEqual(model.launchProgress?.phase, "B 正在准备")
+        model.selectGame(id: a.id)
+        XCTAssertNil(model.launchProgress)
+        model.selectGame(id: b.id)
+        XCTAssertEqual(model.activeTaskId, taskB.id)
+    }
+
+    func testLaunchEnvironmentScopeSurvivesRestartAndLegacyDefaultsStayShared() async throws {
+        let a = gameForDownloadPresentation()
+        let b = gameForDownloadPresentation(type: .zenlessZoneZero)
+        let fixture = try await makeScheduler(games: [a, b])
+        try await fixture.registry.transitionGame(id: a.id, to: .launching, environmentScope: "perGame")
+        try await fixture.registry.transitionGame(id: b.id, to: .launching)
+        let committed = try await fixture.persistence.readAppData()
+        XCTAssertEqual(committed.wineLaunchScopes[a.id], "perGame")
+        XCTAssertNil(committed.wineLaunchScopes[b.id])
+        await fixture.registry.initialize()
+        let records = await fixture.registry.pendingRecoveryRecords()
+        XCTAssertEqual(records.first(where: { $0.gameID == a.id })?.payload["wineEnvironmentScope"], "perGame")
+        XCTAssertNil(records.first(where: { $0.gameID == b.id })?.payload["wineEnvironmentScope"])
+        let exit = try await fixture.registry.recordProcessExitRecovery(
+            gameID: a.id, processID: UUID(), statusCode: 0, terminatedBySignal: false,
+            detail: "prefix cleanup pending", environmentScope: "perGame"
+        )
+        XCTAssertEqual(exit.payload["wineEnvironmentScope"], "perGame")
+        let legacy = try JSONDecoder().decode(AppData.self, from: Data("{\"schemaVersion\":4}".utf8))
+        XCTAssertTrue(legacy.wineLaunchScopes.isEmpty)
+    }
+
     func testPredownloadDiscoveryAndSubmissionKeepInstalledGameState() async throws {
         let game = gameForDownloadPresentation()
         let fixture = try await makeScheduler(games: [game])
@@ -249,6 +518,52 @@ import XCTest
             let persistedAfter = try await store.readAppData().games
             XCTAssertEqual(after, before)
             XCTAssertEqual(persistedAfter, persistedBefore)
+        }
+    }
+
+    func testContinueUpdateRequestsDirectoryOnlyWhenAccessIsMissingAndAutomaticallyResumes() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data("fixture executable".utf8).write(to: directory.appendingPathComponent("YuanShen.exe"))
+        let selected = try directoryURLWithNativeSecurityScope(directory)
+        for hasAccess in [true, false] {
+            var game = gameForDownloadPresentation()
+            game.state = .gameUpdating
+            game.location = try GameFileSystemRepository().makeGameLocation(gameID: game.id, for: selected, scope: .readWrite)
+            if !hasAccess { game.location?.bookmarkData = Data([1]) }
+            let fixture = try await makeScheduler(games: [game])
+            let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                         persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                         logWriter: fixture.logger)
+            await model.refreshGames()
+            model.selectGame(id: game.id)
+
+            var prompts = 0
+            if !hasAccess {
+                await model.performPrimaryAction { target in
+                    prompts += 1
+                    XCTAssertEqual(target.installPath, game.installPath)
+                    return nil
+                }
+                XCTAssertEqual(prompts, 1)
+                XCTAssertNil(model.gameDownloadTasks[game.id])
+                XCTAssertNil(model.errorMessage)
+            }
+
+            await model.performPrimaryAction { target in
+                prompts += 1
+                XCTAssertEqual(target.id, game.id)
+                return selected
+            }
+            XCTAssertEqual(prompts, hasAccess ? 0 : 2)
+            XCTAssertNil(model.errorMessage)
+            let task = try XCTUnwrap(model.gameDownloadTasks[game.id])
+            XCTAssertEqual(task.context["recoveryOnly"], "true")
+            let completed = try await waitForTask(task.id, scheduler: fixture.scheduler)
+            XCTAssertEqual(completed.outcome, "gameRecovered")
+            let registered = await fixture.registry.getGame(by: game.id)
+            XCTAssertEqual(registered?.state, .installed)
+            XCTAssertNotEqual(registered?.location?.bookmarkData, Data([1]))
         }
     }
 
@@ -745,19 +1060,19 @@ import XCTest
     }
 
     func testPrimaryButtonAndSettingsAccessibilityContractsAreStable() {
-        let enabled = LibraryViewModel.PrimaryButtonState.enabled(label: "启动", action: .launch)
+        let enabled = LibraryViewModel.PrimaryButtonState.enabled(label: "启动游戏", action: .launch)
         XCTAssertTrue(enabled.isEnabled)
-        XCTAssertEqual(enabled.label, "启动")
+        XCTAssertEqual(enabled.label, "启动游戏")
         if case .launch = enabled.action {
             // Expected action mapping.
         } else {
             XCTFail("Expected launch action")
         }
 
-        let failed = LibraryViewModel.PrimaryButtonState.enabled(label: "启动", action: .launch)
+        let failed = LibraryViewModel.PrimaryButtonState.enabled(label: "启动游戏", action: .launch)
         XCTAssertTrue(failed.isEnabled)
-        XCTAssertEqual(failed.label, "启动")
-        XCTAssertEqual(GameStateMachine().suggestedAction(for: .launchFailed), "启动")
+        XCTAssertEqual(failed.label, "启动游戏")
+        XCTAssertEqual(GameStateMachine().suggestedAction(for: .launchFailed), "启动游戏")
 
         let disabled = LibraryViewModel.PrimaryButtonState.disabled("启动中…")
         XCTAssertFalse(disabled.isEnabled)
@@ -970,16 +1285,19 @@ import XCTest
         XCTAssertEqual(settingsWindow.closeCount, 1, "点击主窗口必须关闭设置窗口")
     }
 
-    func testSettingsActivationRestoresMainAppearanceWithoutTakingKeyboardFocus() async throws {
-        // 测试宿主由 Xcode 在后台启动，用记录窗口验证通知链与 API 调用，
-        // 实际 main/key 状态及玻璃外观由 ProbeMainWindowFocus 验证。
+    func testSettingsActivationDoesNotRetakeMainOrKeyboardFocusAndMovesToCurrentSpace() async {
+        // Settings keeps keyboard input without taking the main-window role.
+        // Drain already queued notification work so the former asynchronous
+        // makeMain workaround would also be detected by this regression test.
         final class RecordingWindow: NSWindow {
             var simulatedVisibility = true
             var simulatedKey = false
+            var simulatedActiveSpace = true
             var makeMainCount = 0
             var makeKeyCount = 0
             override var isVisible: Bool { simulatedVisibility }
             override var isKeyWindow: Bool { simulatedKey }
+            override var isOnActiveSpace: Bool { simulatedActiveSpace }
             override func makeMain() { makeMainCount += 1 }
             override func makeKey() { makeKeyCount += 1 }
             override func close() { simulatedVisibility = false }
@@ -988,15 +1306,21 @@ import XCTest
         let mainWindow = RecordingWindow()
         let settingsWindow = RecordingWindow()
         settingsWindow.simulatedKey = true
+        settingsWindow.collectionBehavior.insert(.canJoinAllSpaces)
         delegate.registerMainWindow(mainWindow)
         delegate.registerSettingsWindow(settingsWindow)
         // 重复注册不应导致通知被处理多次。
         delegate.registerSettingsWindow(settingsWindow)
+        XCTAssertTrue(settingsWindow.collectionBehavior.contains(.moveToActiveSpace))
+        XCTAssertFalse(settingsWindow.collectionBehavior.contains(.canJoinAllSpaces))
 
         NotificationCenter.default.post(name: NSWindow.didBecomeMainNotification, object: settingsWindow)
-        try await Task.sleep(for: .milliseconds(20))
-        XCTAssertEqual(mainWindow.makeMainCount, 1)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(mainWindow.makeMainCount, 0, "玻璃外观不能通过重新切换 main 来恢复")
         XCTAssertEqual(mainWindow.makeKeyCount, 0, "保留活动外观不能抢走设置窗口的键盘焦点")
+        XCTAssertTrue(settingsWindow.isKeyWindow)
         XCTAssertTrue(settingsWindow.isVisible)
 
         delegate.toggleSettings { XCTFail("设置已打开时应关闭") }
@@ -1006,11 +1330,91 @@ import XCTest
         XCTAssertTrue(requestedOpen, "关闭后仍可再次打开设置")
 
         settingsWindow.simulatedVisibility = true
+        settingsWindow.simulatedActiveSpace = false
+        requestedOpen = false
+        delegate.toggleSettings { requestedOpen = true }
+        XCTAssertTrue(requestedOpen, "设置在其它桌面时应请求激活，带到当前桌面")
+        XCTAssertTrue(settingsWindow.isVisible, "其它桌面中的可见设置不能被当作关闭操作")
+
+        settingsWindow.simulatedActiveSpace = true
         NotificationCenter.default.post(name: NSWindow.didBecomeMainNotification, object: settingsWindow)
-        try await Task.sleep(for: .milliseconds(20))
-        XCTAssertEqual(mainWindow.makeMainCount, 2)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(mainWindow.makeMainCount, 0)
+        XCTAssertEqual(mainWindow.makeKeyCount, 0)
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: mainWindow)
         XCTAssertFalse(settingsWindow.isVisible, "点击主窗口仍应关闭设置")
+    }
+
+    func testSettingsPanelAcceptsKeyboardWithoutTakingMainWindowAndKeepsRegularWindowBehavior() {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 448),
+            styleMask: [.titled, .closable, .utilityWindow],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isReleasedWhenClosed = false
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = true
+        panel.collectionBehavior.insert(.canJoinAllSpaces)
+        XCTAssertFalse(panel.canBecomeMain)
+        XCTAssertTrue(panel.canBecomeKey)
+
+        let delegate = AppDelegate()
+        delegate.registerSettingsWindow(panel)
+        delegate.registerSettingsWindow(panel)
+
+        XCTAssertFalse(panel.canBecomeMain, "设置面板不能夺走主窗口的 main 状态后再恢复")
+        XCTAssertTrue(panel.canBecomeKey, "设置内的文本框和快捷键必须正常接收输入")
+        XCTAssertFalse(panel.isFloatingPanel)
+        XCTAssertEqual(panel.level, .normal)
+        XCTAssertFalse(panel.hidesOnDeactivate, "切换到其它应用时设置仍应保留")
+        XCTAssertTrue(panel.collectionBehavior.contains(.moveToActiveSpace))
+        XCTAssertFalse(panel.collectionBehavior.contains(.canJoinAllSpaces))
+    }
+
+    func testSettingsChromeRestoresNativeControlsWithoutChangingPanelRoleOrFrame() throws {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 100, y: 200, width: 800, height: 448),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .utilityWindow, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        panel.isReleasedWhenClosed = false
+        let delegate = AppDelegate()
+        delegate.registerSettingsWindow(panel)
+        let originalFrame = panel.frame
+        let controls: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        let actions = controls.map { panel.standardWindowButton($0)?.action }
+
+        SettingsWindowChrome.configure(panel)
+        let toolbar = try XCTUnwrap(panel.toolbar)
+        for _ in 0..<3 {
+            SettingsWindowChrome.configure(panel)
+            panel.layoutIfNeeded()
+        }
+
+        XCTAssertEqual(panel.frame, originalFrame)
+        XCTAssertFalse(panel.canBecomeMain)
+        XCTAssertTrue(panel.canBecomeKey)
+        XCTAssertFalse(panel.isFloatingPanel)
+        XCTAssertFalse(panel.hidesOnDeactivate)
+        XCTAssertTrue(panel.collectionBehavior.contains(.moveToActiveSpace))
+        XCTAssertFalse(panel.styleMask.contains(.utilityWindow))
+        XCTAssertTrue(panel.styleMask.contains(.fullSizeContentView))
+        XCTAssertTrue(panel.toolbar === toolbar, "Repeated updates must reuse the native toolbar")
+        XCTAssertEqual(panel.titlebarSeparatorStyle, .none)
+
+        for (index, type) in controls.enumerated() {
+            let button = try XCTUnwrap(panel.standardWindowButton(type))
+            let rect = button.convert(button.bounds, to: nil)
+            XCTAssertEqual(rect.size, NSSize(width: 14, height: 14))
+            XCTAssertEqual(rect.minX, 19 + CGFloat(index) * 23, accuracy: 0.5)
+            XCTAssertEqual(panel.frame.height - rect.maxY, 19, accuracy: 0.5)
+            XCTAssertTrue(button.target as? NSWindow === panel)
+            XCTAssertEqual(button.action, actions[index], "Use the system window-control actions")
+        }
     }
 
 }

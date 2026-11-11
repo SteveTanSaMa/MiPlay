@@ -31,6 +31,7 @@ struct GameDownloadTaskView: View {
                     }
                     if task.cancellationPolicy != .notCancellable {
                         Button(GameDownloadPresentation.pauseButtonLabel(for: task), action: cancel)
+                            .focusEffectDisabled()
                             .controlSize(.small)
                     }
                 }
@@ -72,6 +73,7 @@ struct GameDownloadTaskView: View {
             }
             if let resume, task.state == .failed || task.state == .cancelled {
                 Button(GameDownloadPresentation.resumeButtonLabel(for: task), action: resume)
+                    .focusEffectDisabled()
                     .controlSize(.small)
                     .help("校验已保存的资源和安装进度后继续")
             }

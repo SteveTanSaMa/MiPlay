@@ -209,13 +209,14 @@ extension SophonInstaller {
     }
 
     /// The registry must durably save the version and installed state first.
+    @discardableResult
     public func finalizeCommittedUpdate(destination: URL, game: GameType,
-                                        holding suppliedLock: SophonDirectoryLock? = nil) throws {
+                                        holding suppliedLock: SophonDirectoryLock? = nil) throws -> [String] {
         let root = try canonicalDestination(destination)
         try validateRoot(root)
         let lock = try operationLock(at: root, holding: suppliedLock)
         defer { if suppliedLock == nil { lock.release() } }
-        guard let journal = try incrementalJournal(at: root, game: game) else { return }
+        guard let journal = try incrementalJournal(at: root, game: game) else { return [] }
         guard journal.committed, journal.completedCount == journal.operations.count, journal.activeIndex == nil else {
             throw SophonProtocolError.corrupt("分批更新尚未完成，必须继续更新")
         }
@@ -226,6 +227,8 @@ extension SophonInstaller {
         try fm.removeItem(at: root.appendingPathComponent(transactionName))
         incrementalReceiptDigest = nil
         try syncIncrementalDirectory(root)
+        return SophonResumeCache.cleanupCommittedUpdate(destination: root, game: game,
+            identity: journal.identity, targetVersion: journal.targetVersion)
     }
 
     func runIncrementalUpdate(game: GameType, destination: URL, mode: SophonInstallMode,

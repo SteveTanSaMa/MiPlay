@@ -37,7 +37,7 @@ extension GameRegistry {
         }
         let initialGame = games[index]
         guard ![GameBusinessState.running, .launching, .gameUpdating].contains(initialGame.state) else {
-            throw RegistrationError.recoveryRequired("游戏正在运行或更新，请先完成当前操作；中断更新可在设置中重新授权或恢复")
+            throw RegistrationError.recoveryRequired("请先结束运行中的游戏或完成更新。更新中断后，可在主窗口点击「继续更新」，并按提示选择原游戏目录。")
         }
 
         var isDirectory: ObjCBool = false
@@ -375,20 +375,23 @@ extension GameRegistry {
         processID: UUID,
         statusCode: Int32,
         terminatedBySignal: Bool,
-        detail: String
+        detail: String,
+        environmentScope: String? = nil
     ) async throws -> RecoveryRecord {
         let target = GameBusinessState.installed
+        var payload = [
+            "processID": processID.uuidString,
+            "statusCode": String(statusCode),
+            "terminatedBySignal": String(terminatedBySignal)
+        ]
+        payload["wineEnvironmentScope"] = environmentScope
         let record = RecoveryRecord(
             kind: "processExit",
             gameID: gameID,
             target: target.rawValue,
             phase: "exitStateCommit",
             detail: detail,
-            payload: [
-                "processID": processID.uuidString,
-                "statusCode": String(statusCode),
-                "terminatedBySignal": String(terminatedBySignal)
-            ]
+            payload: payload
         )
         do {
             let existing = try await persistenceStore.readAppData().recoveryRecords.first(where: {
@@ -423,6 +426,44 @@ extension GameRegistry {
             throw RegistrationError.recoveryRequired(
                 "进程退出恢复事实无法持久化 (\(record.id)): \(error.localizedDescription)"
             )
+        }
+        return record
+    }
+
+    /// A launch can leave Wine preparation work to recover before a game
+    /// process exists. Record that distinction instead of inventing an exit.
+    @discardableResult
+    public func recordLaunchPreparationRecovery(
+        gameID: String,
+        operationID: UUID,
+        detail: String,
+        environmentScope: String = "perGame"
+    ) async throws -> RecoveryRecord {
+        let record = RecoveryRecord(
+            id: "launch-preparation-\(operationID.uuidString)",
+            kind: "restartReconciliation", gameID: gameID,
+            target: GameBusinessState.installed.rawValue,
+            phase: "preparationCleanup", detail: detail,
+            payload: ["operationID": operationID.uuidString,
+                      "gameProcessStarted": "false",
+                      "wineEnvironmentScope": environmentScope]
+        )
+        do {
+            if let existing = try await persistenceStore.readAppData().recoveryRecords.first(where: {
+                $0.id == record.id && $0.resolvedAt == nil
+            }) { return existing }
+            try await persistenceStore.updateAppData { data in
+                if !data.recoveryRecords.contains(where: { $0.id == record.id }) {
+                    data.recoveryRecords.append(record)
+                }
+            }
+        } catch {
+            inMemoryRecoveryRecords[record.id] = record
+            do { try await persistenceStore.writeRecoveryGuard(record) }
+            catch {
+                await logWriter.error("启动准备恢复保护无法持久化: \(error.localizedDescription)", module: "GameRegistry")
+            }
+            throw RegistrationError.recoveryRequired("启动准备恢复事实无法持久化 (\(record.id)): \(error.localizedDescription)")
         }
         return record
     }
@@ -534,16 +575,15 @@ extension GameRegistry {
 
             let oldState = games[index].state
             games[index].state = try stateMachine.transition(from: oldState, to: .launchFailed)
+            var payload = ["reason": "interruptedAfterRestart", "previousState": oldState.rawValue]
+            payload["wineEnvironmentScope"] = data.wineLaunchScopes[games[index].id]
             let record = RecoveryRecord(
                 kind: "restartReconciliation",
                 gameID: games[index].id,
                 target: GameBusinessState.launchFailed.rawValue,
                 phase: "restartReconciliation",
                 detail: "应用重启后无法验证旧游戏进程，已保守标记为启动失败",
-                payload: [
-                    "reason": "interruptedAfterRestart",
-                    "previousState": oldState.rawValue
-                ]
+                payload: payload
             )
             recoveries.append(record)
             changed = true

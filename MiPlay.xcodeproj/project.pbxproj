@@ -20,6 +20,8 @@
 		F10000010000000000000009 /* TestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000009 /* TestSupport.swift */; };
 		F1000001000000000000000A /* LaunchOptimizationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000A /* LaunchOptimizationTests.swift */; };
 		F1000001000000000000000B /* GameNewsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000B /* GameNewsTests.swift */; };
+		F1000001000000000000000C /* BackgroundContrastPaletteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000C /* BackgroundContrastPaletteTests.swift */; };
+		F1000001000000000000000D /* DXMTReleaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000D /* DXMTReleaseTests.swift */; };
 		F40000010000000000000001 /* RuntimeAssets in Resources */ = {isa = PBXBuildFile; fileRef = F30000010000000000000001 /* RuntimeAssets */; };
 /* End PBXBuildFile section */
 
@@ -49,6 +51,8 @@
 		F20000010000000000000009 /* TestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestSupport.swift; sourceTree = "<group>"; };
 		F2000001000000000000000A /* LaunchOptimizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchOptimizationTests.swift; sourceTree = "<group>"; };
 		F2000001000000000000000B /* GameNewsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameNewsTests.swift; sourceTree = "<group>"; };
+		F2000001000000000000000C /* BackgroundContrastPaletteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundContrastPaletteTests.swift; sourceTree = "<group>"; };
+		F2000001000000000000000D /* DXMTReleaseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DXMTReleaseTests.swift; sourceTree = "<group>"; };
 		F30000010000000000000001 /* RuntimeAssets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = RuntimeAssets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -118,6 +122,8 @@
 				F20000010000000000000009 /* TestSupport.swift */,
 				F2000001000000000000000A /* LaunchOptimizationTests.swift */,
 				F2000001000000000000000B /* GameNewsTests.swift */,
+				F2000001000000000000000C /* BackgroundContrastPaletteTests.swift */,
+				F2000001000000000000000D /* DXMTReleaseTests.swift */,
 			);
 			path = MiPlayTests;
 			sourceTree = "<group>";
@@ -229,6 +235,8 @@
 				F10000010000000000000009 /* TestSupport.swift in Sources */,
 				F1000001000000000000000A /* LaunchOptimizationTests.swift in Sources */,
 				F1000001000000000000000B /* GameNewsTests.swift in Sources */,
+				F1000001000000000000000C /* BackgroundContrastPaletteTests.swift in Sources */,
+				F1000001000000000000000D /* DXMTReleaseTests.swift in Sources */,
 			);
 		};
 /* End PBXSourcesBuildPhase section */

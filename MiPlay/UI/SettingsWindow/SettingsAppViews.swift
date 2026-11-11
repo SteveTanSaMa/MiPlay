@@ -5,34 +5,6 @@
 
 import SwiftUI
 
-/// A shared minimum row height keeps controls aligned while allowing longer
-/// labels to grow naturally instead of being clipped.
-extension View {
-    func settingsRowLayout() -> some View {
-        frame(minHeight: 44, alignment: .center)
-    }
-}
-
-/// The system switch style aligns with a multiline label's first baseline in a
-/// Form. Lay out the label and native switch explicitly so their centers match.
-struct CenteredSettingsToggleStyle: ToggleStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            configuration.label
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Toggle("", isOn: configuration.$isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-        }
-        .frame(minHeight: 44)
-        .accessibilityRepresentation {
-            Toggle(isOn: configuration.$isOn) { configuration.label }
-                .toggleStyle(.switch)
-        }
-    }
-}
-
 // Source: UI Design -> Settings panels
 // 用户指令：设置界面尽可能精简；诊断信息移入「关于」。
 
@@ -54,7 +26,7 @@ struct GeneralSettingsView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Metal HUD")
-                        Text("显示帧率、GPU 时间与渲染分辨率。")
+                        Text("显示帧率、GPU 时间与渲染分辨率")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -63,7 +35,7 @@ struct GeneralSettingsView: View {
                 .controlSize(.small)
                 .settingsRowLayout()
                 .accessibilityLabel("Metal HUD")
-                .accessibilityHint("显示帧率、GPU 时间与渲染分辨率。")
+                .accessibilityHint("显示帧率、GPU 时间与渲染分辨率")
 
                 Toggle(isOn: Binding(
                     get: { settingsViewModel.gameEnvironmentSettings.fpsUnlock },
@@ -82,7 +54,7 @@ struct GeneralSettingsView: View {
                 .controlSize(.small)
                 .settingsRowLayout()
                 .accessibilityLabel("解锁帧率上限")
-                .accessibilityHint("适用于原神和崩坏：星穹铁道。")
+                .accessibilityHint("适用于原神和崩坏：星穹铁道")
 
                 Toggle(isOn: Binding(
                     get: { settingsViewModel.gameEnvironmentSettings.dlssCompatibility },
@@ -90,7 +62,7 @@ struct GeneralSettingsView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("DLSS 兼容（实验性）")
-                        Text("支持的 DirectX 11 游戏可使用 MetalFX 时间缩放；不支持帧生成。")
+                        Text("支持的 DirectX 11 游戏可使用 MetalFX 时间缩放；不支持帧生成")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -98,9 +70,9 @@ struct GeneralSettingsView: View {
                 .toggleStyle(CenteredSettingsToggleStyle())
                 .controlSize(.small)
                 .settingsRowLayout()
-                .help("需要游戏原生支持 DLSS。在游戏内选择 DLSS 质量档位；可能影响兼容性，建议仅在需要时开启。")
+                .help("需要游戏原生支持 DLSS。在游戏内选择 DLSS 质量档位；可能影响兼容性，建议仅在需要时开启")
                 .accessibilityLabel("DLSS 兼容（实验性）")
-                .accessibilityHint("需要游戏原生支持 DLSS。在游戏内选择质量档位，可能影响兼容性。下次启动生效。")
+                .accessibilityHint("需要游戏原生支持 DLSS。在游戏内选择质量档位，可能影响兼容性。下次启动生效")
 
                 Toggle(isOn: Binding(
                     get: { settingsViewModel.gameEnvironmentSettings.retinaMode },
@@ -120,7 +92,7 @@ struct GeneralSettingsView: View {
                 .controlSize(.small)
                 .settingsRowLayout()
                 .accessibilityLabel("Retina 模式")
-                .accessibilityHint("使用 Retina 分辨率渲染。")
+                .accessibilityHint("使用 Retina 分辨率渲染")
 
                 Toggle(isOn: Binding(
                     get: { settingsViewModel.gameEnvironmentSettings.leftCommandIsCtrl },
@@ -128,7 +100,7 @@ struct GeneralSettingsView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("左 Command 键用作 Control")
-                        Text("使用左 ⌘ 执行游戏内 Ctrl 快捷键。")
+                        Text("使用左 ⌘ 执行游戏内 Ctrl 快捷键")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -137,19 +109,21 @@ struct GeneralSettingsView: View {
                 .controlSize(.small)
                 .settingsRowLayout()
                 .accessibilityLabel("左 Command 键用作 Control")
-                .accessibilityHint("使用左 Command 执行游戏内 Control 快捷键。")
+                .accessibilityHint("使用左 Command 执行游戏内 Control 快捷键")
 
             } header: {
                 Text("游戏运行")
             } footer: {
-                Text("更改将在下次启动游戏时生效。")
+                Text("更改将在下次启动游戏时生效")
             }
+
+            ComponentsSettingsSection(settingsViewModel: settingsViewModel)
 
             Section("主窗口") {
                 Toggle(isOn: $showGameNews) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("游戏新闻")
-                        Text("在主窗口显示当前游戏的新闻。")
+                        Text("在主窗口显示当前游戏的新闻")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -164,7 +138,7 @@ struct GeneralSettingsView: View {
                 Toggle(isOn: $retainOutdatedBackgrounds) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("保留过时背景素材")
-                        Text("开启后可为每款游戏选择是否缓存全部背景并保留过时素材。")
+                        Text("开启后可为每款游戏选择是否缓存全部背景并保留过时素材")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -173,7 +147,7 @@ struct GeneralSettingsView: View {
                 .controlSize(.small)
                 .settingsRowLayout()
                 .accessibilityLabel("保留过时背景素材")
-                .accessibilityHint("关闭后将在下次加载背景时自动清理旧背景。")
+                .accessibilityHint("关闭后将在下次加载背景时自动清理旧背景")
                 .onChange(of: retainOutdatedBackgrounds) { _, _ in
                     settingsViewModel.backgroundRetentionSettingDidChange()
                 }
@@ -188,15 +162,17 @@ struct GeneralSettingsView: View {
             }
 
             Section("语言") {
-                Picker("界面语言", selection: Binding(
-                    get: { settingsViewModel.currentLanguage },
-                    set: { settingsViewModel.setLanguage($0) }
-                )) {
-                    ForEach(settingsViewModel.availableLanguages, id: \.code) { lang in
-                        Text(lang.name).tag(lang.code)
+                LabeledContent("界面语言") {
+                    Picker("界面语言", selection: Binding(
+                        get: { settingsViewModel.currentLanguage },
+                        set: { settingsViewModel.setLanguage($0) }
+                    )) {
+                        ForEach(settingsViewModel.availableLanguages, id: \.code) { lang in
+                            Text(lang.name).tag(lang.code)
+                        }
                     }
+                    .settingsValuePicker()
                 }
-                .settingsRowLayout()
             }
 
             Section("目录") {
@@ -206,10 +182,9 @@ struct GeneralSettingsView: View {
                     Button {
                         Task { await settingsViewModel.openDataDirectory() }
                     } label: {
-                        Text("打开").frame(width: 54)
+                        Text("打开")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
+                    .settingsActionButton()
                     .accessibilityLabel("打开应用数据目录")
                 }
                 .settingsRowLayout()
@@ -219,16 +194,15 @@ struct GeneralSettingsView: View {
                     Button {
                         Task { await settingsViewModel.openLogsDirectory() }
                     } label: {
-                        Text("打开").frame(width: 54)
+                        Text("打开")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
+                    .settingsActionButton()
                     .accessibilityLabel("打开日志目录")
                 }
                 .settingsRowLayout()
             }
         }
-        .formStyle(.grouped)
+        .formStyle(SettingsFormStyle())
     }
 }
 
@@ -258,7 +232,7 @@ private struct GameBackgroundRetentionToggle: View {
         .settingsRowLayout()
         .disabled(!isAvailable)
         .accessibilityLabel("保留\(game.displayName)的过时背景素材")
-        .accessibilityHint("关闭后将在下次加载此游戏背景时清理过时素材。")
+        .accessibilityHint("关闭后将在下次加载此游戏背景时清理过时素材")
         .onChange(of: retainForGame) { _, _ in
             settingsViewModel.backgroundRetentionSettingDidChange(forGameID: game.rawValue)
         }
@@ -300,7 +274,7 @@ struct AboutView: View {
                 LabeledContent("Wine 目标磁盘空间", value: diskSpaceValue(settingsViewModel.diskSpaceText)).settingsRowLayout()
             }
         }
-        .formStyle(.grouped)
+        .formStyle(SettingsFormStyle())
     }
 
     private func deviceValue(_ value: String) -> String {

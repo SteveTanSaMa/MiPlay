@@ -29,32 +29,15 @@ struct PrimaryActionButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                if case .disabled(let label) = state, label.hasSuffix("…") {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(.white)
-                }
-
-                if let symbol = actionSymbol {
-                    Image(systemName: symbol)
-                        .font(.title3.weight(.semibold))
-                        .accessibilityHidden(true)
-                }
-
-                Text(state.label)
-                    .font(.title2)
-                    .fontWeight(.semibold)
-            }
-            .shadow(color: .black.opacity(0.45), radius: 1, y: 1)
-            .frame(width: 220, height: 64)
+            LauncherActionLabel(
+                title: state.label,
+                symbol: actionSymbol,
+                isLoading: !state.isEnabled && state.label.hasSuffix("…")
+            )
         }
-        // Source: Liquid Glass — P0 .buttonStyle(.glass)
-        // Source: UI-4 — 圆角对齐游戏图标 16pt；interactive 为 Glass 实例方法，非静态成员
-        .buttonStyle(.borderless)
-        .focusable()
-        .foregroundStyle(state.isEnabled ? .white : .white.opacity(0.7))
-        .modifier(DarkGlassSurface(interactive: state.isEnabled))
+        .buttonStyle(LauncherGlassButtonStyle())
+        .focusEffectDisabled()
+        .foregroundStyle(state.isEnabled ? .primary : .secondary)
         .disabled(!state.isEnabled)
         .onKeyPress(keys: [.return, .space], phases: .down) { _ in
             guard state.isEnabled else { return .ignored }
@@ -70,7 +53,7 @@ struct PrimaryActionButton: View {
 
 #Preview {
     HStack(spacing: 20) {
-        PrimaryActionButton(state: .enabled(label: "启动", action: .launch)) {}
+        PrimaryActionButton(state: .enabled(label: "启动游戏", action: .launch)) {}
         PrimaryActionButton(state: .disabled("启动中…")) {}
     }
     .padding()

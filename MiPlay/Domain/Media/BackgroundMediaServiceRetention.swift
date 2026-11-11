@@ -71,7 +71,8 @@ extension BackgroundMediaService {
     }
 
     /// Retain the exact API resources without changing the selected group's
-    /// published media or theme. Converted presentation files remain separate.
+    /// published media or theme. WebP is also used directly for presentation;
+    /// converted video files remain separate.
     internal func retainReturnedBackgrounds(_ backgrounds: [HoyoPlayBackground],
                                             for gameId: String, generation: UUID) async {
         var processed = Set<String>()

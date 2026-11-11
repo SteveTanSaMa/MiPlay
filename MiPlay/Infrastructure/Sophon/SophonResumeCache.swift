@@ -23,6 +23,9 @@ nonisolated struct SophonResumeCache {
         let format: Int
         let identity: String
         let keys: [String]
+        /// The digest remains the directory identity. Keeping its input lets
+        /// finalization recognize an older manifest for the same release.
+        let installIdentity: String?
     }
     struct Checkpoint: Codable {
         let format: Int
@@ -73,12 +76,16 @@ nonisolated struct SophonResumeCache {
         try ensureDirectory(context)
         let keys = filePaths.map(hash).sorted()
         guard Set(keys).count == keys.count else { throw SophonProtocolError.corrupt("续传文件标识冲突") }
-        let expected = Context(format: formatVersion, identity: contextID, keys: keys)
+        let expected = Context(format: formatVersion, identity: contextID, keys: keys, installIdentity: identity)
         let marker = context.appendingPathComponent("context.json")
         if exists(marker) {
             try requireRegular(marker)
             let stored = try JSONDecoder().decode(Context.self, from: Data(contentsOf: marker))
-            guard stored == expected else { throw SophonProtocolError.corrupt("续传上下文与官方清单不匹配") }
+            guard stored.format == expected.format, stored.identity == expected.identity, stored.keys == expected.keys,
+                  stored.installIdentity == nil || stored.installIdentity == identity else {
+                throw SophonProtocolError.corrupt("续传上下文与官方清单不匹配")
+            }
+            if stored.installIdentity == nil { try JSONEncoder().encode(expected).write(to: marker, options: .atomic) }
         } else {
             let contents = try fm.contentsOfDirectory(atPath: context.path)
             guard contents.isEmpty else { throw SophonProtocolError.corrupt("续传上下文缺少归属信息") }
@@ -123,6 +130,60 @@ nonisolated struct SophonResumeCache {
         try requireRegular(owner)
         try fm.removeItem(at: owner)
         if try fm.contentsOfDirectory(atPath: root.path).isEmpty { try fm.removeItem(at: root) }
+    }
+
+    private struct InstallIdentity: Decodable {
+        let game: GameType
+        let region: String
+        let mode: String
+        let targetVersion: String
+    }
+
+    /// Called only after the installed release and registry state committed.
+    /// Legacy hash-only markers can still be matched by the committed journal;
+    /// richer markers also cover predownloads made with an older manifest.
+    static func cleanupCommittedUpdate(destination: URL, game: GameType, identity: String,
+                                       targetVersion: String) -> [String] {
+        let fm = FileManager.default
+        let root = destination.appendingPathComponent(directoryName, isDirectory: true)
+        guard exists(root) else { return [] }
+        var warnings: [String] = []
+        do {
+            guard try isOwned(at: destination, game: game) else { return [] }
+            let contexts = root.appendingPathComponent("contexts", isDirectory: true)
+            guard exists(contexts) else { return [] }
+            try requireDirectory(contexts)
+            for name in try fm.contentsOfDirectory(atPath: contexts.path) {
+                guard name.count == 64, name.allSatisfy({ "0123456789abcdef".contains($0) }) else { continue }
+                let context = contexts.appendingPathComponent(name, isDirectory: true)
+                do {
+                    try requireDirectory(context)
+                    let marker = context.appendingPathComponent("context.json")
+                    try requireRegular(marker)
+                    let attrs = try fm.attributesOfItem(atPath: marker.path)
+                    guard let length = (attrs[.size] as? NSNumber)?.intValue, length <= 32 * 1024 * 1024 else { continue }
+                    let stored = try JSONDecoder().decode(Context.self, from: Data(contentsOf: marker))
+                    guard stored.format == formatVersion, stored.identity == name,
+                          stored.keys.count <= 200_000, Set(stored.keys).count == stored.keys.count,
+                          stored.keys.allSatisfy({ $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) } }) else { continue }
+                    let exact = name == hash(identity)
+                    let matchesRelease: Bool
+                    if let raw = stored.installIdentity, hash(raw) == name,
+                       let decoded = try? JSONDecoder().decode(InstallIdentity.self, from: Data(raw.utf8)) {
+                        matchesRelease = decoded.game == game && decoded.region == "cn" && decoded.mode == "update"
+                            && decoded.targetVersion == targetVersion
+                    } else { matchesRelease = false }
+                    guard exact || matchesRelease else { continue }
+                    let cache = SophonResumeCache(root: root, context: context, expectedKeys: Set(stored.keys))
+                    let patches = context.appendingPathComponent("patches", isDirectory: true)
+                    if exists(patches) { _ = try SophonPatchCache.cleanupCommittedContext(at: patches) }
+                    try cache.cleanup(ownedKeys: Set(stored.keys))
+                    if exists(context) { warnings.append("已保留无法确认归属的预下载缓存：\(name.prefix(12))") }
+                } catch { warnings.append("预下载缓存清理未完成：\(error.localizedDescription)") }
+            }
+            try cleanupEmptyOwnedRoot(destination: destination, game: game)
+        } catch { warnings.append("预下载缓存清理未完成：\(error.localizedDescription)") }
+        return warnings
     }
 
     func locations(for path: String) throws -> (key: String, data: URL, checkpoint: URL) {

@@ -7,7 +7,7 @@ import Foundation
 extension GameRegistry {
     // MARK: - Business state and facts
 
-    public func transitionGame(id: String, to newState: GameBusinessState) async throws {
+    public func transitionGame(id: String, to newState: GameBusinessState, environmentScope: String? = nil) async throws {
         guard let index = games.firstIndex(where: { $0.id == id }) else { throw RegistrationError.gameNotFound(id) }
         let old = games[index]
         if newState == .launching || newState == .running {
@@ -25,7 +25,19 @@ extension GameRegistry {
         }
         let result = try stateMachine.transition(from: old.state, to: newState)
         games[index].state = result
-        do { try await persistLibrary() }
+        do {
+            if newState == .launching {
+                let snapshot = games
+                try await persistenceStore.updateAppData { data in
+                    data.games = snapshot
+                    // Missing scope is deliberately legacy, even if an older
+                    // isolated launch left metadata for this game behind.
+                    data.wineLaunchScopes[id] = environmentScope
+                }
+            } else {
+                try await persistLibrary()
+            }
+        }
         catch { games[index] = old; throw error }
         emit(games[index])
     }

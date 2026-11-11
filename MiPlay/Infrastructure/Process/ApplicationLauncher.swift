@@ -17,12 +17,14 @@ import Foundation
 public final class ApplicationLauncher: Sendable {
     public enum ApplicationLaunchError: Error, LocalizedError, Sendable {
         case notLaunched
+        case invalidBundle(String)
         /// No acceptance was published, so GameLauncher has not started Wine.
         case handshakeFailed(String)
 
         public var errorDescription: String? {
             switch self {
             case .notLaunched: return "LaunchServices 未能启动游戏应用"
+            case .invalidBundle(let detail): return "游戏启动应用不可用: \(detail)"
             case .handshakeFailed(let reason): return "游戏启动器确认失败（尚未启动 Wine）: \(reason)"
             }
         }
@@ -80,7 +82,8 @@ public final class ApplicationLauncher: Sendable {
     nonisolated static func launchServicesEnvironment(_ prepared: [String: String]) throws -> [String: String] {
         let keys = prepared.keys.filter { key in
             key.hasPrefix("MTL_") || key.hasPrefix("METAL_") || key.hasPrefix("DYLD_") ||
-            key.hasPrefix("LSFGM_") || key.hasPrefix("MIPLAY_LSFG_") || key == "DISABLE_LSFGM"
+            key.hasPrefix("LSFGM_") || key.hasPrefix("MIPLAY_LSFG_") || key == "DISABLE_LSFGM" ||
+            GraphicsLaunchEnvironment.isControlledKey(key)
         }.sorted()
         for key in keys {
             let bytes = Array(key.utf8)
@@ -109,6 +112,19 @@ public final class ApplicationLauncher: Sendable {
         statusURL: URL
     ) async throws -> pid_t {
         try Task.checkCancellation()
+        // Reject missing/incomplete generated apps locally. Passing a missing
+        // URL to LaunchServices also displays a macOS error dialog, including
+        // in our negative tests, despite a completion handler receiving it.
+        var isDirectory: ObjCBool = false
+        guard bundleURL.isFileURL,
+              FileManager.default.fileExists(atPath: bundleURL.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw ApplicationLaunchError.invalidBundle("\(bundleURL.lastPathComponent) 不存在")
+        }
+        guard let executable = Bundle(url: bundleURL)?.executableURL,
+              FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw ApplicationLaunchError.invalidBundle("\(bundleURL.lastPathComponent) 缺少可执行启动器")
+        }
         try Self.prepareSessionFiles(logURL: logURL, statusURL: statusURL)
         let token = UUID()
         let receiptURL = statusURL.deletingLastPathComponent()
@@ -122,6 +138,8 @@ public final class ApplicationLauncher: Sendable {
         configuration.environment = launchEnvironment
         configuration.createsNewApplicationInstance = true
         configuration.activates = false
+        // MiPlay handles launch errors and can fall back to its direct helper.
+        configuration.promptsUserIfNeeded = false
         let request = OpenRequest()
         let deadline = ContinuousClock.now + .seconds(10)
         // Do not await application registration: Wine may be responsible for

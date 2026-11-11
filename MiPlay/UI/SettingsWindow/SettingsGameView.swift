@@ -35,18 +35,19 @@ struct GameSettingsView: View {
     var body: some View {
         Form {
             gameSection
-            actionsSection
             gameOptionsSection
+            GraphicsSettingsSection(settingsViewModel: settingsViewModel, gameID: gameID)
             LSFGSettingsSection(settingsViewModel: settingsViewModel, gameID: gameID)
+                .disabled(settingsViewModel.graphicsBackend(for: gameID) != .dxmt)
         }
-        .formStyle(.grouped)
+        .formStyle(SettingsFormStyle())
     }
 
     // MARK: - 游戏
 
     @ViewBuilder
     private var gameSection: some View {
-        Section("游戏") {
+        Section("游戏详情") {
             LabeledContent("状态") {
                 Text(gameStatusLabel)
                     .foregroundStyle(gameStatusColor)
@@ -68,8 +69,33 @@ struct GameSettingsView: View {
                             Image(systemName: "folder")
                         }
                         .buttonStyle(.borderless)
+                        .focusEffectDisabled()
                         .accessibilityLabel("在访达中打开游戏目录")
                         .help("在访达中打开游戏目录")
+                    }
+                }
+                .settingsRowLayout()
+
+                LabeledContent("截图目录") {
+                    let screenshotPath = URL(fileURLWithPath: path, isDirectory: true)
+                        .appendingPathComponent("ScreenShot", isDirectory: true).path
+                    HStack(spacing: 8) {
+                        Text(screenshotPath)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .help(screenshotPath)
+                        Button {
+                            Task { await settingsViewModel.openGameScreenshotDirectory(for: gameID) }
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        .buttonStyle(.borderless)
+                        .focusEffectDisabled()
+                        .disabled(!hasInstallation)
+                        .accessibilityLabel("在访达中打开游戏截图目录")
+                        .help("在访达中打开游戏截图目录")
                     }
                 }
                 .settingsRowLayout()
@@ -79,6 +105,19 @@ struct GameSettingsView: View {
                 LabeledContent("版本", value: version)
                     .settingsRowLayout()
             }
+
+            LabeledContent("文件完整性") {
+                Button(settingsViewModel.isVerifyingFiles(for: gameID) ? "校验中…" : "开始校验") {
+                    Task { await settingsViewModel.verifyGameFiles(for: gameID) }
+                }
+                .settingsActionButton()
+                .disabled(!hasInstallation || gameOperationBlocked || settingsViewModel.isVerifyingFiles(for: gameID))
+                .accessibilityLabel("校验文件完整性")
+            }
+            .settingsRowLayout()
+
+            integrityProgressView
+            integrityResultView
             if !hasInstallation,
                let task = settingsViewModel.gameDownloadTasks[gameID], task.type == .gameInstall,
                let path = task.context["installPath"] {
@@ -92,94 +131,6 @@ struct GameSettingsView: View {
                 }
                 .settingsRowLayout()
             }
-        }
-    }
-
-    // MARK: - 操作
-
-    @ViewBuilder
-    private var actionsSection: some View {
-        Section("操作") {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                if hasInstallation, game?.state == .gameUpdating {
-                    Button {
-                        Task { await settingsViewModel.recoverGameFiles(for: gameID) }
-                    } label: {
-                        Label("恢复游戏文件", systemImage: "arrow.counterclockwise.circle")
-                            .frame(maxWidth: .infinity, minHeight: 26)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(settingsViewModel.isDownloadingGame(for: gameID))
-                }
-
-                Button {
-                    Task { await settingsViewModel.verifyGameFiles(for: gameID) }
-                } label: {
-                    Label(
-                        settingsViewModel.isVerifyingFiles(for: gameID) ? "校验中…" : "校验文件完整性",
-                        systemImage: "checkmark.shield"
-                    )
-                    .frame(maxWidth: .infinity, minHeight: 26)
-                }
-                .buttonStyle(.bordered)
-                .disabled(!hasInstallation || gameOperationBlocked || settingsViewModel.isVerifyingFiles(for: gameID))
-
-                if settingsViewModel.canReauthorizeGameDirectory(for: gameID) {
-                    Button(action: chooseGameDirectoryForReauthorization) {
-                        Label("重新授权游戏目录", systemImage: "folder.badge.plus")
-                            .frame(maxWidth: .infinity, minHeight: 26)
-                    }
-                    .buttonStyle(.bordered)
-                }
-            }
-
-            if settingsViewModel.canReauthorizeGameDirectory(for: gameID) {
-                Text("目录授权失效时，请重新选择原游戏目录，然后恢复游戏文件。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if let task = settingsViewModel.gameDownloadTasks[gameID] {
-                GameDownloadTaskView(
-                    task: task,
-                    download: settingsViewModel.gameDownloadProgress[gameID],
-                    resultConfirmed: GameDownloadPresentation.resultConfirmed(for: task, game: game)
-                ) {
-                    Task { await settingsViewModel.cancelGameDownload(for: gameID) }
-                }
-            }
-
-            integrityProgressView
-            integrityResultView
-
-            if !hasInstallation {
-                Text("请在主窗口定位或安装游戏。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if game?.state == .gameUpdating, !settingsViewModel.isDownloadingGame(for: gameID) {
-                Text("上次更新尚未结束。恢复游戏文件将处理未完成的文件事务，完成前无法启动游戏。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func chooseGameDirectoryForReauthorization() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.prompt = "重新授权"
-        panel.message = "重新选择「\(gameType.displayName)」的原游戏目录。此操作只更新目录授权，之后仍需恢复游戏文件。"
-        if let path = game?.installPath { panel.directoryURL = URL(fileURLWithPath: path, isDirectory: true) }
-        let completion: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK, let url = panel.url else { return }
-            Task { await settingsViewModel.reauthorizeGameDirectory(for: gameID, selectedURL: url) }
-        }
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-            panel.beginSheetModal(for: window, completionHandler: completion)
-        } else {
-            panel.begin(completionHandler: completion)
         }
     }
 

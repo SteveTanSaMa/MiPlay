@@ -53,11 +53,11 @@ public final class BackgroundMediaService {
         case notLoaded
     }
 
-    /// 素材类型（用于缓存键，扩展名均为转码后的目标格式）
+    /// 素材类型（用于缓存键；图片保留原始 WebP，视频转为 MP4）
     internal enum AssetType: String {
-        case background = "background"   // .webp → .png
+        case background = "background"   // .webp；兼容旧 .png
         case video = "video"             // .webm → .mp4
-        case theme = "theme"             // .webp → .png
+        case theme = "theme"             // .webp；兼容旧 .png
         case icon = "icon"
         case iconHover = "icon-hover"
     }
@@ -67,9 +67,9 @@ public final class BackgroundMediaService {
     internal var mediaStates: [String: MediaState] = [:]
     internal var backgroundModes: [String: BackgroundMode] = [:]
     internal var customImagePaths: [String: String] = [:]
-    /// Theme 装饰图本地路径（带透明通道的 PNG，叠加在背景之上）
+    /// Theme 装饰图本地路径（原始 WebP 或旧 PNG，叠加在背景之上）
     internal var themeImagePaths: [String: String] = [:]
-    /// 当前背景组的静态背景图（PNG）本地路径。视频背景播放时作为底层画面，
+    /// 当前背景组的静态背景图本地路径。视频背景播放时作为底层画面，
     /// 覆盖首帧加载与播放失败的场景。
     internal var backgroundStillImagePaths: [String: String] = [:]
     /// Source: ADR 019 — content-addressable 缓存追踪

@@ -93,7 +93,7 @@ public struct GameStateMachine: Sendable {
         case .notInstalled:
             return "安装"
         case .installed:
-            return "启动"
+            return "启动游戏"
         case .updateAvailable:
             return "更新"
         case .gameUpdating:
@@ -103,7 +103,7 @@ public struct GameStateMachine: Sendable {
         case .running:
             return "正在运行"
         case .launchFailed:
-            return "启动"
+            return "启动游戏"
         }
     }
 

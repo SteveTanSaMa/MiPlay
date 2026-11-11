@@ -66,10 +66,13 @@ public struct WineVersionInfo: Sendable, Identifiable, Hashable {
 nonisolated public struct ManagedWineRuntime: Sendable, Equatable {
     public let tagName: String
     public let rootURL: URL
+    /// Set only for an isolated environment published by WineRuntimeProvider.
+    public let gameID: String?
 
-    nonisolated internal init(tagName: String, rootURL: URL) {
+    nonisolated internal init(tagName: String, rootURL: URL, gameID: String? = nil) {
         self.tagName = tagName
         self.rootURL = rootURL
+        self.gameID = gameID
     }
 
     nonisolated public var binaryURL: URL {
@@ -77,6 +80,22 @@ nonisolated public struct ManagedWineRuntime: Sendable, Equatable {
     }
 
     nonisolated public var identity: String { tagName }
+}
+
+/// A read-only description; obtaining this value does not lock or create files.
+nonisolated public struct ManagedGameWineEnvironmentSnapshot: Sendable, Equatable {
+    public let gameID: String
+    public let runtime: ManagedWineRuntime
+    public let prefix: SharedWinePrefix
+}
+
+/// The lease covers both the private runtime and its prefix for the entire game
+/// session. Different games never lease the same writable environment.
+nonisolated public struct ManagedGameWineEnvironment: Sendable, Equatable {
+    public let gameID: String
+    public let runtime: ManagedWineRuntime
+    public let lease: SharedWinePrefixLease
+    public var prefix: SharedWinePrefix { lease.prefix }
 }
 
 // Source: Architecture Design -> Domain Model -> SharedWinePrefix

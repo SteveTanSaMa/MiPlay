@@ -22,6 +22,12 @@ nonisolated enum LSFGResources {
         let sha256: [String: String]
     }
 
+    struct ShaderPackage: Identifiable, Sendable, Equatable {
+        let id: String
+        let version: String?
+        let fileURL: URL
+    }
+
     enum Failure: Error, LocalizedError {
         case unavailable, invalidComponent(String), invalidShader, missingShader, preflight(String)
 
@@ -30,7 +36,7 @@ nonisolated enum LSFGResources {
             case .unavailable: return "LSFG 组件尚未安装，请使用包含插帧组件的 MiPlay 构建。"
             case .invalidComponent(let file): return "LSFG 组件校验失败：\(file)"
             case .invalidShader: return "请选择 Lossless Scaling 的 lsfg-vk.dll；该文件未通过 shader 资源检查。"
-            case .missingShader: return "请先在游戏设置中导入自己的 lsfg-vk.dll。"
+            case .missingShader: return "请先在通用设置的“LSFG”分组中导入自己的 lsfg-vk.dll。"
             case .preflight(let reason): return "LSFG GPU 预检未通过：\(reason)"
             }
         }
@@ -58,6 +64,66 @@ nonisolated enum LSFGResources {
     static var shaderPackageURL: URL {
         (try? selectedShader(in: supportDirectory))
             ?? supportDirectory.appendingPathComponent("LSFG/lsfg-vk.dll")
+    }
+
+    /// The imported shader DLL's own file version, not MiPlay's runtime build
+    /// identity. Missing version resources remain unknown rather than guessed.
+    static func shaderFileVersion(at url: URL) -> String? {
+        PEFileVersion.read(at: url)
+    }
+
+    static func shaderPackages(in support: URL = supportDirectory) throws -> [ShaderPackage] {
+        let root = support.appendingPathComponent("LSFG/Shaders", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
+                                                            options: [.skipsHiddenFiles]).compactMap { directory in
+            let id = directory.lastPathComponent
+            guard validShaderID(id), let package = try? shaderPackage(id: id, in: support) else { return nil }
+            return package
+        }.sorted {
+            let lhs = $0.version ?? "", rhs = $1.version ?? ""
+            if lhs == rhs { return $0.id < $1.id }
+            return lhs.compare(rhs, options: .numeric) == .orderedDescending
+        }
+    }
+
+    static func selectedShaderID(in support: URL = supportDirectory) -> String? {
+        let file = support.appendingPathComponent("LSFG/shader.json")
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 4096,
+              let data = try? Data(contentsOf: file),
+              let selection = try? JSONDecoder().decode([String: String].self, from: data),
+              let id = selection["sha256"], validShaderID(id) else { return nil }
+        return id
+    }
+
+    static func selectShaderPackage(id: String, in support: URL = supportDirectory,
+                                    components: URL = componentDirectory, toolRunner: ToolRunner? = nil) async throws {
+        let package = try shaderPackage(id: id, in: support)
+        let component = try validatedComponent(at: components)
+        try await validateShaderPackage(at: package.fileURL, component: component, toolRunner: toolRunner)
+        try Task.checkCancellation()
+        // Recheck the content-addressed file after validation before committing.
+        _ = try shaderPackage(id: id, in: support)
+        try JSONEncoder().encode(["sha256": id]).write(
+            to: support.appendingPathComponent("LSFG/shader.json"), options: .atomic
+        )
+    }
+
+    private static func validShaderID(_ id: String) -> Bool {
+        id.count == 64 && id.allSatisfy { "0123456789abcdef".contains($0) }
+    }
+
+    private static func shaderPackage(id: String, in support: URL) throws -> ShaderPackage {
+        guard validShaderID(id) else { throw Failure.invalidShader }
+        let file = support.appendingPathComponent("LSFG/Shaders/\(id)/lsfg-vk.dll")
+        let attributes = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard attributes.isRegularFile == true, let size = attributes.fileSize,
+              (1...PEFileVersion.maximumFileSize).contains(size) else { throw Failure.invalidShader }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        guard let bytes = try handle.read(upToCount: PEFileVersion.maximumFileSize + 1),
+              bytes.count <= PEFileVersion.maximumFileSize, digest(bytes) == id else { throw Failure.invalidShader }
+        return ShaderPackage(id: id, version: PEFileVersion.version(in: bytes), fileURL: file)
     }
 
     static func digest(_ data: Data) -> String {
@@ -101,16 +167,9 @@ nonisolated enum LSFGResources {
     }
 
     static func selectedShader(in support: URL) throws -> URL {
-        let root = support.appendingPathComponent("LSFG", isDirectory: true)
-        guard let data = try? Data(contentsOf: root.appendingPathComponent("shader.json")),
-              let selection = try? JSONDecoder().decode([String: String].self, from: data),
-              let hash = selection["sha256"], hash.count == 64,
-              hash.allSatisfy({ "0123456789abcdef".contains($0) }) else { throw Failure.missingShader }
-        let url = root.appendingPathComponent("Shaders/\(hash)/lsfg-vk.dll")
-        guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), digest(bytes) == hash else {
-            throw Failure.invalidShader
-        }
-        return url
+        guard let id = selectedShaderID(in: support) else { throw Failure.missingShader }
+        do { return try shaderPackage(id: id, in: support).fileURL }
+        catch { throw Failure.invalidShader }
     }
 
     static func importShaderPackage(from source: URL) async throws {
@@ -133,6 +192,18 @@ nonisolated enum LSFGResources {
         defer { try? FileManager.default.removeItem(at: staging) }
         let candidate = staging.appendingPathComponent("lsfg-vk.dll")
         try bytes.write(to: candidate, options: .atomic)
+        try await validateShaderPackage(at: candidate, component: component, toolRunner: toolRunner)
+        try Task.checkCancellation()
+        let destination = root.appendingPathComponent("Shaders/\(hash)", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let final = destination.appendingPathComponent("lsfg-vk.dll")
+        // Atomic write also repairs a corrupt prior copy of this exact hash.
+        if (try? Data(contentsOf: final)) != bytes { try bytes.write(to: final, options: .atomic) }
+        try JSONEncoder().encode(["sha256": hash]).write(to: root.appendingPathComponent("shader.json"), options: .atomic)
+    }
+
+    private static func validateShaderPackage(at candidate: URL, component: Component,
+                                              toolRunner: ToolRunner?) async throws {
         do {
             let output: String
             if let toolRunner {
@@ -144,12 +215,5 @@ nonisolated enum LSFGResources {
             guard output.contains("Shader image-view checks passed: 2048 bindings") else { throw Failure.invalidShader }
         } catch is CancellationError { throw CancellationError() }
         catch { throw Failure.invalidShader }
-        try Task.checkCancellation()
-        let destination = root.appendingPathComponent("Shaders/\(hash)", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let final = destination.appendingPathComponent("lsfg-vk.dll")
-        // Atomic write also repairs a corrupt prior copy of this exact hash.
-        if (try? Data(contentsOf: final)) != bytes { try bytes.write(to: final, options: .atomic) }
-        try JSONEncoder().encode(["sha256": hash]).write(to: root.appendingPathComponent("shader.json"), options: .atomic)
     }
 }

@@ -25,7 +25,7 @@ the MiPlay UI remains Apple Silicon native. DXMT is unchanged.
 
 The component manifest verifies the shim, preflight tools and a separate,
 pinned MoltenVK 1.4.2 generator. The package excludes `lsfg-vk.dll` and all
-derived commercial shader output. Import a user's own DLL through game settings.
+derived commercial shader output. Import your DLL through General settings → LSFG → Import.
 Imported packages live under MiPlay Application Support, keyed by SHA-256; the
 selection changes atomically and old packages remain valid for active sessions.
 

@@ -200,10 +200,8 @@ public actor PreLaunchValidator {
             ))
         }
 
-        // Source: Architecture Design -> ADR 037-042 -> fixed runtime/shared prefix
-        // Readiness is a side-effect-free public pair check. Prefix creation is
-        // owned by WineRuntimeSetup; launch only reuses the validated pair under
-        // its exclusive lease.
+        // Validate the managed seed without mutating it. Launch later creates
+        // or leases this game's isolated runtime and prefix before deployment.
         if await wineVersionManager.validatedRuntime(for: game.id) == nil {
             errors.append(.wineNotReady(gameName: displayName))
         }

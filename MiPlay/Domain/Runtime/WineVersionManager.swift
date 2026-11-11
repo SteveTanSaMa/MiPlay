@@ -207,6 +207,7 @@ public actor WineVersionManager {
     /// when a previous download completed but the app was interrupted before
     /// prefix preparation or AppData commit.
     public func setupExistingManagedRuntimeIfPresent() async throws -> Bool {
+        try await validateSetupRecoveryState()
         guard let wineRuntimeProvider else {
             throw VersionManagerError.recoveryRequired("缺少固定 Wine runtime provider")
         }
@@ -229,6 +230,22 @@ public actor WineVersionManager {
 
         let runtime = ManagedWineRuntime(tagName: Self.fixedRuntimeTag, rootURL: rootURL)
         _ = try await wineRuntimeProvider.load(runtime: runtime)
+        // A committed migration seed needs no Wine session on ordinary app
+        // startup. Settings are applied to the private prefix at game launch.
+        // Incomplete records or a graphics recovery journal retain the full
+        // lease / stopped-process / recovery / preparation path below.
+        if await hasCommittedManagedPair(runtime: runtime) {
+            await logWriter.record(.init(
+                level: .info,
+                module: "WineVersionManager",
+                eventName: "wine.setup.reused",
+                wineTag: runtime.tagName,
+                phase: "check",
+                result: "completed",
+                messageCode: "wine.setup.already_ready"
+            ))
+            return true
+        }
         try await markVersionInstalled(tagName: Self.fixedRuntimeTag)
         try await prepareAndCommitSharedPrefix(runtime: runtime)
         return true

@@ -2,6 +2,7 @@
 import XCTest
 import Darwin
 import CryptoKit
+import Observation
 @testable import MiPlay
 
 private enum SophonUpdateFixture {
@@ -150,6 +151,68 @@ private actor SophonUpdateProgressRecorder {
     func snapshot() -> [SophonProgress] { values }
 }
 
+nonisolated private final class GraphicsImportToolFixture: @unchecked Sendable {
+    enum Mode: Sendable, Equatable { case nested, badPlist, attachFailure, tooDeep, cancelled, existing }
+    let source: URL
+    let image: URL
+    let mode: Mode
+    private let lock = NSLock()
+    private var mounts: Set<String>
+    private var calls: [[String]] = []
+
+    init(source: URL, image: URL, mode: Mode) {
+        self.source = source; self.image = image; self.mode = mode
+        mounts = mode == .existing ? [source.path] : []
+    }
+
+    func isMounted(_ url: URL) -> Bool { lock.withLock { mounts.contains(url.path) } }
+    func snapshot() -> [[String]] { lock.withLock { calls } }
+
+    func run(_ arguments: [String], _ timeout: TimeInterval) async throws -> String {
+        lock.withLock { calls.append(arguments) }
+        if arguments.first == "info" {
+            let images: [[String: Any]] = mode == .existing
+                ? [["image-path": image.path, "system-entities": [["mount-point": source.path]]]] : []
+            return try plist(["images": images])
+        }
+        if arguments.first == "detach" {
+            try Task.checkCancellation()
+            _ = lock.withLock { mounts.remove(arguments[1]) }
+            return "detached"
+        }
+        guard let index = arguments.firstIndex(of: "-mountpoint"), arguments.count > index + 1 else {
+            throw GraphicsComponentImporter.Failure.invalid("fixture missing mountpoint")
+        }
+        let mount = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
+        _ = lock.withLock { mounts.insert(mount.path) }
+        if mode == .attachFailure { throw GraphicsComponentImporter.Failure.invalid("fixture attach failed after mount") }
+        if mode == .cancelled {
+            withUnsafeCurrentTask { $0?.cancel() }
+            throw CancellationError()
+        }
+        if mode == .badPlist { return "warning: no plist was produced" }
+        if mount.lastPathComponent == "mount-0" || mode == .tooDeep {
+            try Data("fixture image".utf8).write(to: mount.appendingPathComponent("Evaluation environment for Windows games fixture.dmg"))
+        } else {
+            for child in try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
+                try FileManager.default.copyItem(at: child, to: mount.appendingPathComponent(child.lastPathComponent))
+            }
+        }
+        return try plist(["system-entities": [["mount-point": mount.path, "dev-entry": "/dev/fixture"]]])
+    }
+
+    private func plist(_ value: [String: Any]) throws -> String {
+        let data = try PropertyListSerialization.data(fromPropertyList: value, format: .xml, options: 0)
+        return "hdiutil: WARNING: deprecated command\n" + String(decoding: data, as: UTF8.self) + "\ntrailing diagnostic"
+    }
+}
+
+private actor GraphicsImportLiveToolRecorder {
+    private var calls: [[String]] = []
+    func record(_ arguments: [String]) { calls.append(arguments) }
+    func snapshot() -> [[String]] { calls }
+}
+
 private actor LSFGPersistenceTestGate {
     private var released = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -170,6 +233,521 @@ private actor LSFGPersistenceTestGate {
 }
 
 @MainActor extension MiPlayCoreTests {
+    /// Explicit opt-in only. Copies the supplied DMG's component into a fresh
+    /// test store and exercises real hdiutil mount/unmount without launching GPU.
+    func testLiveGPTKDMGImportIntoTemporaryStore() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let path = environment["MIPLAY_GRAPHICS_DMG_PATH"] ?? environment["TEST_RUNNER_MIPLAY_GRAPHICS_DMG_PATH"],
+              !path.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_MIPLAY_GRAPHICS_DMG_PATH to test a real GPTK disk image")
+        }
+        let image = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        XCTAssertEqual(image.pathExtension.lowercased(), "dmg")
+        let sourceFacts = try image.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        let mountsRoot = root.appendingPathComponent("mounts", isDirectory: true)
+        var cleanupConfirmed = false
+        defer { if cleanupConfirmed { try? FileManager.default.removeItem(at: root) } }
+        let process = ProcessManager()
+        let recorder = GraphicsImportLiveToolRecorder()
+
+        func snapshot() async throws -> [[String: Any]] {
+            let output = try await process.launchAndWait(executablePath: "/usr/bin/hdiutil", arguments: ["info", "-plist"], timeout: 20)
+            return try GraphicsComponentImporter.propertyList(from: output)["images"] as? [[String: Any]] ?? []
+        }
+        func identity(_ entry: [String: Any]) -> String {
+            let paths = (entry["system-entities"] as? [[String: Any]] ?? []).map {
+                (($0["dev-entry"] as? String) ?? "") + "\n" + (($0["mount-point"] as? String) ?? "")
+            }.sorted().joined(separator: "\n")
+            let value = ((entry["image-path"] as? String) ?? "") + "\n" + paths
+            return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        let before = try await snapshot()
+        let beforeIDs = Set(before.map(identity))
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let importer = GraphicsComponentImporter(temporaryDirectory: mountsRoot, runner: { arguments, timeout in
+            await recorder.record(arguments)
+            return try await process.launchAndWait(executablePath: "/usr/bin/hdiutil", arguments: arguments, timeout: timeout)
+        })
+        let imported = try await importer.importComponent(from: image, backend: .gptk, store: store)
+        XCTAssertNil(imported.cleanupWarning)
+        let after = try await snapshot()
+        let afterIDs = Set(after.map(identity))
+        // Boolean assertions intentionally avoid logging anyone's other image
+        // paths, names or full hdiutil dictionaries on a failure.
+        XCTAssertTrue(beforeIDs.isSubset(of: afterIDs), "Pre-existing disk image attachments must remain unchanged")
+        let newImages = after.filter { !beforeIDs.contains(identity($0)) }
+        let ownPrefix = mountsRoot.path + "/"
+        let hasNewImportAttachment = newImages.contains { entry in
+            guard let imagePath = entry["image-path"] as? String else { return false }
+            let actual = URL(fileURLWithPath: imagePath).resolvingSymlinksInPath().path
+            return actual == image.path || actual.hasPrefix(ownPrefix)
+        }
+        let hasOwnMount = after.contains { entry in
+            (entry["system-entities"] as? [[String: Any]] ?? []).contains {
+                guard let path = $0["mount-point"] as? String else { return false }
+                return URL(fileURLWithPath: path).resolvingSymlinksInPath().path.hasPrefix(ownPrefix)
+            }
+        }
+        XCTAssertFalse(hasNewImportAttachment, "Imported disk images must be detached after copying")
+        XCTAssertFalse(hasOwnMount, "No temporary import mount may remain")
+        cleanupConfirmed = !hasNewImportAttachment && !hasOwnMount
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: mountsRoot.path).isEmpty)
+
+        let selectedValue = try await store.selected(backend: .gptk)
+        let selected = try XCTUnwrap(selectedValue)
+        XCTAssertEqual(selected, imported.component)
+        XCTAssertEqual(selected.backend, .gptk)
+        XCTAssertEqual(selected.id.count, 64)
+        XCTAssertTrue(selected.directoryURL.path.hasPrefix(root.path + "/support/Graphics/gptk/"))
+        for file in ["external/D3DMetal.framework/D3DMetal", "external/libd3dshared.dylib",
+                     "wine/x86_64-windows/d3d11.dll", "wine/x86_64-windows/d3d12.dll", "wine/x86_64-windows/dxgi.dll"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: selected.directoryURL.appendingPathComponent(file).path), file)
+        }
+        let infoData = try Data(contentsOf: selected.directoryURL.appendingPathComponent("external/D3DMetal.framework/Resources/Info.plist"))
+        let info = try XCTUnwrap(try PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any])
+        let version = try XCTUnwrap((info["CFBundleShortVersionString"] as? String) ?? (info["CFBundleVersion"] as? String))
+        XCTAssertFalse(version.isEmpty)
+        XCTAssertTrue(selected.displayName.contains(version))
+        let sourceAfter = try image.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        XCTAssertEqual(sourceAfter.fileSize, sourceFacts.fileSize)
+        XCTAssertEqual(sourceAfter.contentModificationDate, sourceFacts.contentModificationDate)
+        let commands = await recorder.snapshot()
+        let attachCount = commands.filter { $0.first == "attach" }.count
+        let detachCount = commands.filter { $0.first == "detach" }.count
+        XCTAssertLessThanOrEqual(attachCount, 2)
+        XCTAssertEqual(detachCount, attachCount)
+        print("GRAPHICS_DMG_IMPORT owned_attach_count=\(attachCount) owned_detach_count=\(detachCount) version=\(version)")
+    }
+
+    private func writeGraphicsImporterFixture(at root: URL) throws {
+        let lib = root.appendingPathComponent("redist/lib")
+        let external = lib.appendingPathComponent("external")
+        let framework = external.appendingPathComponent("D3DMetal.framework")
+        let windows = lib.appendingPathComponent("wine/x86_64-windows")
+        let unix = lib.appendingPathComponent("wine/x86_64-unix")
+        for directory in [framework, windows, unix] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        var pe = [UInt8](repeating: 0, count: 256)
+        pe[0] = 0x4d; pe[1] = 0x5a; pe[60] = 64; pe[64] = 0x50; pe[65] = 0x45
+        pe[68] = 0x64; pe[69] = 0x86; pe[84] = 2; pe[88] = 0x0b; pe[89] = 2
+        var macho = [UInt8](repeating: 0, count: 32)
+        macho[0] = 0xcf; macho[1] = 0xfa; macho[2] = 0xed; macho[3] = 0xfe
+        macho[4] = 7; macho[7] = 1; macho[12] = 6
+        try Data(macho).write(to: framework.appendingPathComponent("D3DMetal"))
+        try Data(macho).write(to: external.appendingPathComponent("libd3dshared.dylib"))
+        for name in ["d3d11", "d3d12", "dxgi"] {
+            try Data(pe).write(to: windows.appendingPathComponent(name + ".dll"))
+            try FileManager.default.createSymbolicLink(atPath: unix.appendingPathComponent(name + ".so").path,
+                                                     withDestinationPath: "../../external/libd3dshared.dylib")
+        }
+    }
+
+    func testGraphicsImporterReadsWarnedPlistAndDoesNotTreatOrdinaryDirectoryAsMounted() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["system-entities": [["mount-point": root.path]]], format: .xml, options: 0)
+        let output = "hdiutil: WARNING: deprecated\n" + String(decoding: plist, as: UTF8.self) + "\nmore diagnostics"
+        let decoded = try GraphicsComponentImporter.propertyList(from: output)
+        XCTAssertEqual((decoded["system-entities"] as? [[String: String]])?.first?["mount-point"], root.path)
+        XCTAssertThrowsError(try GraphicsComponentImporter.propertyList(from: "warning without mount information"))
+        XCTAssertFalse(GraphicsComponentImporter.isMountPoint(root))
+    }
+
+    func testGraphicsImporterHandlesTwoImagesAndNeverDetachesExistingUserVolume() async throws {
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        try writeGraphicsImporterFixture(at: source)
+        let image = root.appendingPathComponent("GPTK.dmg")
+        try Data("fixture".utf8).write(to: image)
+        let temporary = root.appendingPathComponent("temporary")
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let fixture = GraphicsImportToolFixture(source: source, image: image, mode: .nested)
+        let importer = GraphicsComponentImporter(
+            temporaryDirectory: temporary,
+            runner: { arguments, timeout in try await fixture.run(arguments, timeout) },
+            isMounted: { fixture.isMounted($0) }
+        )
+        let result = try await importer.importComponent(from: image, backend: .gptk, store: store)
+        XCTAssertNil(result.cleanupWarning)
+        let current = try await store.selected(backend: .gptk)
+        XCTAssertEqual(current, result.component)
+        let attached = fixture.snapshot().filter { $0.first == "attach" }
+        XCTAssertEqual(attached.count, 2)
+        for arguments in attached {
+            XCTAssertTrue(arguments.contains("-readonly"))
+            XCTAssertTrue(arguments.contains("-nobrowse"))
+            XCTAssertTrue(arguments.contains("-plist"))
+        }
+        let detached = fixture.snapshot().filter { $0.first == "detach" }.map { URL(fileURLWithPath: $0[1]).lastPathComponent }
+        XCTAssertEqual(detached, ["mount-1", "mount-0"])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: temporary.path).isEmpty)
+
+        let existing = GraphicsImportToolFixture(source: source, image: image, mode: .existing)
+        let reused = GraphicsComponentImporter(
+            temporaryDirectory: temporary,
+            runner: { arguments, timeout in try await existing.run(arguments, timeout) },
+            isMounted: { existing.isMounted($0) }
+        )
+        let repeated = try await reused.importComponent(from: image, backend: .gptk, store: store)
+        XCTAssertEqual(repeated.component, result.component)
+        XCTAssertTrue(existing.isMounted(source))
+        XCTAssertFalse(existing.snapshot().contains { $0.first == "attach" || $0.first == "detach" })
+    }
+
+    func testGraphicsImporterCleansFailedOrCancelledMountsAndPreservesSelection() async throws {
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        try writeGraphicsImporterFixture(at: source)
+        let image = root.appendingPathComponent("GPTK.dmg")
+        try Data("fixture".utf8).write(to: image)
+        let temporary = root.appendingPathComponent("temporary")
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let initial = try await store.importComponent(from: source, backend: .gptk)
+        for mode in [GraphicsImportToolFixture.Mode.attachFailure, .badPlist, .tooDeep, .cancelled] {
+            let fixture = GraphicsImportToolFixture(source: source, image: image, mode: mode)
+            let importer = GraphicsComponentImporter(
+                temporaryDirectory: temporary,
+                runner: { arguments, timeout in try await fixture.run(arguments, timeout) },
+                isMounted: { fixture.isMounted($0) }
+            )
+            let task = Task { try await importer.importComponent(from: image, backend: .gptk, store: store) }
+            do { _ = try await task.value; XCTFail("Invalid/cancelled image import should fail") }
+            catch { }
+            let current = try await store.selected(backend: .gptk)
+            XCTAssertEqual(current, initial)
+            let calls = fixture.snapshot()
+            XCTAssertEqual(calls.filter { $0.first == "detach" }.count, mode == .tooDeep ? 2 : 1)
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: temporary.path).isEmpty)
+        }
+    }
+
+    func testGraphicsBackendDefaultsMigrateRoundTripAndRejectUnknownValues() throws {
+        let legacy = Data(#"{"gameID":"GenshinImpact","metadataDisplayEnabled":false,"lastFailure":"existing","lsfg":{"enabled":true,"multiplier":3}}"#.utf8)
+        let decoded = try JSONDecoder().decode(PerGameSettings.self, from: legacy)
+        XCTAssertEqual(decoded.graphicsBackend, .dxmt)
+        XCTAssertEqual(PerGameSettings(gameID: "new-game").graphicsBackend, .dxmt)
+        XCTAssertEqual(GraphicsBackend.allCases.map(\.rawValue), ["dxmt", "gptk"])
+        XCTAssertEqual(GraphicsBackend.dxmt.displayName, "DXMT")
+        XCTAssertEqual(GraphicsBackend.gptk.displayName, "GPTK（D3DMetal）")
+        var updated = decoded
+        updated.graphicsBackend = .gptk
+        let encoded = try JSONEncoder().encode(updated)
+        XCTAssertEqual(try JSONDecoder().decode(PerGameSettings.self, from: encoded), updated)
+        XCTAssertEqual(updated.lsfg, LSFGSettings(enabled: true, multiplier: 3))
+        XCTAssertFalse(updated.metadataDisplayEnabled)
+        XCTAssertEqual(updated.lastFailure, "existing")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(json["graphicsBackend"] as? String, "gptk")
+        for unknown in ["future-renderer", "GPTK", ""] {
+            let malformed = try JSONSerialization.data(withJSONObject: ["gameID": "GenshinImpact", "graphicsBackend": unknown])
+            do {
+                _ = try JSONDecoder().decode(PerGameSettings.self, from: malformed)
+                XCTFail("Unknown renderer must not silently become DXMT or GPTK")
+            } catch DecodingError.dataCorrupted(let context) {
+                XCTAssertEqual(context.codingPath.last?.stringValue, "graphicsBackend")
+            }
+        }
+    }
+
+    /// Both backends use tiny synthetic binaries, so settings validation never
+    /// copies the app's bundled DXMT or touches the user's component store.
+    private func makeSettingsCancellationFixture() async throws -> (
+        root: URL, fixture: SchedulerFixture, model: SettingsViewModel,
+        component: GraphicsComponentStore.Component
+    ) {
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        let fixture = try await makeScheduler(store: PersistenceStore(baseURL: root.appendingPathComponent("persistence")))
+        let support = root.appendingPathComponent("support")
+        let source = root.appendingPathComponent("gptk-source")
+        try writeGraphicsImporterFixture(at: source)
+        let store = GraphicsComponentStore(supportDirectory: support)
+        let component = try await store.importComponent(from: source, backend: .gptk)
+        let dxmt = root.appendingPathComponent("dxmt-source")
+        try FileManager.default.createDirectory(at: dxmt, withIntermediateDirectories: true)
+        for name in ["d3d10core.dll", "d3d11.dll", "dxgi.dll", "winemetal.dll"] {
+            try FileManager.default.copyItem(
+                at: source.appendingPathComponent("redist/lib/wine/x86_64-windows/d3d11.dll"),
+                to: dxmt.appendingPathComponent(name)
+            )
+        }
+        try FileManager.default.copyItem(
+            at: source.appendingPathComponent("redist/lib/external/libd3dshared.dylib"),
+            to: dxmt.appendingPathComponent("winemetal.so")
+        )
+        _ = try await store.importComponent(from: dxmt, backend: .dxmt)
+        let model = SettingsViewModel(
+            systemDetector: SystemEnvironmentDetector(), wineVersionManager: fixture.wineManager,
+            gameRegistry: fixture.registry,
+            fileSystemRepository: GameFileSystemRepository(appSupportDirectory: support),
+            taskScheduler: fixture.scheduler,
+            performanceOptionManager: PerformanceOptionManager(persistenceStore: fixture.persistence, logWriter: fixture.logger),
+            bundledDXMTDirectory: dxmt
+        )
+        return (root, fixture, model, component)
+    }
+
+    func testCancelledSettingsComponentLoadDoesNotPublishErrorAndReleasesBusyState() async throws {
+        let context = try await makeSettingsCancellationFixture()
+        defer { try? FileManager.default.removeItem(at: context.root) }
+        let model = context.model
+
+        let alreadyCancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await model.loadGraphicsComponents()
+        }
+        await alreadyCancelled.value
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.isManagingGraphicsComponents)
+        XCTAssertTrue(model.graphicsComponentsByBackend.isEmpty)
+
+        // Observation's willSet callback runs synchronously inside this load's
+        // task: cancel after entry, exercising the catch and deferred cleanup.
+        let beganLoading = expectation(description: "Component load acquired its busy state")
+        withObservationTracking {
+            _ = model.isManagingGraphicsComponents
+        } onChange: {
+            withUnsafeCurrentTask { $0?.cancel() }
+            beganLoading.fulfill()
+        }
+        let interrupted = Task { await model.loadGraphicsComponents() }
+        await interrupted.value
+        await fulfillment(of: [beganLoading], timeout: 3)
+        XCTAssertTrue(interrupted.isCancelled)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.isManagingGraphicsComponents)
+        XCTAssertNil(model.graphicsComponentOperationBackend)
+        XCTAssertTrue(model.graphicsComponentsByBackend.isEmpty)
+
+        await model.loadGraphicsComponents()
+        XCTAssertEqual(model.selectedGraphicsComponents[.gptk], context.component)
+        XCTAssertEqual(model.graphicsComponentsByBackend[.gptk], [context.component])
+        XCTAssertFalse(model.isManagingGraphicsComponents)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testSettingsReopenAfterCancellationWaitsForSaveAndLoadsComponentsAndLSFG() async throws {
+        let context = try await makeSettingsCancellationFixture()
+        defer { try? FileManager.default.removeItem(at: context.root) }
+        let model = context.model
+        let gameID = GameType.genshinImpact.rawValue
+        let savedLSFG = LSFGSettings(enabled: true, multiplier: 3, flowScale: 0.5, targetFPS: 120)
+        var data = try await context.fixture.persistence.readAppData()
+        data.gameEnvironmentSettings.metalHUD = true
+        data.perGameSettings[gameID] = PerGameSettings(gameID: gameID, lsfg: savedLSFG)
+        try await context.fixture.persistence.writeAppData(data)
+
+        let saveGate = LSFGPersistenceTestGate()
+        defer { Task { await saveGate.release() } }
+        GraphicsSettingsPersistence.enqueue(store: context.fixture.persistence, gameID: gameID) {
+            await saveGate.wait()
+        }
+        model.applyGraphicsBackend(.gptk, for: gameID)
+        let reachedGraphicsLoad = expectation(description: "Settings reached the pending graphics save")
+        withObservationTracking {
+            _ = model.gameEnvironmentSettings
+        } onChange: {
+            reachedGraphicsLoad.fulfill()
+        }
+        let firstOpening = Task { await model.loadSettings() }
+        await fulfillment(of: [reachedGraphicsLoad], timeout: 3)
+        XCTAssertTrue(model.gameEnvironmentSettings.metalHUD)
+        let releasedEarly = await saveGate.isReleased()
+        XCTAssertFalse(releasedEarly)
+        XCTAssertTrue(model.graphicsComponentsByBackend.isEmpty)
+        XCTAssertTrue(model.lsfgSettingsByGame.isEmpty)
+
+        firstOpening.cancel()
+        let reopeningStarted = expectation(description: "A replacement settings load started")
+        let reopened = Task {
+            reopeningStarted.fulfill()
+            await model.loadSettings()
+        }
+        await fulfillment(of: [reopeningStarted], timeout: 3)
+        await saveGate.release()
+        await firstOpening.value
+        await reopened.value
+        await model.waitForGraphicsSettingsSave()
+
+        XCTAssertEqual(model.graphicsBackend(for: gameID), .gptk)
+        XCTAssertEqual(model.selectedGraphicsComponents[.gptk], context.component)
+        XCTAssertEqual(model.graphicsComponentsByBackend[.gptk], [context.component])
+        XCTAssertEqual(model.graphicsComponentsByBackend[.dxmt]?.count, 1)
+        XCTAssertEqual(model.lsfgSettings(for: gameID), savedLSFG)
+        XCTAssertFalse(model.isManagingGraphicsComponents)
+        XCTAssertNil(model.graphicsComponentOperationBackend)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testSettingsStillReportsCorruptGraphicsComponentAndCancellationPreservesError() async throws {
+        let context = try await makeSettingsCancellationFixture()
+        defer { try? FileManager.default.removeItem(at: context.root) }
+        let model = context.model
+        try Data("corrupt component".utf8).write(
+            to: context.component.directoryURL.appendingPathComponent("wine/x86_64-windows/d3d11.dll")
+        )
+
+        await model.loadGraphicsComponents()
+        let error = try XCTUnwrap(model.errorMessage)
+        XCTAssertTrue(error.contains("组件清单或文件校验不一致"), error)
+        XCTAssertFalse(model.isManagingGraphicsComponents)
+        XCTAssertNil(model.selectedGraphicsComponents[.gptk])
+
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await model.loadGraphicsComponents()
+        }
+        await cancelled.value
+        XCTAssertEqual(model.errorMessage, error, "A cancelled refresh must not erase a real diagnostic")
+        XCTAssertFalse(model.isManagingGraphicsComponents)
+    }
+
+    func testSettingsBundledDXMTRollbackRefreshesSelectionDespiteCorruptOlderVersion() async throws {
+        let context = try await makeSettingsCancellationFixture()
+        defer { try? FileManager.default.removeItem(at: context.root) }
+        let model = context.model
+        await model.loadGraphicsComponents()
+        let bundled = try XCTUnwrap(model.bundledDXMTComponent)
+        XCTAssertEqual(model.selectedGraphicsComponents[.dxmt], bundled)
+
+        let updatedSource = context.root.appendingPathComponent("downloaded-dxmt")
+        try FileManager.default.copyItem(at: context.root.appendingPathComponent("dxmt-source"), to: updatedSource)
+        try Data("downloaded-test-version".utf8).write(to: updatedSource.appendingPathComponent("VERSION"))
+        await model.importGraphicsComponent(from: updatedSource, backend: .dxmt)
+        let updated = try XCTUnwrap(model.selectedGraphicsComponents[.dxmt])
+        XCTAssertNotEqual(updated.id, bundled.id)
+        XCTAssertNil(model.errorMessage)
+
+        // The old version remains on disk for active sessions, but a corrupt
+        // entry in its inventory must not hide a successful explicit rollback.
+        let damagedFile = updated.directoryURL.appendingPathComponent("d3d11.dll")
+        let damagedBytes = Data("corrupt former DXMT version".utf8)
+        try damagedBytes.write(to: damagedFile)
+        await model.selectGraphicsComponent(id: bundled.id, backend: .dxmt)
+
+        XCTAssertEqual(model.selectedGraphicsComponents[.dxmt], bundled,
+                       "A failed version-list read must not retain the previous selected renderer in the UI")
+        XCTAssertTrue(model.graphicsComponentsByBackend[.dxmt]?.contains(bundled) == true)
+        XCTAssertFalse(model.isManagingGraphicsComponents)
+        XCTAssertNil(model.graphicsComponentOperationBackend)
+        let store = GraphicsComponentStore(supportDirectory: context.root.appendingPathComponent("support"))
+        let selected = try await store.selected(backend: .dxmt)
+        XCTAssertEqual(selected, bundled)
+        XCTAssertEqual(try Data(contentsOf: damagedFile), damagedBytes)
+
+        await model.loadGraphicsComponents()
+        XCTAssertEqual(model.selectedGraphicsComponents[.dxmt], bundled, "Reopening Settings preserves the repaired selection")
+        XCTAssertTrue(model.graphicsComponentsByBackend[.dxmt]?.contains(bundled) == true)
+    }
+
+    func testGraphicsBackendSavesIndependentlyAndRetainsLSFGPreferences() async throws {
+        let fixture = try await makeScheduler()
+        let genshin = GameType.genshinImpact.rawValue, zzz = GameType.zenlessZoneZero.rawValue
+        let existingLSFG = LSFGSettings(enabled: true, multiplier: 3, flowScale: 0.5)
+        var initial = try await fixture.persistence.readAppData()
+        initial.perGameSettings[genshin] = PerGameSettings(
+            gameID: genshin, metadataDisplayEnabled: false,
+            compatibilityCapabilityStatus: ["compatibility": "verified"], lastFailure: "preserve diagnostic",
+            lsfg: existingLSFG
+        )
+        initial.lastSelectedGame = zzz
+        try await fixture.persistence.writeAppData(initial)
+        let model = SettingsViewModel(
+            systemDetector: SystemEnvironmentDetector(), wineVersionManager: fixture.wineManager,
+            gameRegistry: fixture.registry,
+            fileSystemRepository: GameFileSystemRepository(appSupportDirectory: try makeTemporaryDirectory()),
+            taskScheduler: fixture.scheduler,
+            performanceOptionManager: PerformanceOptionManager(persistenceStore: fixture.persistence, logWriter: fixture.logger)
+        )
+        await model.loadGraphicsSettings()
+        await model.loadLSFGSettings()
+        model.applyGraphicsBackend(.gptk, for: genshin)
+        XCTAssertEqual(model.graphicsBackend(for: genshin), .gptk)
+        XCTAssertEqual(model.lsfgSettings(for: genshin), existingLSFG, "Renderer selection must not rewrite the user's LSFG request")
+        // The independently queued transactions touch different fields in the
+        // same game record and must preserve one another's writes.
+        model.applyLSFGSettingsChange(for: genshin) { $0.targetFPS = 120 }
+        model.applyGraphicsBackend(.gptk, for: zzz)
+        model.applyGraphicsBackend(.dxmt, for: zzz)
+        await model.waitForGraphicsSettingsSave()
+        await model.waitForLSFGSettingsSave()
+        let saved = try await fixture.persistence.readAppData()
+        XCTAssertEqual(saved.perGameSettings[genshin]?.graphicsBackend, .gptk)
+        XCTAssertEqual(saved.perGameSettings[zzz]?.graphicsBackend, .dxmt)
+        XCTAssertEqual(saved.perGameSettings[genshin]?.lsfg,
+                       LSFGSettings(enabled: true, multiplier: 3, flowScale: 0.5, targetFPS: 120))
+        XCTAssertEqual(saved.perGameSettings[zzz]?.lsfg, LSFGSettings())
+        XCTAssertEqual(saved.perGameSettings[genshin]?.metadataDisplayEnabled, false)
+        XCTAssertEqual(saved.perGameSettings[genshin]?.compatibilityCapabilityStatus, ["compatibility": "verified"])
+        XCTAssertEqual(saved.perGameSettings[genshin]?.lastFailure, "preserve diagnostic")
+        XCTAssertEqual(saved.lastSelectedGame, zzz)
+
+        model.applyGraphicsBackend(.dxmt, for: genshin)
+        let restored = try await fixture.wineManager.graphicsBackend(for: genshin)
+        XCTAssertEqual(restored, .dxmt)
+        XCTAssertEqual(model.lsfgSettings(for: genshin), saved.perGameSettings[genshin]?.lsfg)
+        let afterReturn = try await fixture.persistence.readAppData()
+        XCTAssertEqual(afterReturn.perGameSettings[genshin]?.lsfg, saved.perGameSettings[genshin]?.lsfg)
+
+        await fixture.persistence.injectWriteFailure("graphics fixture failure")
+        model.applyGraphicsBackend(.gptk, for: genshin)
+        await model.waitForGraphicsSettingsSave()
+        XCTAssertEqual(model.graphicsBackend(for: genshin), .dxmt)
+        XCTAssertNotNil(model.errorMessage)
+        await fixture.persistence.clearWriteFailure()
+    }
+
+    func testGraphicsLaunchFlushesLatestSelectionWithoutWaitingForOtherStoresOrGames() async throws {
+        let fixture = try await makeScheduler()
+        let other = try await makeScheduler()
+        let gameID = GameType.genshinImpact.rawValue
+        var initial = try await fixture.persistence.readAppData()
+        initial.perGameSettings[gameID] = PerGameSettings(gameID: gameID, graphicsBackend: .gptk)
+        try await fixture.persistence.writeAppData(initial)
+        let model = SettingsViewModel(
+            systemDetector: SystemEnvironmentDetector(), wineVersionManager: fixture.wineManager,
+            gameRegistry: fixture.registry,
+            fileSystemRepository: GameFileSystemRepository(appSupportDirectory: try makeTemporaryDirectory()),
+            taskScheduler: fixture.scheduler,
+            performanceOptionManager: PerformanceOptionManager(persistenceStore: fixture.persistence, logWriter: fixture.logger)
+        )
+        await model.loadGraphicsSettings()
+        let gate = LSFGPersistenceTestGate()
+        GraphicsSettingsPersistence.enqueue(store: fixture.persistence, gameID: gameID) { await gate.wait() }
+        model.applyGraphicsBackend(.dxmt, for: gameID)
+        model.applyGraphicsBackend(.gptk, for: gameID)
+        model.applyGraphicsBackend(.dxmt, for: gameID)
+        XCTAssertEqual(model.graphicsBackend(for: gameID), .dxmt)
+        let launchRead = Task { try await fixture.wineManager.graphicsBackend(for: gameID) }
+        let watchdog = Task {
+            do { try await Task.sleep(for: .seconds(5)) }
+            catch { return }
+            await gate.release()
+        }
+        defer {
+            watchdog.cancel()
+            Task { await gate.release() }
+        }
+        let unrelatedStore = try await other.wineManager.graphicsBackend(for: gameID)
+        let unrelatedGame = try await fixture.wineManager.graphicsBackend(for: GameType.zenlessZoneZero.rawValue)
+        let releasedBeforeSignal = await gate.isReleased()
+        XCTAssertFalse(releasedBeforeSignal, "A pending renderer edit must not block another store or game")
+        XCTAssertEqual(unrelatedStore, .dxmt)
+        XCTAssertEqual(unrelatedGame, .dxmt)
+        await gate.release()
+        watchdog.cancel()
+
+        // Launch uses this getter directly, without a view-model save wait.
+        let backend = try await launchRead.value
+        XCTAssertEqual(backend, .dxmt)
+        let saved = try await fixture.persistence.readAppData()
+        XCTAssertEqual(saved.perGameSettings[gameID]?.graphicsBackend, .dxmt)
+        XCTAssertNil(model.errorMessage)
+    }
+
     func testLSFGDefaultsMigrateAndSettingsValidate() throws {
         let legacy = Data(#"{"gameID":"GenshinImpact","metadataDisplayEnabled":false,"lastFailure":"existing"}"#.utf8)
         let decoded = try JSONDecoder().decode(PerGameSettings.self, from: legacy)
@@ -303,6 +881,107 @@ private actor LSFGPersistenceTestGate {
         let saved = try await fixture.persistence.readAppData()
         XCTAssertEqual(saved.perGameSettings[gameID]?.lsfg, launchSettings)
         XCTAssertNil(model.errorMessage)
+    }
+
+    func testGameRailOrderMigratesLegacySnapshotsAndNormalizesCatalogChanges() throws {
+        let legacy = try JSONDecoder().decode(AppData.self, from: Data(#"{"schemaVersion":4}"#.utf8))
+        XCTAssertTrue(legacy.gameRailOrder.isEmpty)
+        XCTAssertEqual(GameRailOrder.normalized(legacy.gameRailOrder), GameType.allCases)
+
+        let genshin = GameType.genshinImpact.rawValue, zzz = GameType.zenlessZoneZero.rawValue
+        let stored = [zzz, "future-or-retired-game", zzz, genshin]
+        XCTAssertEqual(GameRailOrder.normalized(stored), [.zenlessZoneZero, .genshinImpact, .honkaiStarRail])
+        XCTAssertEqual(GameRailOrder.normalized(stored, catalog: [.genshinImpact, .honkaiStarRail]),
+                       [.genshinImpact, .honkaiStarRail])
+        let encoded = try JSONEncoder().encode(AppData(gameRailOrder: stored))
+        XCTAssertEqual(try JSONDecoder().decode(AppData.self, from: encoded).gameRailOrder, stored)
+    }
+
+    func testGameRailOrderRapidSavesPreserveOtherPreferencesAndRestoreOnReopen() async throws {
+        let game = Game(id: "installed-genshin-id", type: .genshinImpact, location: nil,
+                        state: .notInstalled, version: nil, lastLaunchDate: nil, solutionApplications: [])
+        let fixture = try await makeScheduler(games: [game])
+        try await fixture.persistence.updateAppData {
+            $0.lastSelectedGame = game.id
+            $0.perGameSettings[game.id] = PerGameSettings(gameID: game.id, graphicsBackend: .gptk)
+        }
+        let model = gameRailLibraryModel(fixture)
+        try await model.loadLibraryPreferences()
+        await model.refreshGames()
+        let gate = LSFGPersistenceTestGate()
+        GameRailOrderPersistence.enqueue(store: fixture.persistence) { await gate.wait() }
+        model.setGameRailOrder([.zenlessZoneZero, .genshinImpact, .honkaiStarRail])
+        model.setGameRailOrder([.honkaiStarRail, .zenlessZoneZero, .genshinImpact])
+        let final: [GameType] = [.zenlessZoneZero, .honkaiStarRail, .genshinImpact]
+        model.setGameRailOrder(final)
+        // Another preferences writer commits while the queued drags wait.
+        try await fixture.persistence.updateAppData { $0.backgroundModes[game.id] = "Static" }
+        XCTAssertEqual(model.selectedGameId, game.id)
+        XCTAssertEqual(model.games.map(\.id), [game.id])
+        XCTAssertEqual(model.gameRailOrder, final)
+
+        let reopened = gameRailLibraryModel(fixture)
+        let restoration = Task { try await reopened.loadLibraryPreferences() }
+        await gate.release()
+        try await restoration.value
+        await model.waitForGameRailOrderSave()
+        let saved = try await fixture.persistence.readAppData()
+        XCTAssertEqual(saved.gameRailOrder, final.map(\.rawValue))
+        XCTAssertEqual(saved.games.map(\.id), [game.id])
+        XCTAssertEqual(saved.lastSelectedGame, game.id)
+        XCTAssertEqual(saved.backgroundModes[game.id], "Static")
+        XCTAssertEqual(saved.perGameSettings[game.id]?.graphicsBackend, .gptk)
+        XCTAssertEqual(reopened.gameRailOrder, final)
+        XCTAssertEqual(reopened.selectedGameId, game.id)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testGameRailOrderFailureRollsBackOnlyLatestEditToCommittedOrder() async throws {
+        let fixture = try await makeScheduler()
+        let model = gameRailLibraryModel(fixture)
+        let gate = LSFGPersistenceTestGate()
+        GameRailOrderPersistence.enqueue(store: fixture.persistence) { await gate.wait() }
+        await fixture.persistence.injectWriteFailure("rail fixture failure")
+        model.setGameRailOrder([.zenlessZoneZero, .genshinImpact, .honkaiStarRail])
+        GameRailOrderPersistence.enqueue(store: fixture.persistence) { await fixture.persistence.clearWriteFailure() }
+        let committed: [GameType] = [.honkaiStarRail, .zenlessZoneZero, .genshinImpact]
+        model.setGameRailOrder(committed)
+        await gate.release()
+        await model.waitForGameRailOrderSave()
+        XCTAssertEqual(model.gameRailOrder, committed)
+        XCTAssertNil(model.errorMessage, "A failed older drag must not roll back or report failure over a newer edit")
+
+        await fixture.persistence.injectWriteFailure("rail fixture failure")
+        model.setGameRailOrder(GameType.allCases)
+        await model.waitForGameRailOrderSave()
+        XCTAssertEqual(model.gameRailOrder, committed)
+        XCTAssertTrue(model.errorMessage?.contains("游戏图标顺序") == true)
+        let saved = try await fixture.persistence.readAppData()
+        XCTAssertEqual(saved.gameRailOrder, committed.map(\.rawValue))
+        await fixture.persistence.clearWriteFailure()
+    }
+
+    func testGameRailOrderCancelledRestoreDoesNotApplyStoredPreferences() async throws {
+        let fixture = try await makeScheduler()
+        try await fixture.persistence.updateAppData { $0.gameRailOrder = GameType.allCases.reversed().map(\.rawValue) }
+        let model = gameRailLibraryModel(fixture)
+        let gate = LSFGPersistenceTestGate()
+        GameRailOrderPersistence.enqueue(store: fixture.persistence) { await gate.wait() }
+        let restoration = Task { try await model.loadLibraryPreferences() }
+        restoration.cancel()
+        await gate.release()
+        do {
+            try await restoration.value
+            XCTFail("Cancelled restoration must stop before applying preferences")
+        } catch is CancellationError { }
+        XCTAssertEqual(model.gameRailOrder, GameType.allCases)
+        XCTAssertNil(model.selectedGameId)
+    }
+
+    private func gameRailLibraryModel(_ fixture: SchedulerFixture) -> LibraryViewModel {
+        LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                         persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                         logWriter: fixture.logger)
     }
 
     func testLegacyLibraryCatalogMigrationPreservesExistingAndRemovedGames() async throws {

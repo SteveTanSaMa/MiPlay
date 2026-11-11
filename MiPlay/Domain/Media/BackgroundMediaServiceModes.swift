@@ -15,6 +15,8 @@ extension BackgroundMediaService {
 
     /// 设置背景模式
     public func setBackgroundMode(for gameId: String, mode: BackgroundMode, customPath: String? = nil) async {
+        // Invalidate an in-flight conversion before the persistence await.
+        backgroundLoadGenerations[gameId] = UUID()
         backgroundModes[gameId] = mode
         if mode == .custom, let path = customPath {
             customImagePaths[gameId] = path
@@ -53,6 +55,7 @@ extension BackgroundMediaService {
             result: "inProgress",
             messageCode: "background.load_started"
         ))
+        guard isCurrentLoad(for: gameId, generation: operationID) else { return }
         mediaStates[gameId] = .loading
         themeImagePaths.removeValue(forKey: gameId)
         backgroundStillImagePaths.removeValue(forKey: gameId)
@@ -64,6 +67,7 @@ extension BackgroundMediaService {
         if mode != .custom {
             do {
                 let entries = try await fetchGameBackgrounds()
+                guard isCurrentLoad(for: gameId, generation: operationID) else { return }
                 if let backgrounds = findBackgrounds(in: entries, for: gameId) {
                     backgroundsToRetain = backgrounds
                     let fingerprint = collectionFingerprint(
@@ -71,6 +75,7 @@ extension BackgroundMediaService {
                         sourceID: backgroundSourceID
                     )
                     let persisted = await loadPersistedCollectionFingerprint(for: gameId)
+                    guard isCurrentLoad(for: gameId, generation: operationID) else { return }
                     do {
                         try await reconcileBackgroundCache(
                             gameId: gameId,
@@ -80,14 +85,16 @@ extension BackgroundMediaService {
                     } catch {
                         // 归档失败时不能继续下载覆盖旧资源或提交新指纹。
                         await logWriter.error("背景缓存维护失败: \(error.localizedDescription)", module: "BackgroundMediaService")
+                        guard isCurrentLoad(for: gameId, generation: operationID) else { return }
                         mediaStates[gameId] = .failed("背景缓存维护失败")
                         return
                     }
+                    guard isCurrentLoad(for: gameId, generation: operationID) else { return }
                     await persistCollectionFingerprint(fingerprint, for: gameId)
 
                     if let currentBgId = resolveCurrentBackground(from: backgrounds)?.id,
                        await allCacheFilesExist(for: gameId, backgroundId: currentBgId) {
-                        await presentLoadedMedia(for: gameId, backgroundId: currentBgId)
+                        await presentLoadedMedia(for: gameId, backgroundId: currentBgId, generation: operationID)
                         if retainsOutdatedBackgrounds(for: gameId) {
                             scheduleRetainedBackgrounds(backgrounds, for: gameId, generation: operationID)
                         }
@@ -99,22 +106,30 @@ extension BackgroundMediaService {
                     "API 请求失败，保留现有缓存与指纹: \(error.localizedDescription)",
                     module: "BackgroundMediaService"
                 )
+                guard isCurrentLoad(for: gameId, generation: operationID) else { return }
                 mediaStates[gameId] = .failed("API 不可用")
                 return
             }
         }
 
+        guard isCurrentLoad(for: gameId, generation: operationID) else { return }
         switch mode {
         case .dynamic:
-            await loadDynamicMedia(for: gameId)
+            await loadDynamicMedia(for: gameId, generation: operationID)
         case .static:
-            await loadStaticMedia(for: gameId)
+            await loadStaticMedia(for: gameId, generation: operationID)
         case .custom:
             await loadCustomMedia(for: gameId)
         }
         if mode != .custom, retainsOutdatedBackgrounds(for: gameId), let backgroundsToRetain {
             scheduleRetainedBackgrounds(backgroundsToRetain, for: gameId, generation: operationID)
         }
+    }
+
+    /// A mode change, refresh or cache clear invalidates older scheduled work.
+    /// Its result must never replace a newer image or custom background.
+    internal func isCurrentLoad(for gameId: String, generation: UUID?) -> Bool {
+        !Task.isCancelled && (generation == nil || backgroundLoadGenerations[gameId] == generation)
     }
 
     /// 从 HoyoPlay API 获取素材信息（5 分钟内复用缓存）
@@ -177,9 +192,10 @@ extension BackgroundMediaService {
 
     // MARK: - Dynamic Mode（视频背景 + theme 叠加）
 
-    internal func loadDynamicMedia(for gameId: String) async {
+    internal func loadDynamicMedia(for gameId: String, generation: UUID? = nil) async {
         do {
             let entries = try await fetchGameBackgrounds()
+            guard isCurrentLoad(for: gameId, generation: generation) else { return }
             guard let backgrounds = findBackgrounds(in: entries, for: gameId) else {
                 mediaStates[gameId] = .failed("未找到游戏素材信息")
                 return
@@ -191,7 +207,7 @@ extension BackgroundMediaService {
             }
             guard (current.video?.url ?? "").isEmpty == false else {
                 // 没有视频组时使用第一组的静态背景图。
-                await loadBackgroundFromAPI(backgrounds: backgrounds, gameId: gameId)
+                await loadBackgroundFromAPI(backgrounds: backgrounds, gameId: gameId, generation: generation)
                 return
             }
 
@@ -201,109 +217,99 @@ extension BackgroundMediaService {
             // Source: ADR 019 — content-addressable 缓存
             // 检查同一 backgroundId 的缓存是否完整
             if await hasSubCache(for: gameId, backgroundId: bgId, type: .video, ext: "mp4"),
-               await hasSubCache(for: gameId, backgroundId: bgId, type: .background, ext: "png") {
-                await presentLoadedMedia(for: gameId, backgroundId: bgId)
+               await cachedImageURL(for: gameId, backgroundId: bgId, type: .background) != nil {
+                await presentLoadedMedia(for: gameId, backgroundId: bgId, generation: generation)
                 return
             }
 
-            // === 下载背景图 (background.webp → .png) ===
-            // Source: ADR 019 — 空 URL 跳过
-            if let bgURLStr = videoBg.background?.url, !bgURLStr.isEmpty,
-               let bgURL = URL(string: bgURLStr) {
-                let bgWebpDest = await cacheURL(gameId: gameId, backgroundId: bgId, type: .background, ext: "webp").path
-                if !(await hasSubCache(for: gameId, backgroundId: bgId, type: .background, ext: "webp")) {
-                    await downloadFile(from: bgURL, to: bgWebpDest)
-                }
-                if FileManager.default.fileExists(atPath: bgWebpDest) {
-                    let bgPngDest = await cacheURL(gameId: gameId, backgroundId: bgId, type: .background, ext: "png").path
-                    _ = try? await mediaTranscoder.transcodeWebPToPNG(inputPath: bgWebpDest, outputPath: bgPngDest)
-                    if !retainsOutdatedBackgrounds(for: gameId) { _ = try? FileManager.default.removeItem(atPath: bgWebpDest) }
-                }
-            }
+            // Keep and display the original WebP. The selected image remains
+            // required even when historical background retention is disabled.
+            _ = await loadOriginalImage(from: videoBg.background?.url, gameId: gameId,
+                                        backgroundId: bgId, type: .background, generation: generation)
+
+            // The scheduler continues owning the long-running operation, but
+            // presentation can proceed as soon as its still image is usable.
+            // Do not expose an old/partial MP4 while replacing its quality profile.
+            await presentBackgroundStillIfAvailable(for: gameId, backgroundId: bgId, generation: generation)
+            guard isCurrentLoad(for: gameId, generation: generation) else { return }
+
+            // Theme is a small image; make it available with the still while
+            // video conversion continues in the same background task.
+            await loadThemeImage(from: videoBg, gameId: gameId, backgroundId: bgId, generation: generation)
+            guard isCurrentLoad(for: gameId, generation: generation) else { return }
 
             // === 下载视频 (video.webm → .mp4) ===
             // Source: ADR 019 — 空 URL 跳过
-            if let videoURLStr = videoBg.video?.url, !videoURLStr.isEmpty,
+            if !(await hasSubCache(for: gameId, backgroundId: bgId, type: .video, ext: "mp4")),
+               let videoURLStr = videoBg.video?.url, !videoURLStr.isEmpty,
                let videoURL = URL(string: videoURLStr) {
                 let webmDest = await cacheURL(gameId: gameId, backgroundId: bgId, type: .video, ext: "webm").path
                 if !(await hasSubCache(for: gameId, backgroundId: bgId, type: .video, ext: "webm")) {
                     await downloadFile(from: videoURL, to: webmDest)
                 }
+                guard isCurrentLoad(for: gameId, generation: generation) else { return }
                 if FileManager.default.fileExists(atPath: webmDest) {
                     let mp4Dest = await cacheURL(gameId: gameId, backgroundId: bgId, type: .video, ext: "mp4").path
-                    _ = try? await mediaTranscoder.transcodeWebMToMP4(inputPath: webmDest, outputPath: mp4Dest)
-                    if !retainsOutdatedBackgrounds(for: gameId) { _ = try? FileManager.default.removeItem(atPath: webmDest) }
+                    await transcodeCurrentVideo(inputPath: webmDest, outputPath: mp4Dest,
+                                                gameId: gameId, generation: generation)
+                    guard isCurrentLoad(for: gameId, generation: generation) else { return }
+                    if !retainsOutdatedBackgrounds(for: gameId),
+                       await hasSubCache(for: gameId, backgroundId: bgId, type: .video, ext: "mp4") {
+                        _ = try? FileManager.default.removeItem(atPath: webmDest)
+                    }
                 }
             }
 
-            // === 下载 theme 装饰图 (theme.webp → .png) ===
-            await downloadAndTranscodeTheme(from: videoBg, gameId: gameId, backgroundId: bgId)
-
             // === 展示结果 ===
-            await presentLoadedMedia(for: gameId, backgroundId: bgId)
+            await presentLoadedMedia(for: gameId, backgroundId: bgId, generation: generation)
 
         } catch {
             await logWriter.error("HoyoPlay API 请求失败: \(error.localizedDescription)", module: "BackgroundMediaService")
+            guard isCurrentLoad(for: gameId, generation: generation) else { return }
             mediaStates[gameId] = .failed("API 不可用")
         }
     }
 
     // MARK: - Static Mode（仅背景图）
 
-    internal func loadStaticMedia(for gameId: String) async {
+    internal func loadStaticMedia(for gameId: String, generation: UUID? = nil) async {
         do {
             let entries = try await fetchGameBackgrounds()
+            guard isCurrentLoad(for: gameId, generation: generation) else { return }
             guard let backgrounds = findBackgrounds(in: entries, for: gameId) else {
                 mediaStates[gameId] = .failed("未找到游戏素材信息")
                 return
             }
 
-            await loadBackgroundFromAPI(backgrounds: backgrounds, gameId: gameId)
+            await loadBackgroundFromAPI(backgrounds: backgrounds, gameId: gameId, generation: generation)
 
         } catch {
             await logWriter.error("HoyoPlay API 请求失败: \(error.localizedDescription)", module: "BackgroundMediaService")
+            guard isCurrentLoad(for: gameId, generation: generation) else { return }
             mediaStates[gameId] = .failed("API 不可用")
         }
     }
 
     // MARK: - Unified API Loading
 
-    /// 从 API backgrounds 中加载背景图（.webp → .png），同时异步加载 theme
-    internal func loadBackgroundFromAPI(backgrounds: [HoyoPlayBackground], gameId: String) async {
+    /// 从 API backgrounds 中加载原始 WebP，图片就绪后继续准备 theme。
+    internal func loadBackgroundFromAPI(backgrounds: [HoyoPlayBackground], gameId: String,
+                                       generation: UUID? = nil) async {
+        guard isCurrentLoad(for: gameId, generation: generation) else { return }
         guard let bgEntry = resolveCurrentBackground(from: backgrounds),
               let bgURLStr = bgEntry.background?.url,
-              !bgURLStr.isEmpty,
-              let bgURL = URL(string: bgURLStr) else {
+              !bgURLStr.isEmpty else {
             mediaStates[gameId] = .failed("无可用背景素材")
             return
         }
 
         let bgId = bgEntry.id
 
-        // Source: ADR 019 — content-addressable 缓存检查
-        if await hasSubCache(for: gameId, backgroundId: bgId, type: .background, ext: "png") {
-            await presentLoadedMedia(for: gameId, backgroundId: bgId)
-            return
-        }
-
-        // Keep theme loading inside the scheduled operation so the task does
-        // not report completion while a detached media write is still active.
-        await downloadAndTranscodeTheme(from: bgEntry, gameId: gameId, backgroundId: bgId)
-
-        // 下载 background.webp → 转码 → .png
-        // Source: ADR 019 — 空 URL 跳过
-        let webpDest = await cacheURL(gameId: gameId, backgroundId: bgId, type: .background, ext: "webp").path
-        if !(await hasSubCache(for: gameId, backgroundId: bgId, type: .background, ext: "webp")) {
-            await downloadFile(from: bgURL, to: webpDest)
-        }
-
-        if FileManager.default.fileExists(atPath: webpDest) {
-            let pngDest = await cacheURL(gameId: gameId, backgroundId: bgId, type: .background, ext: "png").path
-            _ = try? await mediaTranscoder.transcodeWebPToPNG(inputPath: webpDest, outputPath: pngDest)
-            if !retainsOutdatedBackgrounds(for: gameId) { _ = try? FileManager.default.removeItem(atPath: webpDest) }
-        }
-
-        await presentLoadedMedia(for: gameId, backgroundId: bgId)
+        _ = await loadOriginalImage(from: bgURLStr, gameId: gameId, backgroundId: bgId,
+                                    type: .background, generation: generation)
+        await presentBackgroundStillIfAvailable(for: gameId, backgroundId: bgId, generation: generation)
+        await loadThemeImage(from: bgEntry, gameId: gameId, backgroundId: bgId, generation: generation)
+        await presentLoadedMedia(for: gameId, backgroundId: bgId, generation: generation)
     }
 
     // MARK: - Custom Mode
@@ -332,71 +338,142 @@ extension BackgroundMediaService {
             Task { await network.cancelDownload(sessionID: sessionID) }
         }
     }
-    internal func downloadAndTranscodeTheme(from bg: HoyoPlayBackground, gameId: String, backgroundId: String) async {
-        // Source: ADR 019 — 空 URL 跳过
-        guard let urlStr = bg.theme?.url, !urlStr.isEmpty,
-              let url = URL(string: urlStr) else { return }
-
-        if await hasSubCache(for: gameId, backgroundId: backgroundId, type: .theme, ext: "png") {
-            themeImagePaths[gameId] = await cacheURL(gameId: gameId, backgroundId: backgroundId, type: .theme, ext: "png").path
-            return
+    /// Download away from the live group, validate with the native decoder,
+    /// then publish the original bytes only if this load still owns the group.
+    internal func loadOriginalImage(from urlString: String?, gameId: String, backgroundId: String,
+                                    type: AssetType, generation: UUID? = nil) async -> URL? {
+        guard isCurrentLoad(for: gameId, generation: generation) else { return nil }
+        guard type == .background || type == .theme else { return nil }
+        if let existing = await cachedImageURL(for: gameId, backgroundId: backgroundId, type: type) {
+            return isCurrentLoad(for: gameId, generation: generation) ? existing : nil
         }
-
-        let webpDest = await cacheURL(gameId: gameId, backgroundId: backgroundId, type: .theme, ext: "webp").path
-        if !(await hasSubCache(for: gameId, backgroundId: backgroundId, type: .theme, ext: "webp")) {
-            await downloadFile(from: url, to: webpDest)
-        }
-
-        if FileManager.default.fileExists(atPath: webpDest) {
-            let pngDest = await cacheURL(gameId: gameId, backgroundId: backgroundId, type: .theme, ext: "png").path
-            _ = try? await mediaTranscoder.transcodeWebPToPNG(inputPath: webpDest, outputPath: pngDest)
-            if !retainsOutdatedBackgrounds(for: gameId) { _ = try? FileManager.default.removeItem(atPath: webpDest) }
-            if await hasSubCache(for: gameId, backgroundId: backgroundId, type: .theme, ext: "png") {
-                themeImagePaths[gameId] = pngDest
-                await logWriter.debug("Theme 图已缓存: \(gameId)/\(backgroundId)", module: "BackgroundMediaService")
+        guard let urlString, !urlString.isEmpty, let url = URL(string: urlString),
+              isCurrentLoad(for: gameId, generation: generation) else { return nil }
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("miplay-image-\(UUID().uuidString).webp")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        await downloadFile(from: url, to: temporary.path)
+        guard isCurrentLoad(for: gameId, generation: generation) else { return nil }
+        let decodable = await Task.detached(priority: .utility) {
+            Self.isDecodableOriginalImage(at: temporary)
+        }.value
+        guard decodable, isCurrentLoad(for: gameId, generation: generation) else { return nil }
+        let destination = await cacheURL(gameId: gameId, backgroundId: backgroundId, type: type, ext: "webp")
+        guard isCurrentLoad(for: gameId, generation: generation) else { return nil }
+        do {
+            // Retention may have finished the same original while this request
+            // was in flight. Do not overwrite a valid concurrent result.
+            if await hasSubCache(for: gameId, backgroundId: backgroundId, type: type, ext: "webp") {
+                return isCurrentLoad(for: gameId, generation: generation) ? destination : nil
             }
+            guard isCurrentLoad(for: gameId, generation: generation) else { return nil }
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.moveItem(at: temporary, to: destination)
+            return destination
+        } catch {
+            await logWriter.warning("背景原图缓存失败: \(error.localizedDescription)", module: "BackgroundMediaService")
+            return nil
         }
+    }
+
+    internal func loadThemeImage(from bg: HoyoPlayBackground, gameId: String, backgroundId: String,
+                                 generation: UUID? = nil) async {
+        guard let image = await loadOriginalImage(from: bg.theme?.url, gameId: gameId,
+                                                 backgroundId: backgroundId, type: .theme, generation: generation),
+              isCurrentLoad(for: gameId, generation: generation) else { return }
+        themeImagePaths[gameId] = image.path
     }
 
     /// 检查 theme 缓存（从缓存读取，不触发网络请求）
     /// Source: ADR 019 — 接受 backgroundId，使用子目录缓存
-    internal func tryLoadThemeFromCache(for gameId: String, backgroundId: String) async {
-        if await hasSubCache(for: gameId, backgroundId: backgroundId, type: .theme, ext: "png") {
-            themeImagePaths[gameId] = await cacheURL(gameId: gameId, backgroundId: backgroundId, type: .theme, ext: "png").path
+    internal func tryLoadThemeFromCache(for gameId: String, backgroundId: String,
+                                        generation: UUID? = nil) async {
+        if let image = await cachedImageURL(for: gameId, backgroundId: backgroundId, type: .theme) {
+            guard isCurrentLoad(for: gameId, generation: generation) else { return }
+            themeImagePaths[gameId] = image.path
         }
     }
 
-    /// 展示已加载的媒体（动态模式优先视频 mp4，静态模式使用背景 png）
+    /// Publish only the selected group's complete still image while the
+    /// scheduled operation keeps downloading/transcoding its video.
+    internal func presentBackgroundStillIfAvailable(for gameId: String, backgroundId: String,
+                                                    generation: UUID? = nil) async {
+        guard let image = await cachedImageURL(for: gameId, backgroundId: backgroundId, type: .background) else { return }
+        await tryLoadThemeFromCache(for: gameId, backgroundId: backgroundId, generation: generation)
+        guard isCurrentLoad(for: gameId, generation: generation) else { return }
+        backgroundStillImagePaths[gameId] = image.path
+        mediaStates[gameId] = .ready(localPath: image.path, isVideo: false)
+    }
+
+    /// Conversion can outlive a mode change or API refresh. Isolate its input
+    /// and output from the live group, then publish only for the current load.
+    private func transcodeCurrentVideo(inputPath: String, outputPath: String,
+                                       gameId: String, generation: UUID?) async {
+        guard isCurrentLoad(for: gameId, generation: generation) else { return }
+        let fm = FileManager.default
+        let temporary = fm.temporaryDirectory.appendingPathComponent("miplay-video-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: temporary) }
+        do {
+            try fm.createDirectory(at: temporary, withIntermediateDirectories: true)
+            let input = temporary.appendingPathComponent("input.webm")
+            let output = temporary.appendingPathComponent("video.mp4")
+            try fm.copyItem(atPath: inputPath, toPath: input.path)
+            try await mediaTranscoder.transcodeWebMToMP4(inputPath: input.path, outputPath: output.path)
+            guard isCurrentLoad(for: gameId, generation: generation) else { return }
+            let quality = output.appendingPathExtension("quality")
+            guard try String(contentsOf: quality, encoding: .utf8) == MediaTranscoder.videoQualityProfile else { return }
+            if fm.fileExists(atPath: outputPath) { try fm.removeItem(atPath: outputPath) }
+            try fm.moveItem(atPath: output.path, toPath: outputPath)
+            if fm.fileExists(atPath: outputPath + ".quality") { try fm.removeItem(atPath: outputPath + ".quality") }
+            try fm.moveItem(atPath: quality.path, toPath: outputPath + ".quality")
+        } catch {
+            guard isCurrentLoad(for: gameId, generation: generation) else { return }
+            await logWriter.warning("背景视频未就绪，继续使用图片: \(error.localizedDescription)", module: "BackgroundMediaService")
+        }
+    }
+
+    /// 展示已加载的媒体（动态模式优先视频，静态图片优先 WebP、兼容 PNG）
     /// Source: ADR 019 — 接受 backgroundId，使用子目录缓存，成功后持久化
-    internal func presentLoadedMedia(for gameId: String, backgroundId: String? = nil) async {
+    internal func presentLoadedMedia(for gameId: String, backgroundId: String? = nil,
+                                     generation: UUID? = nil) async {
+        guard isCurrentLoad(for: gameId, generation: generation) else { return }
         let useVideo = (backgroundModes[gameId] ?? .dynamic) == .dynamic
         guard let bgId = backgroundId else {
             // 降级：无 backgroundId 时尝试旧版扁平缓存
             let mp4Key = cacheKey(gameId: gameId, type: .video, ext: "mp4")
             let bgKey = cacheKey(gameId: gameId, type: .background, ext: "png")
             if useVideo, await mediaCacheManager.hasCachedFile(for: mp4Key) {
-                mediaStates[gameId] = .ready(localPath: await mediaCacheManager.cachedFileURL(for: mp4Key).path, isVideo: true)
+                let path = await mediaCacheManager.cachedFileURL(for: mp4Key).path
+                guard isCurrentLoad(for: gameId, generation: generation) else { return }
+                mediaStates[gameId] = .ready(localPath: path, isVideo: true)
             } else if await mediaCacheManager.hasCachedFile(for: bgKey) {
-                mediaStates[gameId] = .ready(localPath: await mediaCacheManager.cachedFileURL(for: bgKey).path, isVideo: false)
+                let path = await mediaCacheManager.cachedFileURL(for: bgKey).path
+                guard isCurrentLoad(for: gameId, generation: generation) else { return }
+                mediaStates[gameId] = .ready(localPath: path, isVideo: false)
             } else {
+                guard isCurrentLoad(for: gameId, generation: generation) else { return }
                 mediaStates[gameId] = .failed("所有素材加载失败")
             }
             return
         }
 
         let mp4Sub = await cacheURL(gameId: gameId, backgroundId: bgId, type: .video, ext: "mp4")
-        let bgSub = await cacheURL(gameId: gameId, backgroundId: bgId, type: .background, ext: "png")
+        let backgroundImage = await cachedImageURL(for: gameId, backgroundId: bgId, type: .background)
+        let cachedVideoIsValid = await hasSubCache(for: gameId, backgroundId: bgId, type: .video, ext: "mp4")
+        let hasVideo = useVideo && cachedVideoIsValid
+        await tryLoadThemeFromCache(for: gameId, backgroundId: bgId, generation: generation)
+        guard isCurrentLoad(for: gameId, generation: generation) else { return }
 
-        if FileManager.default.fileExists(atPath: bgSub.path) {
-            backgroundStillImagePaths[gameId] = bgSub.path
+        if let backgroundImage {
+            backgroundStillImagePaths[gameId] = backgroundImage.path
         }
 
-        if useVideo, FileManager.default.fileExists(atPath: mp4Sub.path) {
+        if hasVideo {
             mediaStates[gameId] = .ready(localPath: mp4Sub.path, isVideo: true)
-            await tryLoadThemeFromCache(for: gameId, backgroundId: bgId)
-        } else if FileManager.default.fileExists(atPath: bgSub.path) {
-            mediaStates[gameId] = .ready(localPath: bgSub.path, isVideo: false)
-            await tryLoadThemeFromCache(for: gameId, backgroundId: bgId)
+        } else if let backgroundImage {
+            mediaStates[gameId] = .ready(localPath: backgroundImage.path, isVideo: false)
         } else {
             mediaStates[gameId] = .failed("所有素材加载失败")
             return

@@ -75,8 +75,21 @@ struct MainWindowContentView: View {
         return libraryViewModel.primaryButtonState
     }
 
+    /// 安装中、恢复异常等状态继续显示原有的禁用主按钮。
+    private var installationMenuType: GameType? {
+        guard libraryViewModel.selectedGame == nil || libraryViewModel.selectedGame?.state == .notInstalled,
+              effectivePrimaryButtonState.action == .locate || effectivePrimaryButtonState.action == .resumeDownload else {
+            return nil
+        }
+        return effectiveGameType
+    }
+
     var body: some View {
         mainContent
+            .modifier(AdaptiveBackgroundStyle(
+                media: effectiveGameType.flatMap { libraryViewModel.backgroundMedia[$0] },
+                availableMedia: Array(libraryViewModel.backgroundMedia.values)
+            ))
             .task { await libraryViewModel.initialize() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 Task { await libraryViewModel.refreshUpdatesOnActivation() }
@@ -150,6 +163,10 @@ struct MainWindowContentView: View {
                                     set: { newId in if let id = newId { libraryViewModel.selectGame(id: id) } }
                                 ),
                                 selectedPlaceholderType: $selectedPlaceholderType,
+                                gameOrder: Binding(
+                                    get: { libraryViewModel.gameRailOrder },
+                                    set: { libraryViewModel.setGameRailOrder($0) }
+                                ),
                                 onPreload: { gameType in
                                     Task { await libraryViewModel.preloadMedia(for: gameType.rawValue) }
                                 },
@@ -180,6 +197,7 @@ struct MainWindowContentView: View {
                                     ) {
                                         Task { await libraryViewModel.cancelGameDownload(for: game.id) }
                                     }
+                                    .modifier(AdaptiveForegroundProtection())
                                     .padding(12)
                                     .frame(width: 280)
                                     .modifier(DarkGlassSurface(interactive: false))
@@ -204,53 +222,52 @@ struct MainWindowContentView: View {
                                         } label: {
                                             Label("预下载 \(version)", systemImage: "arrow.down.circle")
                                                 .font(.headline)
+                                                .modifier(AdaptiveForegroundProtection())
                                                 .frame(width: 168, height: 64)
                                         }
                                         .buttonStyle(.borderless)
-                                        .focusable()
-                                        .foregroundStyle(libraryViewModel.canStartPredownload(for: game.id) ? .white : .white.opacity(0.7))
+                                        .focusEffectDisabled()
+                                        .foregroundStyle(libraryViewModel.canStartPredownload(for: game.id) ? .primary : .secondary)
                                         .modifier(DarkGlassSurface(interactive: libraryViewModel.canStartPredownload(for: game.id)))
+                                        .modifier(LauncherHoverInteraction())
                                         .disabled(!libraryViewModel.canStartPredownload(for: game.id))
                                         .help("将未来版本缓存到游戏目录，不改变当前游戏。优先使用官方差分，必要时会回退到完整资源。")
                                     }
-                                    if let type = effectiveGameType,
-                                       libraryViewModel.selectedGame == nil || libraryViewModel.selectedGame?.state == .notInstalled {
-                                        Button {
-                                            chooseInstallationDirectory(for: type)
-                                        } label: {
-                                            Label(libraryViewModel.canResumeGameDownload(for: type.rawValue) ? "选择其他目录" : "下载国服", systemImage: "arrow.down.circle")
-                                                .font(.headline)
-                                                .frame(width: 152, height: 64)
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .focusable()
-                                        .foregroundStyle(libraryViewModel.canInstallGame(for: type.rawValue) ? .white : .white.opacity(0.7))
-                                        .modifier(DarkGlassSurface(interactive: libraryViewModel.canInstallGame(for: type.rawValue)))
-                                        .disabled(!libraryViewModel.canInstallGame(for: type.rawValue))
-                                        .help("选择目录下载并安装国服")
+                                    if let type = installationMenuType {
+                                        GameInstallationMenu(
+                                            canDownload: libraryViewModel.canInstallGame(for: type.rawValue),
+                                            resume: effectivePrimaryButtonState.action == .resumeDownload ? {
+                                                guard let game = libraryViewModel.selectedGame,
+                                                      game.type == type,
+                                                      libraryViewModel.primaryButtonState.action == .resumeDownload else { return }
+                                                requestDownloadResume(for: game)
+                                            } : nil,
+                                            download: { chooseInstallationDirectory(for: type) },
+                                            locate: { locateGame(type: type) }
+                                        )
+                                    } else {
+                                        PrimaryActionButton(
+                                            state: effectivePrimaryButtonState,
+                                            action: {
+                                                guard let game = libraryViewModel.selectedGame else {
+                                                    if let type = effectiveGameType { locateGame(type: type) }
+                                                    return
+                                                }
+                                                if case .enabled(_, let action) = libraryViewModel.primaryButtonState, action == .locate {
+                                                    locateGame(type: game.type)
+                                                } else if case .enabled(_, let action) = libraryViewModel.primaryButtonState,
+                                                          action == .update || action == .resumeDownload,
+                                                          GameDownloadPresentation.mainlandEligibility(for: game) == .requiresConfirmation {
+                                                    mainlandUpdateGame = game
+                                                    isConfirmingDownloadResume = action == .resumeDownload
+                                                    isConfirmingPredownload = libraryViewModel.gameDownloadTasks[game.id]?.type == .gamePredownload && isConfirmingDownloadResume
+                                                    isMainlandConfirmationPresented = true
+                                                } else {
+                                                    Task { await libraryViewModel.performPrimaryAction(requestUpdateDirectory: chooseUpdateDirectory) }
+                                                }
+                                            }
+                                        )
                                     }
-
-                                    PrimaryActionButton(
-                                        state: effectivePrimaryButtonState,
-                                        action: {
-                                            guard let game = libraryViewModel.selectedGame else {
-                                                if let type = effectiveGameType { locateGame(type: type) }
-                                                return
-                                            }
-                                            if case .enabled(_, let action) = libraryViewModel.primaryButtonState, action == .locate {
-                                                locateGame(type: game.type)
-                                            } else if case .enabled(_, let action) = libraryViewModel.primaryButtonState,
-                                                      action == .update || action == .resumeDownload,
-                                                      GameDownloadPresentation.mainlandEligibility(for: game) == .requiresConfirmation {
-                                                mainlandUpdateGame = game
-                                                isConfirmingDownloadResume = action == .resumeDownload
-                                                isConfirmingPredownload = libraryViewModel.gameDownloadTasks[game.id]?.type == .gamePredownload && isConfirmingDownloadResume
-                                                isMainlandConfirmationPresented = true
-                                            } else {
-                                                Task { await libraryViewModel.performPrimaryAction() }
-                                            }
-                                        }
-                                    )
                                 }
                             }
                         }
@@ -288,6 +305,10 @@ struct MainWindowContentView: View {
 
     private func requestDownloadResume(for game: Game) {
         let type = libraryViewModel.gameDownloadTasks[game.id]?.type
+        if type == .gameUpdate, game.state == .gameUpdating {
+            Task { await libraryViewModel.recoverGameFiles(for: game.id, requestUpdateDirectory: chooseUpdateDirectory) }
+            return
+        }
         if (type == .gameUpdate || type == .gamePredownload),
            GameDownloadPresentation.mainlandEligibility(for: game) == .requiresConfirmation {
             mainlandUpdateGame = game
@@ -296,6 +317,29 @@ struct MainWindowContentView: View {
             isMainlandConfirmationPresented = true
         } else {
             Task { await libraryViewModel.resumeGameDownload(for: game.id) }
+        }
+    }
+
+    private func chooseUpdateDirectory(for game: Game) async -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "继续更新"
+        panel.message = "请选择「\(game.type.displayName)」的原安装目录，选好后将自动继续更新。"
+        if let path = game.installPath {
+            panel.directoryURL = URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return await withCheckedContinuation { continuation in
+            let completion: (NSApplication.ModalResponse) -> Void = { response in
+                continuation.resume(returning: response == .OK ? panel.url : nil)
+            }
+            if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+                panel.beginSheetModal(for: window, completionHandler: completion)
+            } else {
+                panel.begin(completionHandler: completion)
+            }
         }
     }
 
@@ -311,6 +355,7 @@ struct MainWindowContentView: View {
     }
 
     private func chooseInstallationDirectory(for type: GameType) {
+        guard libraryViewModel.canInstallGame(for: type.rawValue) else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -329,8 +374,22 @@ struct MainWindowContentView: View {
         }
     }
 
+    private func canChooseExistingGameDirectory(for type: GameType) -> Bool {
+        guard effectiveGameType == type else { return false }
+        switch effectivePrimaryButtonState.action {
+        case .locate:
+            return true
+        case .resumeDownload:
+            return libraryViewModel.selectedGame?.state == .notInstalled
+        default:
+            return false
+        }
+    }
+
     /// 定位游戏：弹 NSOpenPanel 选择游戏安装目录，跳过类型选择界面。
     private func locateGame(type: GameType) {
+        // 菜单打开后任务状态仍可能变化，执行前再次验证可操作状态。
+        guard canChooseExistingGameDirectory(for: type) else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -338,7 +397,7 @@ struct MainWindowContentView: View {
         panel.message = "选择 \(type.displayName) 的游戏安装目录"
 
         let completion: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK, let url = panel.url else { return }
+            guard response == .OK, let url = panel.url, canChooseExistingGameDirectory(for: type) else { return }
             Task { await libraryViewModel.locateGame(type: type, selectedURL: url) }
         }
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {

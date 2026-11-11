@@ -4,6 +4,132 @@ import Darwin
 @testable import MiPlay
 
 @MainActor extension MiPlayCoreTests {
+    private func versionedLSFGFixture(major: UInt16 = 3, minor: UInt16 = 2, build: UInt16 = 2,
+                                      revision: UInt16 = 0, pe32: Bool = false) -> Data {
+        var data = Data(repeating: 0, count: 1024)
+        func put16(_ offset: Int, _ value: UInt16) {
+            data.replaceSubrange(offset..<offset + 2, with: [UInt8(truncatingIfNeeded: value), UInt8(value >> 8)])
+        }
+        func put32(_ offset: Int, _ value: UInt32) {
+            data.replaceSubrange(offset..<offset + 4, with: (0..<4).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) })
+        }
+        let pe = 128, optional = pe + 24, optionalSize = pe32 ? 224 : 240
+        let directories = optional + (pe32 ? 96 : 112), section = optional + optionalSize, resource = 512
+        put16(0, 0x5A4D); put32(60, UInt32(pe)); put32(pe, 0x00004550)
+        put16(pe + 6, 1); put16(pe + 20, UInt16(optionalSize)); put16(optional, pe32 ? 0x10B : 0x20B)
+        put32(directories - 4, 3); put32(directories + 16, 0x1000); put32(directories + 20, 512)
+        put32(section + 8, 512); put32(section + 12, 0x1000)
+        put32(section + 16, 512); put32(section + 20, UInt32(resource))
+        put16(resource + 14, 1); put32(resource + 16, 16); put32(resource + 20, 0x80000018)
+        put16(resource + 24 + 14, 1); put32(resource + 40, 1); put32(resource + 44, 0x80000030)
+        put16(resource + 48 + 14, 1); put32(resource + 64, 0x409); put32(resource + 68, 72)
+        put32(resource + 72, 0x1060); put32(resource + 76, 92)
+        let version = resource + 96
+        put16(version, 92); put16(version + 2, 52)
+        for (index, code) in (Array("VS_VERSION_INFO".utf16) + [0]).enumerated() { put16(version + 6 + index * 2, code) }
+        put32(version + 40, 0xFEEF04BD); put32(version + 44, 0x00010000)
+        put32(version + 48, UInt32(major) << 16 | UInt32(minor))
+        put32(version + 52, UInt32(build) << 16 | UInt32(revision))
+        return data
+    }
+
+    private func makeLSFGVersionTestComponents(at root: URL) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var hashes: [String: String] = [:]
+        for name in LSFGResources.componentFiles {
+            var header = Data(repeating: 0, count: 32)
+            header.replaceSubrange(0..<8, with: [0xCF, 0xFA, 0xED, 0xFE, 7, 0, 0, 1])
+            header[12] = name.hasSuffix(".dylib") ? 6 : 2
+            let file = root.appendingPathComponent(name)
+            try header.write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+            hashes[name] = LSFGResources.digest(header)
+        }
+        try JSONEncoder().encode(LSFGResources.Manifest(schema: 1, sha256: hashes))
+            .write(to: root.appendingPathComponent("manifest.json"))
+    }
+
+    func testLSFGFileVersionReadsOnlyFixedVersionResourceAndRejectsMalformedPE() throws {
+        XCTAssertEqual(PEFileVersion.version(in: versionedLSFGFixture()), "3.2.2.0")
+        XCTAssertEqual(PEFileVersion.version(in: versionedLSFGFixture(major: 4, minor: 1, build: 65535, revision: 12, pe32: true)), "4.1.65535.12")
+        let valid = versionedLSFGFixture()
+        for size in [0, 1, 63, 128, 400, 700, 1023] { XCTAssertNil(PEFileVersion.version(in: valid.prefix(size))) }
+        var wrongType = valid
+        wrongType[512 + 16] = 10 // An RCDATA string is not an RT_VERSION resource.
+        XCTAssertNil(PEFileVersion.version(in: wrongType))
+        var badSignature = valid
+        badSignature[512 + 96 + 40] = 0
+        XCTAssertNil(PEFileVersion.version(in: badSignature))
+        var cycle = valid
+        cycle.replaceSubrange(512 + 44..<512 + 48, with: [0, 0, 0, 0x80])
+        XCTAssertNil(PEFileVersion.version(in: cycle))
+        var outOfBounds = valid
+        outOfBounds.replaceSubrange(512 + 72..<512 + 76, with: [0xF0, 0xFF, 0xFF, 0xFF])
+        XCTAssertNil(PEFileVersion.version(in: outOfBounds))
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("lsfg-vk.dll")
+        try valid.write(to: file)
+        XCTAssertEqual(LSFGResources.shaderFileVersion(at: file), "3.2.2.0")
+        XCTAssertNil(LSFGResources.shaderFileVersion(at: root))
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: UInt64(PEFileVersion.maximumFileSize + 1)); try handle.close()
+        XCTAssertNil(LSFGResources.shaderFileVersion(at: file))
+    }
+
+    func testLSFGShaderHistorySwitchesVersionsAndPreservesSelectionOnFailure() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appendingPathComponent("support"), components = root.appendingPathComponent("components")
+        try makeLSFGVersionTestComponents(at: components)
+        let source = root.appendingPathComponent("source.dll")
+        let runner: LSFGResources.ToolRunner = { _, _, _, _ in "Shader image-view checks passed: 2048 bindings" }
+        let first = versionedLSFGFixture(build: 1), second = versionedLSFGFixture(build: 2)
+        try first.write(to: source)
+        try await LSFGResources.importShaderPackage(from: source, into: support, components: components, toolRunner: runner)
+        let originalFile = try LSFGResources.selectedShader(in: support)
+        try second.write(to: source)
+        try await LSFGResources.importShaderPackage(from: source, into: support, components: components, toolRunner: runner)
+        let firstID = LSFGResources.digest(first), secondID = LSFGResources.digest(second)
+        XCTAssertEqual(LSFGResources.selectedShaderID(in: support), secondID)
+        let history = try LSFGResources.shaderPackages(in: support)
+        XCTAssertEqual(history.map(\.version), ["3.2.2.0", "3.2.1.0"])
+        XCTAssertEqual(Set(history.map(\.id)), Set([firstID, secondID]))
+        try await LSFGResources.selectShaderPackage(id: firstID, in: support, components: components, toolRunner: runner)
+        XCTAssertEqual(LSFGResources.selectedShaderID(in: support), firstID)
+        XCTAssertEqual(try Data(contentsOf: originalFile), first)
+        do {
+            try await LSFGResources.selectShaderPackage(id: secondID, in: support, components: components,
+                toolRunner: { _, _, _, _ in "Validation failed" })
+            XCTFail("Validation failure must not select the candidate")
+        } catch { }
+        XCTAssertEqual(LSFGResources.selectedShaderID(in: support), firstID)
+        do {
+            try await LSFGResources.selectShaderPackage(id: secondID, in: support, components: components,
+                toolRunner: { _, _, _, _ in throw CancellationError() })
+            XCTFail("Cancellation must not select the candidate")
+        } catch is CancellationError { }
+        XCTAssertEqual(LSFGResources.selectedShaderID(in: support), firstID)
+        do {
+            try await LSFGResources.selectShaderPackage(id: "../../source.dll", in: support, components: components, toolRunner: runner)
+            XCTFail("IDs must be content hashes")
+        } catch { }
+        XCTAssertEqual(LSFGResources.selectedShaderID(in: support), firstID)
+        let broken = support.appendingPathComponent("LSFG/Shaders/\(secondID)/lsfg-vk.dll")
+        try Data("corrupt".utf8).write(to: broken)
+        XCTAssertEqual(try LSFGResources.shaderPackages(in: support).map(\.id), [firstID])
+        var unversioned = versionedLSFGFixture()
+        unversioned[512 + 16] = 10
+        try unversioned.write(to: source)
+        try await LSFGResources.importShaderPackage(from: source, into: support, components: components, toolRunner: runner)
+        let unversionedID = LSFGResources.digest(unversioned)
+        let updatedHistory = try LSFGResources.shaderPackages(in: support)
+        XCTAssertNil(updatedHistory.first { $0.id == unversionedID }?.version,
+                     "A valid imported package without RT_VERSION must not invent a version")
+        XCTAssertEqual(updatedHistory.count, 2)
+        XCTAssertEqual(LSFGResources.selectedShaderID(in: support), unversionedID)
+    }
+
     func testApplicationLaunchReceiptRequiresCurrentTokenAndHelperProcessGroup() throws {
         let token = UUID()
         let text = "v1:\(token.uuidString):4321:4321\n"
@@ -132,9 +258,10 @@ import Darwin
                 logURL: root.appendingPathComponent("launch.log"), statusURL: root.appendingPathComponent("launch.status")
             )
             XCTFail("A missing application must not launch")
-        } catch {
+        } catch ApplicationLauncher.ApplicationLaunchError.invalidBundle(let detail) {
+            XCTAssertTrue(detail.contains("missing.app"))
             let files = try FileManager.default.contentsOfDirectory(atPath: root.path)
-            XCTAssertFalse(files.contains { $0.hasSuffix(".accepted") || $0.hasSuffix(".pid") })
+            XCTAssertTrue(files.isEmpty, "Missing bundles must fail before launch receipts or log files are created")
         }
     }
 
@@ -369,6 +496,7 @@ import Darwin
             errorCategory: "processExitedAbnormally",
             messageCode: "process.failure",
             fields: [
+                "wineAudioDriverApplied": "true",
                 "reasonCode": "https://example.com/download?token=\(secret) /Users/private/\(secret)",
                 "path": "/Users/private/\(secret)",
                 "token": secret
@@ -387,6 +515,7 @@ import Darwin
         XCTAssertEqual(receipt.eventCount, 1)
         let exported = try await logger.exportLogs()
         XCTAssertTrue(exported.contains("process.failure"))
+        XCTAssertTrue(exported.contains("\"wineAudioDriverApplied\":\"true\""))
         XCTAssertFalse(exported.contains(secret))
         XCTAssertFalse(exported.contains("/Users/private"))
         XCTAssertEqual(exported.split(whereSeparator: \.isNewline).count, 1)
@@ -516,4 +645,304 @@ import Darwin
         XCTAssertNotNil(logExportResult)
     }
 
+}
+
+@MainActor extension MiPlayCoreTests {
+    private func graphicsPEFixture(marker: UInt8 = 0) -> Data {
+        var bytes = [UInt8](repeating: 0, count: 256)
+        bytes[0] = 0x4d; bytes[1] = 0x5a; bytes[60] = 64
+        bytes[64] = 0x50; bytes[65] = 0x45
+        bytes[68] = 0x64; bytes[69] = 0x86
+        bytes[84] = 2; bytes[88] = 0x0b; bytes[89] = 2
+        bytes[255] = marker
+        return Data(bytes)
+    }
+
+    private func graphicsMachOFixture(fat: Bool = false) -> Data {
+        var thin = [UInt8](repeating: 0, count: 32)
+        thin[0] = 0xcf; thin[1] = 0xfa; thin[2] = 0xed; thin[3] = 0xfe
+        thin[4] = 7; thin[7] = 1; thin[12] = 6
+        guard fat else { return Data(thin) }
+        var bytes = [UInt8](repeating: 0, count: 64)
+        bytes[0] = 0xca; bytes[1] = 0xfe; bytes[2] = 0xba; bytes[3] = 0xbe
+        bytes[7] = 1; bytes[8] = 1; bytes[11] = 7
+        bytes[19] = 32; bytes[23] = 32
+        bytes.replaceSubrange(32..<64, with: thin)
+        return Data(bytes)
+    }
+
+    private func writeDXMTComponentFixture(at root: URL, marker: UInt8 = 0, structured: Bool = false) throws {
+        let windows = structured ? root.appendingPathComponent("x86_64-windows") : root
+        let unix = structured ? root.appendingPathComponent("x86_64-unix") : root
+        try FileManager.default.createDirectory(at: windows, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: unix, withIntermediateDirectories: true)
+        for name in ["d3d10core.dll", "d3d11.dll", "dxgi.dll", "winemetal.dll", "nvapi64.dll", "nvngx.dll"] {
+            try graphicsPEFixture(marker: marker).write(to: windows.appendingPathComponent(name))
+        }
+        try graphicsMachOFixture(fat: structured).write(to: unix.appendingPathComponent("winemetal.so"))
+        try Data("test-\(marker)".utf8).write(to: root.appendingPathComponent("VERSION"))
+    }
+
+    private func writeGPTKComponentFixture(at outer: URL) throws -> URL {
+        let root = outer.appendingPathComponent("redist/lib", isDirectory: true)
+        let framework = root.appendingPathComponent("external/D3DMetal.framework", isDirectory: true)
+        let version = framework.appendingPathComponent("Versions/A", isDirectory: true)
+        let resources = version.appendingPathComponent("Resources", isDirectory: true)
+        let windows = root.appendingPathComponent("wine/x86_64-windows", isDirectory: true)
+        let unix = root.appendingPathComponent("wine/x86_64-unix", isDirectory: true)
+        for directory in [resources, windows, unix] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        try graphicsMachOFixture(fat: true).write(to: version.appendingPathComponent("D3DMetal"))
+        try graphicsMachOFixture().write(to: root.appendingPathComponent("external/libd3dshared.dylib"))
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "4.0b3"], format: .xml, options: 0)
+            .write(to: resources.appendingPathComponent("Info.plist"))
+        for (name, target) in [("Versions/Current", "A"), ("D3DMetal", "Versions/Current/D3DMetal"), ("Resources", "Versions/Current/Resources")] {
+            try FileManager.default.createSymbolicLink(atPath: framework.appendingPathComponent(name).path, withDestinationPath: target)
+        }
+        for name in ["d3d10", "d3d11", "d3d12", "d3d12core", "dxgi", "nvapi64", "nvngx-on-metalfx"] {
+            try graphicsPEFixture().write(to: windows.appendingPathComponent(name + ".dll"))
+            try FileManager.default.createSymbolicLink(atPath: unix.appendingPathComponent(name + ".so").path,
+                                                     withDestinationPath: "../../external/libd3dshared.dylib")
+        }
+        try Data("Test license".utf8).write(to: outer.appendingPathComponent("License.rtf"))
+        return root
+    }
+
+    func testGraphicsStoreSeedsOncePreservesImportedDXMTAndSwitchesVersions() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundled = root.appendingPathComponent("bundled")
+        let imported = root.appendingPathComponent("new-dxmt")
+        try writeDXMTComponentFixture(at: bundled)
+        try writeDXMTComponentFixture(at: imported, marker: 1, structured: true)
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let seed = try await store.prepareDXMT(bundledDirectory: bundled)
+        let update = try await store.importComponent(from: imported, backend: .dxmt)
+        XCTAssertNotEqual(seed.id, update.id)
+        XCTAssertEqual(update.directoryURL.deletingLastPathComponent(), store.rootURL.appendingPathComponent("dxmt"))
+        XCTAssertEqual(try Data(contentsOf: update.directoryURL.appendingPathComponent("d3d11.dll")), graphicsPEFixture(marker: 1))
+        let reseed = try await store.prepareDXMT(bundledDirectory: bundled)
+        XCTAssertEqual(reseed, update, "A subsequent bundled seed must not downgrade the user's component")
+        let versions = try await store.installedVersions(backend: .dxmt)
+        XCTAssertEqual(Set(versions.map(\.id)), Set([seed.id, update.id]))
+        let selected = try await store.select(id: seed.id, backend: .dxmt)
+        XCTAssertEqual(selected, seed)
+        let current = try await store.selected(backend: .dxmt)
+        XCTAssertEqual(current, seed)
+        let gptk = try await store.selected(backend: .gptk)
+        XCTAssertNil(gptk)
+    }
+
+    func testGraphicsStoreRetainsBundledDXMTAfterImportWithoutChangingSelection() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundled = root.appendingPathComponent("bundled")
+        let downloaded = root.appendingPathComponent("downloaded")
+        try writeDXMTComponentFixture(at: bundled)
+        try writeDXMTComponentFixture(at: downloaded, marker: 1, structured: true)
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let update = try await store.importComponent(from: downloaded, backend: .dxmt)
+        let pointerURL = store.rootURL.appendingPathComponent("dxmt/current.json")
+        let pointer = try Data(contentsOf: pointerURL)
+
+        let seed = try await store.ensureBundledDXMTAvailable(bundledDirectory: bundled)
+        let repeatedSeed = try await store.ensureBundledDXMTAvailable(bundledDirectory: bundled)
+        XCTAssertEqual(repeatedSeed, seed)
+        XCTAssertNotEqual(seed.id, update.id)
+        XCTAssertEqual(try Data(contentsOf: pointerURL), pointer, "Making rollback available must not change the active version")
+        let selectedUpdate = try await store.selected(backend: .dxmt)
+        XCTAssertEqual(selectedUpdate, update)
+        let versions = try await store.installedVersions(backend: .dxmt)
+        XCTAssertEqual(Set(versions.map(\.id)), Set([seed.id, update.id]))
+
+        let rollback = try await store.select(id: seed.id, backend: .dxmt)
+        XCTAssertEqual(rollback, seed)
+        XCTAssertEqual(try Data(contentsOf: rollback.directoryURL.appendingPathComponent("d3d11.dll")), graphicsPEFixture())
+        XCTAssertEqual(try Data(contentsOf: update.directoryURL.appendingPathComponent("d3d11.dll")), graphicsPEFixture(marker: 1),
+                       "Rollback must leave the former version valid for a running session")
+    }
+
+    func testGraphicsStoreRegistersBundledDXMTWithoutSelectingIt() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundled = root.appendingPathComponent("bundled")
+        try writeDXMTComponentFixture(at: bundled)
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let seed = try await store.ensureBundledDXMTAvailable(bundledDirectory: bundled)
+        let current = try await store.selected(backend: .dxmt)
+        XCTAssertNil(current)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.rootURL.appendingPathComponent("dxmt/current.json").path))
+        let prepared = try await store.prepareDXMT(bundledDirectory: bundled)
+        XCTAssertEqual(prepared, seed)
+        let selected = try await store.selected(backend: .dxmt)
+        XCTAssertEqual(selected, seed)
+    }
+
+    func testGraphicsStoreBundledRollbackDoesNotMaskCorruptCurrentSelection() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundled = root.appendingPathComponent("bundled")
+        let downloaded = root.appendingPathComponent("downloaded")
+        try writeDXMTComponentFixture(at: bundled)
+        try writeDXMTComponentFixture(at: downloaded, marker: 1)
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let update = try await store.importComponent(from: downloaded, backend: .dxmt)
+        let pointerURL = store.rootURL.appendingPathComponent("dxmt/current.json")
+        let pointer = try Data(contentsOf: pointerURL)
+        let corruptFile = update.directoryURL.appendingPathComponent("dxgi.dll")
+        let corruptBytes = graphicsPEFixture(marker: 9)
+        try corruptBytes.write(to: corruptFile)
+
+        let seed = try await store.ensureBundledDXMTAvailable(bundledDirectory: bundled)
+        XCTAssertEqual(try Data(contentsOf: pointerURL), pointer)
+        do { _ = try await store.selected(backend: .dxmt); XCTFail("Corrupt selection still requires explicit recovery") }
+        catch { }
+        do { _ = try await store.prepareDXMT(bundledDirectory: bundled); XCTFail("Launching must not silently use the available fallback") }
+        catch { }
+        let rollback = try await store.select(id: seed.id, backend: .dxmt)
+        XCTAssertEqual(rollback, seed)
+        let current = try await store.selected(backend: .dxmt)
+        XCTAssertEqual(current, seed)
+        XCTAssertEqual(try Data(contentsOf: corruptFile), corruptBytes, "Do not overwrite an immutable old component in place")
+    }
+
+    func testGraphicsStoreFailedOrCancelledBundledRegistrationPreservesSelection() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundled = root.appendingPathComponent("bundled")
+        let downloaded = root.appendingPathComponent("downloaded")
+        try writeDXMTComponentFixture(at: bundled)
+        try writeDXMTComponentFixture(at: downloaded, marker: 1)
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let update = try await store.importComponent(from: downloaded, backend: .dxmt)
+        let pointerURL = store.rootURL.appendingPathComponent("dxmt/current.json")
+        let pointer = try Data(contentsOf: pointerURL)
+
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await store.ensureBundledDXMTAvailable(bundledDirectory: bundled)
+        }
+        do { _ = try await cancelled.value; XCTFail("Cancelled registration must not publish a component") }
+        catch is CancellationError { }
+        catch { XCTFail("Expected cancellation, received \(error)") }
+        try FileManager.default.removeItem(at: bundled.appendingPathComponent("d3d11.dll"))
+        do { _ = try await store.ensureBundledDXMTAvailable(bundledDirectory: bundled); XCTFail("Incomplete bundled input must fail") }
+        catch { }
+
+        XCTAssertEqual(try Data(contentsOf: pointerURL), pointer)
+        let current = try await store.selected(backend: .dxmt)
+        XCTAssertEqual(current, update)
+        let versions = try await store.installedVersions(backend: .dxmt)
+        XCTAssertEqual(versions, [update])
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: store.rootURL.appendingPathComponent("dxmt").path)
+        XCTAssertFalse(remaining.contains { $0.hasPrefix(".import-") }, "Failed registration must remove its staging directory")
+    }
+
+    func testGraphicsStoreRejectsIncompleteAndWrongArchitectureImportWithoutChangingSelection() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("dxmt")
+        try writeDXMTComponentFixture(at: source)
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let seed = try await store.importComponent(from: source, backend: .dxmt)
+        try FileManager.default.removeItem(at: source.appendingPathComponent("nvngx.dll"))
+        do { _ = try await store.importComponent(from: source, backend: .dxmt); XCTFail("Unpaired NV extensions must be rejected") }
+        catch { }
+        var invalidPE = graphicsPEFixture()
+        invalidPE[68] = 0x4c; invalidPE[69] = 1
+        try invalidPE.write(to: source.appendingPathComponent("nvngx.dll"))
+        do { _ = try await store.importComponent(from: source, backend: .dxmt); XCTFail("x86 PE cannot be imported for a 64-bit renderer") }
+        catch { }
+        let current = try await store.selected(backend: .dxmt)
+        XCTAssertEqual(current, seed)
+        let versions = try await store.installedVersions(backend: .dxmt)
+        XCTAssertEqual(versions.count, 1)
+    }
+
+    func testGraphicsStoreDetectsTamperingAndDoesNotFallBackToBundledDXMT() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("dxmt")
+        try writeDXMTComponentFixture(at: source)
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let seed = try await store.importComponent(from: source, backend: .dxmt)
+        try graphicsPEFixture(marker: 9).write(to: seed.directoryURL.appendingPathComponent("dxgi.dll"))
+        do { _ = try await store.selected(backend: .dxmt); XCTFail("Selected bytes changed") }
+        catch { }
+        do { _ = try await store.prepareDXMT(bundledDirectory: source); XCTFail("A corrupt explicit selection cannot silently fall back") }
+        catch { }
+        do { _ = try await store.select(id: "../../escape", backend: .dxmt); XCTFail("Selection IDs cannot address paths") }
+        catch { }
+        let pointer = try Data(contentsOf: store.rootURL.appendingPathComponent("dxmt/current.json"))
+        XCTAssertTrue(String(decoding: pointer, as: UTF8.self).contains(seed.id))
+    }
+
+    func testGraphicsStorePreservesGPTKFrameworkAndUnixBridgeLinksAndDocumentation() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("evaluation")
+        _ = try writeGPTKComponentFixture(at: source)
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let component = try await store.importComponent(from: source, backend: .gptk)
+        XCTAssertTrue(component.displayName.contains("4.0b3"))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: component.directoryURL.appendingPathComponent("external/D3DMetal.framework/Versions/Current").path), "A")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: component.directoryURL.appendingPathComponent("wine/x86_64-unix/nvngx-on-metalfx.so").path), "../../external/libd3dshared.dylib")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: component.directoryURL.appendingPathComponent("wine/x86_64-windows/d3d12core.dll").path))
+        XCTAssertEqual(try Data(contentsOf: component.directoryURL.appendingPathComponent("License.rtf")), Data("Test license".utf8))
+        let current = try await store.selected(backend: .gptk)
+        XCTAssertEqual(current, component)
+    }
+
+    func testGraphicsStoreRejectsLinksEscapingImportAndVersionDirectories() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("evaluation")
+        let library = try writeGPTKComponentFixture(at: source)
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let selected = try await store.importComponent(from: source, backend: .gptk)
+        let link = library.appendingPathComponent("external/D3DMetal.framework/Resources")
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: root)
+        do { _ = try await store.importComponent(from: source, backend: .gptk); XCTFail("Framework cannot reference an outside directory") }
+        catch { }
+        let current = try await store.selected(backend: .gptk)
+        XCTAssertEqual(current, selected)
+        let bridge = selected.directoryURL.appendingPathComponent("wine/x86_64-unix/d3d11.so")
+        try FileManager.default.removeItem(at: bridge)
+        try FileManager.default.createSymbolicLink(atPath: bridge.path, withDestinationPath: "../../../outside.dylib")
+        do { _ = try await store.selected(backend: .gptk); XCTFail("Stored version links are revalidated") }
+        catch { }
+
+        let dxmt = root.appendingPathComponent("dxmt")
+        try writeDXMTComponentFixture(at: dxmt)
+        let dll = dxmt.appendingPathComponent("d3d11.dll")
+        try FileManager.default.removeItem(at: dll)
+        try FileManager.default.createSymbolicLink(atPath: dll.path, withDestinationPath: "dxgi.dll")
+        do { _ = try await store.importComponent(from: dxmt, backend: .dxmt); XCTFail("DLL symlinks outside the framework are not package files") }
+        catch { }
+    }
+}
+
+@MainActor extension MiPlayCoreTests {
+    func testGraphicsStoreMutationLockPreservesSelectionAcrossStoreInstances() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("dxmt")
+        try writeDXMTComponentFixture(at: source)
+        let support = root.appendingPathComponent("support")
+        let first = GraphicsComponentStore(supportDirectory: support)
+        let second = GraphicsComponentStore(supportDirectory: support)
+        let seed = try await first.prepareDXMT(bundledDirectory: source)
+        let held = try SophonDirectoryLock.acquire(at: first.rootURL.appendingPathComponent("dxmt"))
+        do { _ = try await second.importComponent(from: source, backend: .dxmt); XCTFail("Another process owns the component directory") }
+        catch { }
+        do { _ = try await second.prepareDXMT(bundledDirectory: source); XCTFail("Seed must observe the same mutation lock") }
+        catch { }
+        do { _ = try await second.ensureBundledDXMTAvailable(bundledDirectory: source); XCTFail("Rollback registration must observe the same mutation lock") }
+        catch { }
+        held.release()
+        let result = try await second.prepareDXMT(bundledDirectory: source)
+        XCTAssertEqual(result, seed)
+    }
 }

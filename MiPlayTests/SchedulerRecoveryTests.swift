@@ -565,6 +565,13 @@ private final class PatchCancellationCounter: @unchecked Sendable {
             solutionApplications: []
         )
         let fixture = try await makeScheduler(games: [game])
+        let support = await fixture.wineManager.wineVersionsDirectory().deletingLastPathComponent()
+        let pair = try makeFixedWineRuntimePair(appSupport: support)
+        try await fixture.persistence.updateAppData { data in
+            data.managedWineRuntime = pair.runtime
+            data.sharedWinePrefix = pair.prefix
+        }
+        await fixture.wineManager.initialize()
         _ = try await fixture.registry.recordProcessExitRecovery(
             gameID: game.id,
             processID: UUID(),
@@ -863,7 +870,8 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         let pair = try makeFixedWineRuntimePair(appSupport: supportDirectory)
         let wine = WineRuntimeProvider(processManager: process, fileSystemRepository: fileSystem)
 
-        // 受控 wineserver：默认 `-k` 失败（退出码 42）；marker 存在时成功。
+        // 准备阶段的 `-k` 放行；游戏写入 launch-arg 后注入清理失败（42），
+        // 恢复 marker 存在时成功。
         // 只使用临时目录中的运行时，绝不触碰真实 Prefix。
         let marker = supportDirectory.appendingPathComponent("wineserver-ok")
         let server = supportDirectory
@@ -874,7 +882,7 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         #!/bin/sh
         case "$1" in
           -w) exit 0 ;;
-          -k) if [ -f "\(marker.path)" ]; then exit 0; else exit 42; fi ;;
+          -k) if [ ! -f "$WINEPREFIX/launch-arg" ] || [ -f "\(marker.path)" ]; then exit 0; else exit 42; fi ;;
           *) exit 0 ;;
         esac
         """
@@ -1139,7 +1147,8 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         let pair = try makeFixedWineRuntimePair(appSupport: supportDirectory)
         let provider = WineRuntimeProvider(processManager: process, fileSystemRepository: fileSystem)
 
-        // 受控 wineserver：默认 `-k` 失败（退出码 42），marker 存在时成功；每次调用都记录到 serverLog。
+        // 准备阶段的 `-k` 放行；游戏写入 launch-arg 后注入清理失败（42），
+        // 恢复 marker 存在时成功；每次调用都记录到 serverLog。
         let marker = supportDirectory.appendingPathComponent("wineserver-ok")
         let serverLog = supportDirectory.appendingPathComponent("wineserver-calls.log")
         let server = supportDirectory
@@ -1151,7 +1160,7 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         echo "$1" >> "\(serverLog.path)"
         case "$1" in
           -w) exit 0 ;;
-          -k) if [ -f "\(marker.path)" ]; then exit 0; else exit 42; fi ;;
+          -k) if [ ! -f "$WINEPREFIX/launch-arg" ] || [ -f "\(marker.path)" ]; then exit 0; else exit 42; fi ;;
           *) exit 0 ;;
         esac
         """
@@ -1469,5 +1478,419 @@ private extension TaskScheduler {
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("YuanShen.exe")), original)
         XCTAssertFalse(FileManager.default.fileExists(atPath: transaction.path))
         XCTAssertThrowsError(try SophonDirectoryLock.acquire(at: root), "The lock must remain held after recovery")
+    }
+}
+
+@MainActor extension MiPlayCoreTests {
+    func testInterruptedSessionForAnotherGameBlocksLaunchBeforePreflightAndGraphicsRecovery() async throws {
+        for kind in ["processExit", "restartReconciliation", "persistenceRecovery"] {
+            let first = Game(id: GameType.genshinImpact.rawValue, type: .genshinImpact,
+                             location: nil, state: .launchFailed, version: nil,
+                             lastLaunchDate: nil, solutionApplications: [])
+            let second = Game(id: GameType.zenlessZoneZero.rawValue, type: .zenlessZoneZero,
+                              location: nil, state: .installed, version: nil,
+                              lastLaunchDate: nil, solutionApplications: [])
+            let fixture = try await makeScheduler(games: [first, second])
+            let record = RecoveryRecord(kind: kind, gameID: first.id, phase: "testPreviousSession",
+                                        detail: "旧 Wine 会话尚未确认结束")
+            try await fixture.persistence.updateAppData { data in
+                data.recoveryRecords.append(record)
+            }
+            let result = await fixture.launchOrchestrator.launch(game: second)
+            guard case .failure(.recoveryRequired(let detail)) = result else {
+                XCTFail("\(kind) must guard the shared runtime across game IDs before missing-path/Wine validation")
+                continue
+            }
+            XCTAssertTrue(detail.contains("请先恢复现有游戏会话"))
+            let stored = try await fixture.persistence.readAppData()
+            XCTAssertEqual(stored.games.first(where: { $0.id == second.id })?.state, .installed)
+            XCTAssertNil(stored.games.first(where: { $0.id == second.id })?.lastLaunchFailure)
+            XCTAssertNil(stored.recoveryRecords.first(where: { $0.id == record.id })?.resolvedAt)
+            let logs = try await fixture.logger.exportLogs()
+            XCTAssertFalse(logs.contains("\"eventName\":\"launch.preflight\""), "Blocked sessions must not reach preflight or graphics staging")
+            XCTAssertFalse(logs.contains("\"eventName\":\"launch.compatibility\""))
+
+            try await fixture.persistence.updateAppData { data in
+                if let index = data.recoveryRecords.firstIndex(where: { $0.id == record.id }) {
+                    data.recoveryRecords[index].resolvedAt = Date()
+                }
+            }
+            // No real Wine or bookmark exists in this fixture. Validation now
+            // fails normally, proving both that resolved guards are ignored and
+            // that the earlier return released this orchestrator's reservation.
+            let retried = await fixture.launchOrchestrator.launch(game: second)
+            guard case .failure(.validationFailed) = retried else {
+                XCTFail("Cleared recovery must proceed to ordinary validation without retaining gameAlreadyRunning")
+                continue
+            }
+        }
+    }
+}
+
+@MainActor extension MiPlayCoreTests {
+    private func stageGraphicsForRecoveryTest(_ fixture: RecoverableSessionFixture) async throws
+        -> (runtime: URL, prefix: URL, journal: URL, target: URL, original: Data, deployed: Data) {
+        let data = try await fixture.store.readAppData()
+        let runtime = URL(fileURLWithPath: try XCTUnwrap(data.managedWineRuntime?.rootPath))
+        let prefix = URL(fileURLWithPath: try XCTUnwrap(data.sharedWinePrefix?.absolutePath))
+        let componentRoot = fixture.supportDirectory.appendingPathComponent("recovery-renderer")
+        try FileManager.default.createDirectory(at: componentRoot, withIntermediateDirectories: true)
+        for name in ["d3d10core.dll", "d3d11.dll", "dxgi.dll", "winemetal.dll", "winemetal.so"] {
+            try Data("old-session-selected-\(name)".utf8).write(to: componentRoot.appendingPathComponent(name))
+        }
+        let target = runtime.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll")
+        let original = try Data(contentsOf: target)
+        let component = GraphicsComponentStore.Component(backend: .dxmt, id: String(repeating: "a", count: 64),
+            displayName: "Recovery fixture", directoryURL: componentRoot)
+        _ = try GraphicsRuntimeDeployment.stage(component: component, runtimeRootURL: runtime,
+                                                 prefixURL: prefix, enableVendorExtensions: false)
+        let journal = prefix.appendingPathComponent(".miplay-graphics-deployment")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+        return (runtime, prefix, journal, target, original, try Data(contentsOf: target))
+    }
+
+    private func installWaitingServerFixture(_ fixture: RecoverableSessionFixture) throws {
+        let server = fixture.supportDirectory.appendingPathComponent("WineVersions/\(WineVersionManager.fixedRuntimeTag)/bin/wineserver")
+        let script = """
+        #!/bin/sh
+        echo "$1" >> \(GameLaunchPreparation.shellQuote(fixture.serverLog.path))
+        case "$1" in
+          -w) if [ -f \(GameLaunchPreparation.shellQuote(fixture.marker.path)) ]; then exit 0; else /bin/sleep 8; fi ;;
+          -k) exit 0 ;;
+          *) exit 0 ;;
+        esac
+        """
+        try Data(script.utf8).write(to: server)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: server.path)
+    }
+
+    func testLaunchNeverKillsUnconfirmedPriorWineOrRecoversItsGraphics() async throws {
+        let fixture = try await makeRecoverableSessionFixture()
+        defer { fixture.removeTemporaryDirectories() }
+        try installWaitingServerFixture(fixture)
+        let graphics = try await stageGraphicsForRecoveryTest(fixture)
+        let journalBefore = try Data(contentsOf: graphics.journal.appendingPathComponent("journal.json"))
+        let session = try await fixture.makeSession()
+        let outcome = await session.orchestrator.launch(game: fixture.game)
+        guard case .failure(let error) = outcome else { return XCTFail("A still-active prior Wine session must block launch") }
+        XCTAssertTrue(error.localizedDescription.contains("旧 Wine 会话尚未确认结束"))
+        XCTAssertEqual(fixture.killCount(), 0, "Failure cleanup must release only its lease, never send -k to the old game")
+        XCTAssertEqual(try Data(contentsOf: graphics.target), graphics.deployed)
+        XCTAssertEqual(try Data(contentsOf: graphics.journal.appendingPathComponent("journal.json")), journalBefore)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: graphics.prefix.appendingPathComponent("launch-arg").path))
+        let lease = try await fixture.provider.acquireSharedPrefixLease()
+        try await fixture.provider.releaseSharedPrefixLease(lease)
+    }
+
+    func testRestartRecoveryWaitsWithoutKillingWineAndRestoresGraphicsAfterExit() async throws {
+        let fixture = try await makeRecoverableSessionFixture()
+        defer { fixture.removeTemporaryDirectories() }
+        try installWaitingServerFixture(fixture)
+        let graphics = try await stageGraphicsForRecoveryTest(fixture)
+        let journalBefore = try Data(contentsOf: graphics.journal.appendingPathComponent("journal.json"))
+        let record = RecoveryRecord(kind: "restartReconciliation", gameID: fixture.game.id,
+                                    target: GameBusinessState.launchFailed.rawValue,
+                                    phase: "restartReconciliation", detail: "旧游戏退出未知")
+        try await fixture.store.updateAppData { data in
+            data.games[0].state = .running
+            data.recoveryRecords.append(record)
+        }
+        let restarted = try await fixture.makeSession()
+        do {
+            try await restarted.orchestrator.retryProcessExitRecovery(recordID: record.id)
+            XCTFail("An active old wineserver must keep recovery pending")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("旧 Wine 会话尚未确认结束"))
+        }
+        XCTAssertEqual(fixture.killCount(), 0)
+        XCTAssertEqual(try Data(contentsOf: graphics.target), graphics.deployed)
+        XCTAssertEqual(try Data(contentsOf: graphics.journal.appendingPathComponent("journal.json")), journalBefore)
+        let stillPending = await restarted.registry.pendingRecoveryRecords()
+        XCTAssertTrue(stillPending.contains { $0.id == record.id })
+        let lease = try await fixture.provider.acquireSharedPrefixLease()
+        try await fixture.provider.releaseSharedPrefixLease(lease)
+
+        // Only the fixture marker simulates the user having closed the old game.
+        try Data().write(to: fixture.marker)
+        try await restarted.orchestrator.retryProcessExitRecovery(recordID: record.id)
+        XCTAssertEqual(fixture.killCount(), 0, "Restart recovery observes -w and never terminates an unowned Wine session")
+        XCTAssertEqual(try Data(contentsOf: graphics.target), graphics.original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: graphics.journal.path))
+        let pendingAfter = await restarted.registry.pendingRecoveryRecords()
+        XCTAssertFalse(pendingAfter.contains { $0.id == record.id })
+        let state = await restarted.registry.getGame(by: fixture.game.id)?.state
+        XCTAssertEqual(state, .launchFailed, "Unknown exit must not be rewritten as an invented clean exit")
+    }
+
+    func testRestartRecoveryWithoutVerifiedRuntimePreservesItsRecord() async throws {
+        let fixture = try await makeScheduler()
+        let record = RecoveryRecord(kind: "restartReconciliation", gameID: GameType.genshinImpact.rawValue,
+                                    target: GameBusinessState.launchFailed.rawValue,
+                                    phase: "restartReconciliation", detail: "运行时不可验证")
+        try await fixture.persistence.updateAppData { data in data.recoveryRecords.append(record) }
+        do {
+            try await fixture.launchOrchestrator.retryProcessExitRecovery(recordID: record.id)
+            XCTFail("Missing runtime cannot prove the old Wine session stopped")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("无法验证现有 Wine 环境"))
+        }
+        let pending = await fixture.registry.pendingRecoveryRecords()
+        XCTAssertTrue(pending.contains { $0.id == record.id })
+    }
+}
+
+@MainActor extension MiPlayCoreTests {
+    private struct IsolatedSessionsFixture {
+        let root: URL
+        let support: URL
+        let games: [Game]
+        let registry: GameRegistry
+        let orchestrator: LaunchOrchestrator
+        let provider: WineRuntimeProvider
+        let store: PersistenceStore
+        let serverLog: URL
+
+        func directory(for game: Game) -> URL { root.appendingPathComponent(game.id, isDirectory: true) }
+
+        func cleanup() async {
+            for game in games {
+                if let snapshot = try? await provider.gameEnvironmentSnapshot(gameID: game.id) {
+                    try? FileManager.default.removeItem(at: snapshot.prefix.url.appendingPathComponent("fail-cleanup"))
+                }
+                await orchestrator.cancelLaunch(gameID: game.id)
+                for record in await registry.pendingRecoveryRecords(gameID: game.id)
+                    where record.kind == "processExit" || record.kind == "restartReconciliation" {
+                    try? await orchestrator.retryProcessExitRecovery(recordID: record.id)
+                }
+            }
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    private func makeIsolatedSessionsFixture() async throws -> IsolatedSessionsFixture {
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let types: [GameType] = [.genshinImpact, .zenlessZoneZero]
+        let games = try types.map { type in
+            let directory = root.appendingPathComponent(type.rawValue, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let executable = directory.appendingPathComponent(type.executableRelativePaths[0])
+            try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let script = """
+            printf '%s' "$$" > "$WINEPREFIX/fixture-game.pid"
+            printf '%s' "$WINEPREFIX" > "\(directory.path)/observed-prefix"
+            /bin/sleep 0.2
+            while [ ! -f "\(directory.path)/finish-game" ]; do /bin/sleep 0.1; done
+            exit 0
+            """
+            try Data(script.utf8).write(to: executable)
+            try Data("[General]\ngame_version=1.2.3\nchannel=1\nsub_channel=0\ncps=test\n".utf8)
+                .write(to: directory.appendingPathComponent("config.ini"))
+            return Game(id: type.rawValue, type: type,
+                        location: GameLocation(gameID: type.rawValue, bookmarkData: Data(directory.path.utf8),
+                                               lastKnownPath: directory.path, resolutionState: .resolvable),
+                        state: .installed, version: "1.2.3", lastLaunchDate: nil, solutionApplications: [])
+        }
+        let resolver = BookmarkResolver(
+            resolve: { data in .init(url: URL(fileURLWithPath: String(decoding: data, as: UTF8.self)), isStale: false) },
+            refresh: { url, _ in Data(url.path.utf8) }, startAccessing: { _ in true }, stopAccessing: { _ in }
+        )
+        let fileSystem = GameFileSystemRepository(appSupportDirectory: support, bookmarkResolver: resolver)
+        let store = PersistenceStore(baseURL: root.appendingPathComponent("data"))
+        let logger = LogWriter(fileSystemRepository: fileSystem)
+        let process = ProcessManager()
+        let pair = try makeFixedWineRuntimePair(appSupport: support)
+        let serverLog = support.appendingPathComponent("server-calls.log")
+        let server = URL(fileURLWithPath: pair.runtime.rootPath).appendingPathComponent("bin/wineserver")
+        let script = """
+        #!/bin/sh
+        printf '%s|%s\\n' "$WINEPREFIX" "$1" >> "\(serverLog.path)"
+        case "$1" in
+          -k)
+            if [ -f "$WINEPREFIX/allow-preparation-drain" ]; then
+              /bin/rm "$WINEPREFIX/allow-preparation-drain"
+            elif [ -f "$WINEPREFIX/fail-cleanup" ]; then
+              exit 42
+            fi ;;
+        esac
+        exit 0
+        """
+        try Data(script.utf8).write(to: server)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: server.path)
+        try await store.writeAppData(AppData(games: games, knownBuiltInGameTypes: GameType.allCases.map(\.rawValue),
+                                             managedWineRuntime: pair.runtime, sharedWinePrefix: pair.prefix))
+        let provider = WineRuntimeProvider(processManager: process, fileSystemRepository: fileSystem)
+        let registry = GameRegistry(persistenceStore: store, fileSystemRepository: fileSystem,
+                                    stateMachine: GameStateMachine(), systemDetector: SystemEnvironmentDetector(), logWriter: logger)
+        await registry.initialize()
+        let manager = WineVersionManager(networkProvider: NetworkDownloadProvider(), fileSystemRepository: fileSystem,
+            persistenceStore: store,
+            wineVersionDownloader: WineVersionDownloader(networkProvider: NetworkDownloadProvider(),
+                fileSystemRepository: fileSystem, processManager: process, logWriter: logger),
+            logWriter: logger, wineRuntimeProvider: provider)
+        await manager.initialize()
+        let validator = PreLaunchValidator(fileSystemRepository: fileSystem,
+            systemDetector: SystemEnvironmentDetector { _ in (free: UInt64.max, total: UInt64.max) },
+            wineRuntimeProvider: provider, wineVersionManager: manager, gameRegistry: registry)
+        let orchestrator = LaunchOrchestrator(preLaunchValidator: validator, wineRuntimeProvider: provider,
+            wineVersionManager: manager, processManager: process,
+            performanceOptionManager: PerformanceOptionManager(persistenceStore: store, logWriter: logger),
+            gameRegistry: registry, fileSystemRepository: fileSystem, logWriter: logger)
+        return IsolatedSessionsFixture(root: root, support: support, games: games, registry: registry,
+                                       orchestrator: orchestrator, provider: provider, store: store, serverLog: serverLog)
+    }
+
+    private func waitForIsolatedFixturePID(prefix: URL) async throws -> pid_t {
+        let path = prefix.appendingPathComponent("fixture-game.pid")
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if let text = try? String(contentsOf: path, encoding: .utf8), let pid = pid_t(text), pid > 1 { return pid }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw NSError(domain: "MiPlayTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Synthetic game did not report its process"])
+    }
+
+    func testGameLaunchSessionsCoexistAndCancellationTargetsOnlyOneGame() async throws {
+        let fixture = try await makeIsolatedSessionsFixture()
+        do {
+            let first = fixture.games[0], second = fixture.games[1]
+            let launchA = await fixture.orchestrator.launch(game: first)
+            guard case .success = launchA else { throw NSError(domain: "MiPlayTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "First launch failed: \(launchA)"]) }
+            let launchB = await fixture.orchestrator.launch(game: second)
+            guard case .success = launchB else { throw NSError(domain: "MiPlayTests", code: 3, userInfo: [NSLocalizedDescriptionKey: "Second launch failed: \(launchB)"]) }
+            let aValue = try await fixture.provider.gameEnvironmentSnapshot(gameID: first.id)
+            let bValue = try await fixture.provider.gameEnvironmentSnapshot(gameID: second.id)
+            let a = try XCTUnwrap(aValue), b = try XCTUnwrap(bValue)
+            XCTAssertNotEqual(a.prefix.url, b.prefix.url)
+            XCTAssertNotEqual(a.runtime.rootURL, b.runtime.rootURL)
+            let pidA = try await waitForIsolatedFixturePID(prefix: a.prefix.url)
+            let pidB = try await waitForIsolatedFixturePID(prefix: b.prefix.url)
+            XCTAssertEqual(kill(pidA, 0), 0)
+            XCTAssertEqual(kill(pidB, 0), 0)
+            let beforeCancellation = try String(contentsOf: fixture.serverLog, encoding: .utf8)
+                .split(separator: "\n").filter { $0 == b.prefix.url.path + "|-k" }.count
+            let duplicate = await fixture.orchestrator.launch(game: first)
+            guard case .failure(.gameAlreadyRunning) = duplicate else { XCTFail("Same game must remain exclusive: \(duplicate)"); await fixture.cleanup(); return }
+            await fixture.orchestrator.cancelLaunch()
+            XCTAssertEqual(kill(pidA, 0), 0, "An ambiguous legacy cancel must not pick an arbitrary game")
+            XCTAssertEqual(kill(pidB, 0), 0)
+
+            await fixture.orchestrator.cancelLaunch(gameID: first.id)
+            XCTAssertNotEqual(kill(pidA, 0), 0)
+            XCTAssertEqual(kill(pidB, 0), 0, "Cancelling A must leave B's process alive")
+            let stillRunning = await fixture.registry.getGame(by: second.id)?.state
+            XCTAssertEqual(stillRunning, .running)
+            let heldB = try String(contentsOf: fixture.serverLog, encoding: .utf8)
+            XCTAssertEqual(heldB.split(separator: "\n").filter { $0 == b.prefix.url.path + "|-k" }.count,
+                           beforeCancellation, "A's cleanup must never invoke B's wineserver")
+            let baseDLL = fixture.support.appendingPathComponent("WineVersions/\(WineVersionManager.fixedRuntimeTag)/lib/wine/x86_64-windows/d3d11.dll")
+            XCTAssertEqual(try String(contentsOf: baseDLL, encoding: .utf8), "wine-builtin-fixture-d3d11.dll")
+            let recorded = try await fixture.store.readAppData()
+            XCTAssertEqual(recorded.wineLaunchScopes[first.id], "perGame")
+            XCTAssertEqual(recorded.wineLaunchScopes[second.id], "perGame")
+        } catch {
+            await fixture.cleanup()
+            throw error
+        }
+        await fixture.cleanup()
+    }
+
+    func testPerGameExitRecoveryAllowsAnotherGameAndDoesNotStopIt() async throws {
+        let fixture = try await makeIsolatedSessionsFixture()
+        do {
+            let first = fixture.games[0], second = fixture.games[1]
+            let launchA = await fixture.orchestrator.launch(game: first)
+            guard case .success = launchA else { throw NSError(domain: "MiPlayTests", code: 4, userInfo: [NSLocalizedDescriptionKey: "First launch failed: \(launchA)"]) }
+            let aValue = try await fixture.provider.gameEnvironmentSnapshot(gameID: first.id)
+            let a = try XCTUnwrap(aValue)
+            try Data().write(to: a.prefix.url.appendingPathComponent("fail-cleanup"))
+            try Data().write(to: fixture.directory(for: first).appendingPathComponent("finish-game"))
+            let pending = try await waitForPendingProcessExitRecord(registry: fixture.registry, gameID: first.id)
+            let recovery = try XCTUnwrap(pending)
+            XCTAssertEqual(recovery.payload["wineEnvironmentScope"], "perGame")
+
+            let launchB = await fixture.orchestrator.launch(game: second)
+            guard case .success = launchB else { throw NSError(domain: "MiPlayTests", code: 5, userInfo: [NSLocalizedDescriptionKey: "Another game's recovery blocked B: \(launchB)"]) }
+            let bValue = try await fixture.provider.gameEnvironmentSnapshot(gameID: second.id)
+            let b = try XCTUnwrap(bValue)
+            let pidB = try await waitForIsolatedFixturePID(prefix: b.prefix.url)
+            let beforeRecovery = try String(contentsOf: fixture.serverLog, encoding: .utf8)
+                .split(separator: "\n").filter { $0 == b.prefix.url.path + "|-k" }.count
+            try FileManager.default.removeItem(at: a.prefix.url.appendingPathComponent("fail-cleanup"))
+            try await fixture.orchestrator.retryProcessExitRecovery(recordID: recovery.id)
+            XCTAssertEqual(kill(pidB, 0), 0)
+            let stateB = await fixture.registry.getGame(by: second.id)?.state
+            XCTAssertEqual(stateB, .running)
+            let pendingAfter = await fixture.registry.pendingRecoveryRecords(gameID: first.id)
+            XCTAssertFalse(pendingAfter.contains { $0.id == recovery.id })
+            let serverCalls = try String(contentsOf: fixture.serverLog, encoding: .utf8)
+            XCTAssertEqual(serverCalls.split(separator: "\n").filter { $0 == b.prefix.url.path + "|-k" }.count,
+                           beforeRecovery)
+        } catch {
+            await fixture.cleanup()
+            throw error
+        }
+        await fixture.cleanup()
+    }
+
+    func testPreparationCleanupFailureKeepsGameLeaseAndHasScopedRecovery() async throws {
+        let fixture = try await makeIsolatedSessionsFixture()
+        do {
+            let first = fixture.games[0], second = fixture.games[1]
+            let source = ManagedWineRuntime(tagName: WineVersionManager.fixedRuntimeTag,
+                rootURL: fixture.support.appendingPathComponent("WineVersions/\(WineVersionManager.fixedRuntimeTag)"))
+            let seeded = try await fixture.provider.acquireGameEnvironment(gameID: first.id, runtime: source)
+            try Data().write(to: seeded.prefix.url.appendingPathComponent("fail-cleanup"))
+            try Data().write(to: seeded.prefix.url.appendingPathComponent("allow-preparation-drain"))
+            try await fixture.provider.releaseGamePrefixLease(seeded.lease)
+            var data = try await fixture.store.readAppData()
+            // Invalid requested settings fail before any GPU probe or game
+            // process, after the isolated Wine lease has been acquired.
+            data.perGameSettings[first.id] = PerGameSettings(gameID: first.id, lsfg: LSFGSettings(enabled: true, multiplier: 99))
+            try await fixture.store.writeAppData(data)
+            let failed = await fixture.orchestrator.launch(game: first)
+            guard case .failure(.recoveryRequired) = failed else {
+                XCTFail("Preparation cleanup must expose recovery: \(failed)"); await fixture.cleanup(); return
+            }
+            let records = await fixture.registry.pendingRecoveryRecords(gameID: first.id)
+            let record = try XCTUnwrap(records.first { $0.phase == "preparationCleanup" })
+            XCTAssertEqual(record.payload["gameProcessStarted"], "false")
+            XCTAssertEqual(record.payload["wineEnvironmentScope"], "perGame")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: seeded.prefix.url.appendingPathComponent("fixture-game.pid").path))
+            let retryLaunch = await fixture.orchestrator.launch(game: first)
+            guard case .failure(.recoveryRequired) = retryLaunch else {
+                XCTFail("Unreleased preparation lease must not be overwritten: \(retryLaunch)"); await fixture.cleanup(); return
+            }
+            let launchB = await fixture.orchestrator.launch(game: second)
+            guard case .success = launchB else {
+                XCTFail("A's preparation recovery must not block B: \(launchB)"); await fixture.cleanup(); return
+            }
+            let bValue = try await fixture.provider.gameEnvironmentSnapshot(gameID: second.id)
+            let b = try XCTUnwrap(bValue)
+            let pidB = try await waitForIsolatedFixturePID(prefix: b.prefix.url)
+            try FileManager.default.removeItem(at: seeded.prefix.url.appendingPathComponent("fail-cleanup"))
+            try await fixture.orchestrator.retryProcessExitRecovery(recordID: record.id)
+            let after = await fixture.registry.pendingRecoveryRecords(gameID: first.id)
+            XCTAssertFalse(after.contains { $0.id == record.id })
+            let stateA = await fixture.registry.getGame(by: first.id)?.state
+            XCTAssertEqual(stateA, .installed)
+            XCTAssertEqual(kill(pidB, 0), 0)
+        } catch {
+            await fixture.cleanup()
+            throw error
+        }
+        await fixture.cleanup()
+    }
+
+    func testRecoveryScopeDistinguishesLegacySharedFromIsolatedGames() {
+        for kind in ["processExit", "restartReconciliation", "persistenceRecovery"] {
+            let legacy = RecoveryRecord(kind: kind, gameID: "A", phase: "test", detail: "legacy")
+            let isolated = RecoveryRecord(kind: kind, gameID: "A", phase: "test", detail: "isolated",
+                                          payload: ["wineEnvironmentScope": "perGame"])
+            XCTAssertTrue(LaunchOrchestrator.recoveryBlocksLaunch(legacy, gameID: "B"))
+            XCTAssertTrue(LaunchOrchestrator.recoveryBlocksLaunch(isolated, gameID: "A"))
+            XCTAssertFalse(LaunchOrchestrator.recoveryBlocksLaunch(isolated, gameID: "B"))
+        }
     }
 }

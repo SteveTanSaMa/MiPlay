@@ -49,8 +49,8 @@ extension WineVersionManager {
         return .ready(versionPath: canonicalRoot.path)
     }
 
-    /// Checks the public fixed runtime/shared-prefix pair. A Game ID only
-    /// scopes the diagnostic result; it never selects a runtime or prefix.
+    /// Checks the managed migration seed without creating a game environment.
+    /// Private runtime/prefix preparation happens later under that game's lease.
     public func checkReadiness(for gameID: String) async -> Readiness {
         let readiness = await checkReadiness()
         if case .prefixNotReady = readiness {
@@ -62,18 +62,19 @@ extension WineVersionManager {
         return readiness
     }
 
-    /// Public readiness for the fixed runtime/shared-prefix pair.
+    /// Public readiness for the fixed Wine installation and migration seed.
     public func checkReadiness() async -> Readiness {
         let runtimeReadiness = await checkRuntimeReadiness()
         let readiness: Readiness
         switch runtimeReadiness {
         case .ready(let versionPath):
-            guard let wineRuntimeProvider,
-                  await wineRuntimeProvider.isSharedPrefixReady(),
-                  let prefixRecord,
-                  prefixRecord.identity == Self.sharedPrefixIdentity,
-                  prefixRecord.runtimeIdentity == Self.fixedRuntimeTag,
-                  prefixRecord.state == "ready" else {
+            let runtime = ManagedWineRuntime(
+                tagName: Self.fixedRuntimeTag,
+                rootURL: URL(fileURLWithPath: versionPath, isDirectory: true)
+            )
+            // Legacy session recovery needs this readable pair to acquire its
+            // observation lease before it can restore a renderer journal.
+            guard await hasCommittedManagedPair(runtime: runtime, requireCleanSeed: false) else {
                 readiness = .prefixNotReady(gameID: nil)
                 await recordReadiness(readiness, gameID: nil, wineTag: selectedVersionTag)
                 return readiness
@@ -84,6 +85,72 @@ extension WineVersionManager {
         }
         await recordReadiness(readiness, gameID: nil, wineTag: selectedVersionTag)
         return readiness
+    }
+
+    /// Read-only setup check. Never infer completion solely from an existing
+    /// directory: both persisted records must refer to this managed pair, and
+    /// an unfinished renderer transaction must take the recovery path.
+    internal func hasCommittedManagedPair(
+        runtime: ManagedWineRuntime,
+        requireCleanSeed: Bool = true
+    ) async -> Bool {
+        guard let runtimeRecord, let prefixRecord, let wineRuntimeProvider,
+              runtimeRecord.identity == runtime.identity,
+              runtimeRecord.sourceID == BuiltInWineVersions.officialSource.sourceID,
+              ["installed", "ready"].contains(runtimeRecord.state),
+              runtimeRecord.architecture == "arm64",
+              prefixRecord.identity == Self.sharedPrefixIdentity,
+              prefixRecord.runtimeIdentity == runtime.identity,
+              prefixRecord.relativePath == "WinePrefixes/shared",
+              prefixRecord.schemaRevision == "1",
+              prefixRecord.state == "ready" else { return false }
+
+        func canonical(_ path: String) -> String {
+            URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        let support = await fileSystemRepository.appSupportDirectory()
+        let expectedPrefix = support.appendingPathComponent("WinePrefixes/shared", isDirectory: true)
+        let prefixPath = canonical(expectedPrefix.path)
+        guard canonical(runtimeRecord.rootPath) == canonical(runtime.rootURL.path),
+              canonical(runtimeRecord.binaryPath) == canonical(runtime.binaryURL.path),
+              canonical(prefixRecord.absolutePath) == prefixPath,
+              prefixPath.hasPrefix(canonical(support.path) + "/") else { return false }
+        if requireCleanSeed && GraphicsRuntimeDeployment.hasPendingRecovery(prefixURL: expectedPrefix) {
+            return false
+        }
+        return await wineRuntimeProvider.isSharedPrefixReady()
+    }
+
+    /// Startup may reuse a completed setup, but must not skip unfinished setup
+    /// recovery or renderer restoration. Ordinary readiness remains available
+    /// to the legacy session-recovery code that performs that restoration.
+    internal func checkStartupReadiness() async -> Readiness {
+        do { try await validateSetupRecoveryState() }
+        catch { return .error(error.localizedDescription) }
+        let readiness = await checkReadiness()
+        guard case .ready(let path) = readiness else { return readiness }
+        let runtime = ManagedWineRuntime(
+            tagName: Self.fixedRuntimeTag,
+            rootURL: URL(fileURLWithPath: path, isDirectory: true)
+        )
+        return await hasCommittedManagedPair(runtime: runtime)
+            ? readiness : .prefixNotReady(gameID: nil)
+    }
+
+    internal func validateSetupRecoveryState() async throws {
+        do {
+            let data = try await persistenceStore.readAppData()
+            let guards = try await persistenceStore.readRecoveryGuards()
+            if (data.recoveryRecords + guards).contains(where: {
+                $0.resolvedAt == nil
+                    && ($0.target == Self.fixedRuntimeTag || $0.target == Self.sharedPrefixIdentity)
+            }) {
+                throw VersionManagerError.recoveryRequired("固定 Wine runtime/shared prefix 存在未完成恢复事实")
+            }
+        } catch let error as VersionManagerError { throw error }
+        catch {
+            throw VersionManagerError.recoveryRequired("无法读取固定 Wine 恢复状态: \(error.localizedDescription)")
+        }
     }
 
     internal func recordReadiness(
@@ -174,9 +241,8 @@ extension WineVersionManager {
         return ManagedWineRuntime(tagName: tag, rootURL: URL(fileURLWithPath: versionPath, isDirectory: true))
     }
 
-    /// Returns the managed runtime resolved for a Game ID. Launch preflight
-    /// must use this game-scoped API; the no-game variant never produces a
-    /// Game-specific WineReady.
+    /// Returns the validated source for preflight. WineRuntimeProvider derives
+    /// this game's isolated runtime from it only after acquiring the game lock.
     public func validatedRuntime(for gameID: String) async -> ManagedWineRuntime? {
         _ = gameID
         return await validatedRuntime()

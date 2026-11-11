@@ -1,8 +1,190 @@
 // Source: Implementation maintenance split -> Wine task lifecycle, cancellation, and readiness
+import Darwin
 import XCTest
 @testable import MiPlay
 
 @MainActor extension MiPlayCoreTests {
+    private struct WineStartupFixture {
+        let root: URL
+        let support: URL
+        let runtime: URL
+        let prefix: URL
+        let commands: URL
+        let persistence: PersistenceStore
+    }
+
+    private func makeWineStartupFixture() async throws -> WineStartupFixture {
+        let root = try makeTemporaryDirectory()
+        let support = root.appendingPathComponent("Support", isDirectory: true)
+        var pair = try makeFixedWineRuntimePair(appSupport: support)
+        pair.runtime.revision = "committed-before-restart"
+        pair.runtime.verifiedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        pair.prefix.verifiedAt = Date(timeIntervalSince1970: 1_700_000_001)
+        let runtime = URL(fileURLWithPath: pair.runtime.rootPath, isDirectory: true)
+        let prefix = URL(fileURLWithPath: pair.prefix.absolutePath, isDirectory: true)
+        let wine = #"""
+        #!/bin/sh
+        printf 'wine:%s\n' "$1" >> "$(dirname "$0")/../commands.log"
+        case "$1" in
+          --version) printf 'wine-startup-fixture\n' ;;
+          wineboot) mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/dosdevices" ;;
+          reg) exit 0 ;;
+          *) exit 51 ;;
+        esac
+        """#
+        let server = #"""
+        #!/bin/sh
+        printf 'wineserver:%s\n' "$1" >> "$(dirname "$0")/../commands.log"
+        exit 0
+        """#
+        for (name, script) in [("wine", wine), ("wineserver", server)] {
+            let url = runtime.appendingPathComponent("bin/\(name)")
+            try Data(script.utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+        try Data("preserve-existing-user-settings\n".utf8).write(to: prefix.appendingPathComponent("user.reg"))
+        let persistence = PersistenceStore(baseURL: root.appendingPathComponent("State", isDirectory: true))
+        var data = AppData()
+        data.managedWineRuntime = pair.runtime
+        data.sharedWinePrefix = pair.prefix
+        try await persistence.writeAppData(data)
+        return WineStartupFixture(root: root, support: support, runtime: runtime, prefix: prefix,
+                                  commands: runtime.appendingPathComponent("commands.log"), persistence: persistence)
+    }
+
+    private func makeWineStartupManager(_ fixture: WineStartupFixture) async -> (
+        manager: WineVersionManager, provider: WineRuntimeProvider
+    ) {
+        let files = GameFileSystemRepository(appSupportDirectory: fixture.support)
+        let logger = LogWriter(fileSystemRepository: files)
+        let process = ProcessManager()
+        let network = NetworkDownloadProvider()
+        let provider = WineRuntimeProvider(processManager: process, fileSystemRepository: files,
+                                           logWriter: logger, persistenceStore: fixture.persistence)
+        let manager = WineVersionManager(
+            networkProvider: network, fileSystemRepository: files, persistenceStore: fixture.persistence,
+            wineVersionDownloader: WineVersionDownloader(networkProvider: network, fileSystemRepository: files,
+                                                         processManager: process, logWriter: logger),
+            logWriter: logger, wineRuntimeProvider: provider
+        )
+        await manager.initialize()
+        return (manager, provider)
+    }
+
+    private func wineStartupCommands(_ fixture: WineStartupFixture) throws -> [String] {
+        guard FileManager.default.fileExists(atPath: fixture.commands.path) else { return [] }
+        return try String(contentsOf: fixture.commands, encoding: .utf8).split(separator: "\n").map(String.init)
+    }
+
+    func testCommittedWineStartupReusesPairWithoutMutatingSeed() async throws {
+        let fixture = try await makeWineStartupFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let before = try await fixture.persistence.readAppData()
+        let registryBefore = try Data(contentsOf: fixture.prefix.appendingPathComponent("user.reg"))
+        // A completed setup must remain usable even if an unrelated later
+        // AppData write would fail. This detects accidental recommit attempts.
+        await fixture.persistence.injectWriteFailure("Read-only startup must not write AppData")
+        let first = await makeWineStartupManager(fixture)
+        let ready = await first.manager.checkStartupReadiness()
+        XCTAssertEqual(ready, .ready(versionPath: fixture.runtime.resolvingSymlinksInPath().path))
+        let firstReuse = try await first.manager.setupExistingManagedRuntimeIfPresent()
+        let secondReuse = try await first.manager.setupExistingManagedRuntimeIfPresent()
+        XCTAssertTrue(firstReuse)
+        XCTAssertTrue(secondReuse)
+        XCTAssertEqual(try wineStartupCommands(fixture), ["wine:--version"])
+
+        // A fresh provider models another app launch: one fresh executable
+        // probe remains mandatory, without booting or stopping a Wine session.
+        let restarted = await makeWineStartupManager(fixture)
+        let restartedReuse = try await restarted.manager.setupExistingManagedRuntimeIfPresent()
+        XCTAssertTrue(restartedReuse)
+        XCTAssertEqual(try wineStartupCommands(fixture), ["wine:--version", "wine:--version"])
+        let after = try await fixture.persistence.readAppData()
+        XCTAssertEqual(after.managedWineRuntime, before.managedWineRuntime)
+        XCTAssertEqual(after.sharedWinePrefix, before.sharedWinePrefix)
+        XCTAssertEqual(try Data(contentsOf: fixture.prefix.appendingPathComponent("user.reg")), registryBefore)
+    }
+
+    func testWineStartupRepairsInvalidRecordsAndMissingPrefix() async throws {
+        for missingPrefix in [false, true] {
+            let fixture = try await makeWineStartupFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            if missingPrefix {
+                try FileManager.default.removeItem(at: fixture.prefix)
+            } else {
+                try await fixture.persistence.updateAppData { data in
+                    data.managedWineRuntime?.rootPath = "/stale/runtime"
+                    data.sharedWinePrefix?.absolutePath = "/stale/prefix"
+                }
+            }
+            let session = await makeWineStartupManager(fixture)
+            let before = await session.manager.checkStartupReadiness()
+            XCTAssertEqual(before, .prefixNotReady(gameID: nil))
+            let repaired = try await session.manager.setupExistingManagedRuntimeIfPresent()
+            XCTAssertTrue(repaired)
+            let after = await session.manager.checkStartupReadiness()
+            XCTAssertEqual(after, .ready(versionPath: fixture.runtime.resolvingSymlinksInPath().path))
+            let persisted = try await fixture.persistence.readAppData()
+            XCTAssertEqual(persisted.managedWineRuntime?.rootPath, fixture.runtime.resolvingSymlinksInPath().path)
+            XCTAssertEqual(persisted.sharedWinePrefix?.absolutePath, fixture.prefix.resolvingSymlinksInPath().path)
+            XCTAssertNotEqual(persisted.managedWineRuntime?.revision, "committed-before-restart")
+            let commands = try wineStartupCommands(fixture)
+            XCTAssertTrue(commands.contains("wineserver:-k"), "Repair must retain owned-prefix cleanup")
+            XCTAssertEqual(commands.contains("wine:wineboot"), missingPrefix)
+        }
+    }
+
+    func testWineStartupJournalRequiresRecoveryWithoutBlockingLegacyReadiness() async throws {
+        let fixture = try await makeWineStartupFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let journal = fixture.prefix.appendingPathComponent(".miplay-graphics-deployment", isDirectory: true)
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+        let session = await makeWineStartupManager(fixture)
+        let startup = await session.manager.checkStartupReadiness()
+        XCTAssertEqual(startup, .prefixNotReady(gameID: nil))
+        let ordinary = await session.manager.checkReadiness()
+        XCTAssertEqual(ordinary, .ready(versionPath: fixture.runtime.resolvingSymlinksInPath().path))
+        // Legacy recovery must still obtain its observation lease before it
+        // can restore the journal; rejecting that path would make it permanent.
+        let lease = try await session.manager.acquireSharedPrefixLease()
+        try await session.provider.releaseSharedPrefixLease(lease)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+        XCTAssertEqual(try wineStartupCommands(fixture), ["wine:--version"])
+    }
+
+    func testWineStartupRejectsUnfinishedSetupRecordsAndGuards() async throws {
+        for useGuard in [false, true] {
+            for target in [WineVersionManager.fixedRuntimeTag, WineVersionManager.sharedPrefixIdentity] {
+                let fixture = try await makeWineStartupFixture()
+                defer { try? FileManager.default.removeItem(at: fixture.root) }
+                let record = RecoveryRecord(kind: "wineRuntimeSetup", target: target, phase: "runtimePairCommit",
+                                            detail: "Interrupted fixture setup", payload: ["runtimePath": fixture.runtime.path])
+                if useGuard { try await fixture.persistence.writeRecoveryGuard(record) }
+                else { try await fixture.persistence.appendRecoveryRecord(record) }
+                let before = try await fixture.persistence.readAppData()
+                let session = await makeWineStartupManager(fixture)
+                let readiness = await session.manager.checkStartupReadiness()
+                guard case .error(let message) = readiness else {
+                    XCTFail("Unfinished setup must block startup: \(readiness)")
+                    continue
+                }
+                XCTAssertTrue(message.contains("未完成恢复事实"))
+                do {
+                    _ = try await session.manager.setupExistingManagedRuntimeIfPresent()
+                    XCTFail("Direct setup must not bypass the recovery guard")
+                } catch WineVersionManager.VersionManagerError.recoveryRequired(let detail) {
+                    XCTAssertTrue(detail.contains("未完成恢复事实"))
+                }
+                XCTAssertEqual(try wineStartupCommands(fixture), [], "Recovery gate must run before any Wine process")
+                let after = try await fixture.persistence.readAppData()
+                XCTAssertEqual(after.managedWineRuntime, before.managedWineRuntime)
+                XCTAssertEqual(after.sharedWinePrefix, before.sharedWinePrefix)
+                let pending = useGuard ? try await fixture.persistence.readRecoveryGuards() : after.recoveryRecords
+                XCTAssertTrue(pending.contains { $0.id == record.id && $0.resolvedAt == nil })
+            }
+        }
+    }
+
     func testExistingManagedRuntimeIsPreparedWithoutCatalogNetwork() async throws {
         let appSupport = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: appSupport) }
@@ -27,6 +209,9 @@ import XCTest
         """
         try Data(wineScript.utf8).write(to: wine)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wine.path)
+        let wineserver = binDirectory.appendingPathComponent("wineserver")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: wineserver)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wineserver.path)
 
         let fileSystem = GameFileSystemRepository(appSupportDirectory: appSupport)
         let persistence = PersistenceStore(baseURL: persistenceURL)
@@ -362,12 +547,13 @@ import XCTest
         guard case .success = result else {
             return XCTFail("Expected Wine binary launch, got \(result)")
         }
+        let environmentSnapshot = try await wine.gameEnvironmentSnapshot(gameID: game.id)
+        let privatePrefix = try XCTUnwrap(environmentSnapshot).prefix.url
         if cancelAndRelaunch {
             // The supervising helper is acknowledged before its Wine child
             // executes. Exercise cancellation of a started child here; an
             // immediate cancellation may correctly prevent this marker write.
-            let prefixPath = await wine.getPrefixPath(for: game.id)
-            let marker = "\(prefixPath)/launch-arg"
+            let marker = privatePrefix.appendingPathComponent("launch-arg").path
             let childDeadline = ContinuousClock.now + .seconds(3)
             while !FileManager.default.fileExists(atPath: marker), ContinuousClock.now < childDeadline {
                 try await Task.sleep(for: .milliseconds(20))
@@ -393,11 +579,12 @@ import XCTest
 
         let finalState = await registry.getGame(by: game.id)?.state
         XCTAssertEqual(finalState, GameBusinessState.installed)
-        let prefixPath = await wine.getPrefixPath(for: game.id)
         XCTAssertEqual(
-            try String(contentsOfFile: "\(prefixPath)/launch-arg", encoding: .utf8),
+            try String(contentsOf: privatePrefix.appendingPathComponent("launch-arg"), encoding: .utf8),
             executable.path
         )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: URL(fileURLWithPath: pair.prefix.absolutePath).appendingPathComponent("launch-arg").path),
+                       "Game children must never execute against the legacy shared seed")
         let persisted = try await store.readAppData()
         XCTAssertEqual(persisted.games.first?.location?.bookmarkData, Data([2]))
         let counts = counters.snapshot()
@@ -1207,5 +1394,372 @@ import XCTest
                 throw error
             }
         }
+    }
+}
+
+extension MiPlayCoreTests {
+    func testSharedPrefixLeaseRejectsReentrantAndOtherProviderOwners() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = GameFileSystemRepository(appSupportDirectory: root)
+        let first = WineRuntimeProvider(processManager: ProcessManager(), fileSystemRepository: files)
+        let second = WineRuntimeProvider(processManager: ProcessManager(), fileSystemRepository: files)
+        async let attemptA = try? first.acquireSharedPrefixLease()
+        async let attemptB = try? first.acquireSharedPrefixLease()
+        let attempts = await [attemptA, attemptB].compactMap { $0 }
+        XCTAssertEqual(attempts.count, 1)
+        let held = try XCTUnwrap(attempts.first)
+        do {
+            _ = try await second.acquireSharedPrefixLease()
+            XCTFail("Another provider/process must not deploy into the leased shared prefix")
+        } catch WineRuntimeProvider.WineError.prefixBusy { }
+        try await first.releaseSharedPrefixLease(held)
+        let next = try await second.acquireSharedPrefixLease()
+        try await second.releaseSharedPrefixLease(next)
+    }
+}
+
+
+@MainActor extension MiPlayCoreTests {
+    private func isolatedWineFixture() async throws -> (support: URL, source: ManagedWineRuntime, shared: URL, provider: WineRuntimeProvider) {
+        let support = try makeTemporaryDirectory()
+        let pair = try makeFixedWineRuntimePair(appSupport: support)
+        let source = ManagedWineRuntime(tagName: WineVersionManager.fixedRuntimeTag, rootURL: URL(fileURLWithPath: pair.runtime.rootPath))
+        let shared = URL(fileURLWithPath: pair.prefix.absolutePath)
+        let wine = """
+        #!/bin/sh
+        case "$1" in
+          --version) echo 'wine-isolation-test';;
+          wineboot) mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/dosdevices";;
+          *) exit 0;;
+        esac
+        """
+        try Data(wine.utf8).write(to: source.binaryURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: source.binaryURL.path)
+        try Data("language=zh_CN\nvoice=Chinese\n".utf8).write(to: shared.appendingPathComponent("user.reg"))
+        let provider = WineRuntimeProvider(processManager: ProcessManager(), fileSystemRepository: GameFileSystemRepository(appSupportDirectory: support))
+        return (support, source, shared, provider)
+    }
+
+    func testGameWineEnvironmentsCloneWithoutSharedWritableFilesAndPreserveSettings() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        let sourceDLL = f.source.rootURL.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll")
+        let sourceBytes = try Data(contentsOf: sourceDLL)
+        let prefixDLL = f.shared.appendingPathComponent("drive_c/windows/system32/d3d11.dll")
+        try FileManager.default.createSymbolicLink(atPath: prefixDLL.path, withDestinationPath: sourceDLL.path)
+        try FileManager.default.createSymbolicLink(atPath: f.shared.appendingPathComponent("dosdevices/c:").path, withDestinationPath: "../drive_c")
+        try FileManager.default.createSymbolicLink(atPath: f.shared.appendingPathComponent("dosdevices/z:").path, withDestinationPath: "/")
+        let framework = f.source.rootURL.appendingPathComponent("lib/Fake.framework/Versions/A")
+        try FileManager.default.createDirectory(at: framework, withIntermediateDirectories: true)
+        try Data("framework".utf8).write(to: framework.appendingPathComponent("Fake"))
+        try FileManager.default.createSymbolicLink(atPath: framework.deletingLastPathComponent().appendingPathComponent("Current").path, withDestinationPath: "A")
+        let user = f.shared.appendingPathComponent("drive_c/users/crossover")
+        try FileManager.default.createDirectory(at: user, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: user.appendingPathComponent("Documents").path, withDestinationPath: "/Users/Shared")
+        let originalRegistry = try Data(contentsOf: f.shared.appendingPathComponent("user.reg"))
+        async let acquireA = f.provider.acquireGameEnvironment(gameID: "GenshinImpact", runtime: f.source)
+        async let acquireB = f.provider.acquireGameEnvironment(gameID: "ZenlessZoneZero", runtime: f.source)
+        let (a, b) = try await (acquireA, acquireB)
+        XCTAssertNotEqual(a.runtime.rootURL, b.runtime.rootURL)
+        XCTAssertLessThanOrEqual(a.runtime.rootURL.deletingLastPathComponent().lastPathComponent.count, 36,
+                                 "Keep Unix DLL paths below Wine's legacy MAX_PATH buffers")
+        XCTAssertNotEqual(a.prefix.url, b.prefix.url)
+        XCTAssertEqual(a.runtime.gameID, "GenshinImpact")
+        let aDLL = a.runtime.rootURL.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll")
+        let bDLL = b.runtime.rootURL.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll")
+        let sourceInode = try FileManager.default.attributesOfItem(atPath: sourceDLL.path)[.systemFileNumber] as? NSNumber
+        let aInode = try FileManager.default.attributesOfItem(atPath: aDLL.path)[.systemFileNumber] as? NSNumber
+        XCTAssertNotEqual(sourceInode, aInode, "APFS clones must have independent inodes, never hard links")
+        try Data("A renderer".utf8).write(to: aDLL)
+        try Data("language=custom\n".utf8).write(to: a.prefix.url.appendingPathComponent("user.reg"))
+        XCTAssertEqual(try Data(contentsOf: sourceDLL), sourceBytes)
+        XCTAssertEqual(try Data(contentsOf: bDLL), sourceBytes)
+        XCTAssertEqual(try Data(contentsOf: f.shared.appendingPathComponent("user.reg")), originalRegistry)
+        XCTAssertEqual(try Data(contentsOf: b.prefix.url.appendingPathComponent("user.reg")), originalRegistry)
+        XCTAssertEqual(a.prefix.url.appendingPathComponent("drive_c/windows/system32/d3d11.dll").resolvingSymlinksInPath(), aDLL)
+        XCTAssertEqual(b.prefix.url.appendingPathComponent("drive_c/windows/system32/d3d11.dll").resolvingSymlinksInPath(), bDLL)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: a.prefix.url.appendingPathComponent("dosdevices/c:").path), "../drive_c")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: a.runtime.rootURL.appendingPathComponent("lib/Fake.framework/Versions/Current").path), "A")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: a.prefix.url.appendingPathComponent("drive_c/users/crossover/Documents").path), "/Users/Shared")
+        _ = try await f.provider.load(runtime: a.runtime)
+        try await f.provider.releaseGamePrefixLease(a.lease)
+        try await f.provider.releaseGamePrefixLease(b.lease)
+    }
+
+    func testGameWineLeaseLocksSameGameAcrossProvidersAndAllowsOtherGames() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        let second = WineRuntimeProvider(processManager: ProcessManager(), fileSystemRepository: GameFileSystemRepository(appSupportDirectory: f.support))
+        let a = try await f.provider.acquireGameEnvironment(gameID: "game-a", runtime: f.source)
+        do {
+            _ = try await second.acquireGameEnvironment(gameID: "game-a", runtime: f.source)
+            XCTFail("The same game must be locked across providers/processes")
+        } catch WineRuntimeProvider.WineError.prefixBusy { }
+        let b = try await second.acquireGameEnvironment(gameID: "game-b", runtime: f.source)
+        try await second.releaseGamePrefixLease(b.lease)
+        try await f.provider.releaseGamePrefixLease(a.lease)
+        let repeated = try await second.acquireGameEnvironment(gameID: "game-a", runtime: f.source)
+        XCTAssertEqual(repeated.runtime.rootURL, a.runtime.rootURL)
+        XCTAssertEqual(repeated.prefix.url, a.prefix.url)
+        try await second.releaseGamePrefixLease(repeated.lease)
+        let existing = try await f.provider.acquireExistingGameEnvironment(gameID: "game-a")
+        XCTAssertEqual(existing?.runtime, a.runtime)
+        try await f.provider.releaseGamePrefixLease(try XCTUnwrap(existing).lease)
+    }
+
+    func testGameWineReusesLegacyGenerationAfterFinderMetadataChanges() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        let gameID = "finder-metadata"
+        let sourceDLL = f.source.rootURL.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll")
+        let link = f.source.rootURL.appendingPathComponent("lib/linked-d3d11.dll")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: sourceDLL.path)
+        XCTAssertEqual(lchmod(link.path, 0o644), 0)
+        let initial = try await f.provider.acquireGameEnvironment(gameID: gameID, runtime: f.source)
+        let registry = initial.prefix.url.appendingPathComponent("user.reg")
+        let settings = Data("user-selected-language=Chinese\n".utf8)
+        try settings.write(to: registry)
+        try await f.provider.releaseGamePrefixLease(initial.lease)
+
+        let generation = initial.runtime.rootURL.deletingLastPathComponent()
+        let manifestURL = generation.appendingPathComponent("environment.json")
+        let roots = try WineGameEnvironmentStorage.roots(support: f.support, gameID: gameID)
+        let selectionURL = roots.game.appendingPathComponent("current.json")
+        let initialSelection = try Data(contentsOf: selectionURL)
+        let oldFingerprint = String(repeating: "0", count: 64)
+        var legacyManifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        legacyManifest.removeValue(forKey: "sourceStamp")
+        legacyManifest["sourceFingerprint"] = oldFingerprint
+        try JSONSerialization.data(withJSONObject: legacyManifest).write(to: manifestURL, options: .atomic)
+
+        func verifyReuse() async throws {
+            let reused = try await f.provider.acquireGameEnvironment(gameID: gameID, runtime: f.source)
+            XCTAssertEqual(reused.runtime.rootURL, initial.runtime.rootURL)
+            XCTAssertEqual(reused.prefix.url, initial.prefix.url)
+            try await f.provider.releaseGamePrefixLease(reused.lease)
+        }
+
+        let finderMetadata = f.source.rootURL.appendingPathComponent("lib/wine/.DS_Store")
+        try Data("Finder view settings".utf8).write(to: finderMetadata)
+        try await verifyReuse()
+        let upgradedManifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        XCTAssertNotNil(upgradedManifest["sourceStamp"])
+        XCTAssertNotEqual(upgradedManifest["sourceFingerprint"] as? String, oldFingerprint)
+
+        try Data("new Finder view settings".utf8).write(to: finderMetadata)
+        try await verifyReuse()
+        try FileManager.default.removeItem(at: finderMetadata)
+        try await verifyReuse()
+
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: sourceDLL.path)
+        try await verifyReuse()
+        XCTAssertEqual(try Data(contentsOf: selectionURL), initialSelection)
+        XCTAssertEqual(try Data(contentsOf: registry), settings)
+    }
+
+    func testGameWineSameTagUpgradeMigratesLatestPrefixAndRetainsPriorGeneration() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        let sourceDLL = f.source.rootURL.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll")
+        let modificationDate = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: modificationDate], ofItemAtPath: sourceDLL.path)
+        let old = try await f.provider.acquireGameEnvironment(gameID: "upgrade", runtime: f.source)
+        try Data("user-selected-language=Chinese\n".utf8).write(to: old.prefix.url.appendingPathComponent("user.reg"))
+        try await f.provider.releaseGamePrefixLease(old.lease)
+        var updatedDLL = try Data(contentsOf: sourceDLL)
+        let originalByte = try XCTUnwrap(updatedDLL.first)
+        updatedDLL[0] = originalByte ^ 0xff
+        try updatedDLL.write(to: sourceDLL)
+        try FileManager.default.setAttributes([.modificationDate: modificationDate], ofItemAtPath: sourceDLL.path)
+        let updated = try await f.provider.acquireGameEnvironment(gameID: "upgrade", runtime: f.source)
+        XCTAssertNotEqual(updated.runtime.rootURL, old.runtime.rootURL)
+        XCTAssertEqual(try String(contentsOf: updated.prefix.url.appendingPathComponent("user.reg"), encoding: .utf8), "user-selected-language=Chinese\n")
+        XCTAssertEqual(try Data(contentsOf: updated.runtime.rootURL.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll")), updatedDLL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.runtime.rootURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.prefix.url.path))
+        XCTAssertEqual(try String(contentsOf: f.shared.appendingPathComponent("user.reg"), encoding: .utf8), "language=zh_CN\nvoice=Chinese\n")
+        try await f.provider.releaseGamePrefixLease(updated.lease)
+    }
+
+    func testGameWineMigrationRejectsEscapingLinksAndKeepsSelectedGenerationAtomic() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        let old = try await f.provider.acquireGameEnvironment(gameID: "safe", runtime: f.source)
+        try await f.provider.releaseGamePrefixLease(old.lease)
+        let roots = try WineGameEnvironmentStorage.roots(support: f.support, gameID: "safe")
+        let pointer = try Data(contentsOf: roots.game.appendingPathComponent("current.json"))
+        try FileManager.default.createSymbolicLink(atPath: f.source.rootURL.appendingPathComponent("lib/escape").path, withDestinationPath: "/tmp")
+        do {
+            _ = try await f.provider.acquireGameEnvironment(gameID: "safe", runtime: f.source)
+            XCTFail("Runtime links cannot share writable external files")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("共享可写符号链接")) }
+        XCTAssertEqual(try Data(contentsOf: roots.game.appendingPathComponent("current.json")), pointer)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: roots.game.path).filter { $0.hasPrefix(".staging-") }, [])
+        let existing = try await f.provider.acquireExistingGameEnvironment(gameID: "safe")
+        XCTAssertEqual(existing?.runtime, old.runtime)
+        try await f.provider.releaseGamePrefixLease(try XCTUnwrap(existing).lease)
+        try FileManager.default.removeItem(at: f.source.rootURL.appendingPathComponent("lib/escape"))
+        try FileManager.default.createSymbolicLink(atPath: f.shared.appendingPathComponent("drive_c/windows/escaped").path, withDestinationPath: "/tmp")
+        do {
+            _ = try await f.provider.acquireGameEnvironment(gameID: "new-game", runtime: f.source)
+            XCTFail("A system directory outside the managed prefix cannot be copied")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("共享可写符号链接")) }
+        let snapshot = try await f.provider.gameEnvironmentSnapshot(gameID: "new-game")
+        XCTAssertNil(snapshot)
+    }
+
+    func testGameWineMigrationWaitsForSeedAndNeverKillsTheOldGame() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        let server = f.source.rootURL.appendingPathComponent("bin/wineserver")
+        let log = f.support.appendingPathComponent("server-calls")
+        let script = "#!/bin/sh\necho \"$1\" >> \(GameLaunchPreparation.shellQuote(log.path))\ncase \"$1\" in -w) exec /bin/sleep 5;; *) exit 42;; esac\n"
+        try Data(script.utf8).write(to: server)
+        do {
+            _ = try await f.provider.acquireGameEnvironment(gameID: "waiting", runtime: f.source)
+            XCTFail("An unconfirmed seed must not be cloned")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("旧 Wine 会话尚未确认结束")) }
+        XCTAssertEqual(try String(contentsOf: log, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init), ["-w"])
+        let snapshot = try await f.provider.gameEnvironmentSnapshot(gameID: "waiting")
+        XCTAssertNil(snapshot)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: server)
+        let completed = try await f.provider.acquireGameEnvironment(gameID: "waiting", runtime: f.source)
+        try await f.provider.releaseGamePrefixLease(completed.lease)
+    }
+
+    func testGameWineMigrationRequiresLegacyJournalRecoveryAndCleansAbandonedStaging() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        let journal = f.shared.appendingPathComponent(".miplay-graphics-deployment")
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: false)
+        do {
+            _ = try await f.provider.acquireGameEnvironment(gameID: "journal", runtime: f.source)
+            XCTFail("Legacy journals must be restored by verified shared recovery first")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("恢复旧 Wine 图形部署事务")) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+        try FileManager.default.removeItem(at: journal)
+        let roots = try WineGameEnvironmentStorage.roots(support: f.support, gameID: "journal")
+        let abandoned = roots.game.appendingPathComponent(".staging-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: abandoned, withIntermediateDirectories: true)
+        try Data("unpublished".utf8).write(to: abandoned.appendingPathComponent("payload"))
+        let valid = try await f.provider.acquireGameEnvironment(gameID: "journal", runtime: f.source)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path))
+        try await f.provider.releaseGamePrefixLease(valid.lease)
+    }
+
+    func testGameWineSnapshotsRejectTamperingAndUseSafeGamePaths() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        let missing = try await f.provider.gameEnvironmentSnapshot(gameID: "missing")
+        XCTAssertNil(missing)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.support.appendingPathComponent("WineEnvironments").path))
+        let id = "../../游戏/A"
+        let environment = try await f.provider.acquireGameEnvironment(gameID: id, runtime: f.source)
+        XCTAssertTrue(environment.runtime.rootURL.path.hasPrefix(f.support.resolvingSymlinksInPath().appendingPathComponent("WineEnvironments").path + "/"))
+        try await f.provider.releaseGamePrefixLease(environment.lease)
+        try Data("tampered binary".utf8).write(to: environment.runtime.binaryURL)
+        do {
+            _ = try await f.provider.gameEnvironmentSnapshot(gameID: id)
+            XCTFail("An isolated runtime must verify its published launcher")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("binary 校验失败")) }
+    }
+
+    func testGameWineStorageAllowsMissingDirectoryHintsButRejectsManagedAliases() throws {
+        let support = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let roots = try WineGameEnvironmentStorage.roots(support: support, gameID: "absent")
+        XCTAssertEqual(roots.support.path, support.resolvingSymlinksInPath().standardizedFileURL.path)
+        XCTAssertNoThrow(try WineGameEnvironmentStorage.requireUnaliased(roots.game, beneath: roots.support))
+        let outside = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try FileManager.default.createSymbolicLink(atPath: support.appendingPathComponent("WineEnvironments").path, withDestinationPath: outside.path)
+        XCTAssertThrowsError(try WineGameEnvironmentStorage.roots(support: support, gameID: "must-reject"))
+    }
+
+    func testGameWineMigrationRebasesWineRegistryHostPathsWithoutChangingLanguage() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        func windows(_ url: URL, escaped: Bool) -> String {
+            let path = "Z:" + url.path.replacingOccurrences(of: "/", with: "\\")
+            return escaped ? path.replacingOccurrences(of: "\\", with: "\\\\") : path
+        }
+        let original = """
+        \"Language\"=\"zh_CN\"
+        \"Voice\"=\"Chinese\"
+        \"Font\"=\"\(windows(f.source.rootURL, escaped: true))\\\\share\\\\fonts\\\\test.ttf\"
+        \"Mono\"=\"\(windows(f.source.rootURL.resolvingSymlinksInPath(), escaped: false))\\share\\mono\"
+        \"Profile\"=\"\(windows(f.shared, escaped: true))\\\\drive_c\\\\users\"
+        \"Unix\"=\"\(f.shared.path)/drive_c/users\"
+        """
+        try Data(original.utf8).write(to: f.shared.appendingPathComponent("user.reg"))
+        let game = try await f.provider.acquireGameEnvironment(gameID: "registry", runtime: f.source)
+        let migrated = try String(contentsOf: game.prefix.url.appendingPathComponent("user.reg"), encoding: .utf8)
+        XCTAssertTrue(migrated.contains("\"Language\"=\"zh_CN\""))
+        XCTAssertTrue(migrated.contains("\"Voice\"=\"Chinese\""))
+        XCTAssertTrue(migrated.contains(windows(game.runtime.rootURL, escaped: true)))
+        XCTAssertTrue(migrated.contains(windows(game.runtime.rootURL, escaped: false)))
+        XCTAssertTrue(migrated.contains(windows(game.prefix.url, escaped: true)))
+        XCTAssertTrue(migrated.contains(game.prefix.url.path + "/drive_c/users"))
+        XCTAssertFalse(migrated.contains(windows(f.source.rootURL, escaped: true)))
+        XCTAssertEqual(try String(contentsOf: f.shared.appendingPathComponent("user.reg"), encoding: .utf8), original)
+        try await f.provider.releaseGamePrefixLease(game.lease)
+    }
+
+    func testGameWinePreparationRunsWinebootOnceForEachRuntimeGeneration() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        let script = """
+        #!/bin/sh
+        case "$1" in
+          --version) echo 'wine-isolation-test';;
+          wineboot)
+            echo boot >> "$WINEPREFIX/boot-events"
+            mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/dosdevices";;
+          *) exit 0;;
+        esac
+        """
+        try Data(script.utf8).write(to: f.source.binaryURL)
+        let first = try await f.provider.acquireGameEnvironment(gameID: "prepare", runtime: f.source)
+        _ = try await f.provider.prepareGamePrefix(runtime: first.runtime, lease: first.lease)
+        _ = try await f.provider.prepareGamePrefix(runtime: first.runtime, lease: first.lease)
+        XCTAssertEqual(try String(contentsOf: first.prefix.url.appendingPathComponent("boot-events"), encoding: .utf8), "boot\n")
+        XCTAssertEqual(try String(contentsOf: first.prefix.url.appendingPathComponent("user.reg"), encoding: .utf8), "language=zh_CN\nvoice=Chinese\n")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.prefix.url.appendingPathComponent(WineGameEnvironmentStorage.preparedMarkerName).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.shared.appendingPathComponent(WineGameEnvironmentStorage.preparedMarkerName).path))
+        try await f.provider.shutdownGamePrefix(runtime: first.runtime, lease: first.lease)
+        try await f.provider.releaseGamePrefixLease(first.lease)
+        try Data("updated builtin".utf8).write(to: f.source.rootURL.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll"))
+        let updated = try await f.provider.acquireGameEnvironment(gameID: "prepare", runtime: f.source)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: updated.prefix.url.appendingPathComponent(WineGameEnvironmentStorage.preparedMarkerName).path))
+        _ = try await f.provider.prepareGamePrefix(runtime: updated.runtime, lease: updated.lease)
+        _ = try await f.provider.prepareGamePrefix(runtime: updated.runtime, lease: updated.lease)
+        XCTAssertEqual(try String(contentsOf: updated.prefix.url.appendingPathComponent("boot-events"), encoding: .utf8), "boot\nboot\n")
+        XCTAssertEqual(try String(contentsOf: updated.prefix.url.appendingPathComponent("user.reg"), encoding: .utf8), "language=zh_CN\nvoice=Chinese\n")
+        try await f.provider.shutdownGamePrefix(runtime: updated.runtime, lease: updated.lease)
+        try await f.provider.releaseGamePrefixLease(updated.lease)
+    }
+
+    func testGameWineLongGenerationRemainsRecoverableAndMigratesToShortLayout() async throws {
+        let f = try await isolatedWineFixture()
+        defer { try? FileManager.default.removeItem(at: f.support) }
+        let first = try await f.provider.acquireGameEnvironment(gameID: "long-layout", runtime: f.source)
+        try Data("latest-user-settings".utf8).write(to: first.prefix.url.appendingPathComponent("user.reg"))
+        try await f.provider.releaseGamePrefixLease(first.lease)
+        let roots = try WineGameEnvironmentStorage.roots(support: f.support, gameID: "long-layout")
+        let longID = String(repeating: "a", count: 64) + "-" + UUID().uuidString.lowercased()
+        let legacyGeneration = roots.generations.appendingPathComponent(longID, isDirectory: true)
+        try FileManager.default.moveItem(at: first.runtime.rootURL.deletingLastPathComponent(), to: legacyGeneration)
+        try JSONEncoder().encode(WineGameEnvironmentStorage.Selection(generation: longID))
+            .write(to: roots.game.appendingPathComponent("current.json"), options: .atomic)
+        let old = try await f.provider.acquireExistingGameEnvironment(gameID: "long-layout")
+        XCTAssertEqual(try XCTUnwrap(old).runtime.rootURL.deletingLastPathComponent().lastPathComponent.count, 101,
+                       "Recovery must still read schema-1 generations from the first isolation layout")
+        try await f.provider.releaseGamePrefixLease(try XCTUnwrap(old).lease)
+        let migrated = try await f.provider.acquireGameEnvironment(gameID: "long-layout", runtime: f.source)
+        XCTAssertLessThanOrEqual(migrated.runtime.rootURL.deletingLastPathComponent().lastPathComponent.count, 36)
+        XCTAssertEqual(try String(contentsOf: migrated.prefix.url.appendingPathComponent("user.reg"), encoding: .utf8), "latest-user-settings")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyGeneration.path), "Migration retains the stopped prior generation")
+        try await f.provider.releaseGamePrefixLease(migrated.lease)
     }
 }

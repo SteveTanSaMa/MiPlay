@@ -69,7 +69,7 @@ public actor LogWriter {
         "signal", "timeoutSeconds", "attempt", "revision", "fileCount", "changed", "cleanupVerified",
         "reasonCode", "sourceID", "policyRevision", "assetSize", "md5Present", "sizePresent",
         "configPresent", "manifestRevision", "installedCount", "durationMs", "scope", "stale",
-        "responseKind", "persistence", "recordID", "flushedThroughSequence", "eventCount"
+        "responseKind", "persistence", "recordID", "flushedThroughSequence", "eventCount", "wineAudioDriverApplied"
     ]
 
     private static let sensitiveFieldKeys: Set<String> = [

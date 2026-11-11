@@ -1399,6 +1399,93 @@ private actor LSFGToolInvocationRecorder {
         XCTAssertTrue(viewModel.isStartupPreparationVisible, "素材已完成也不能放行失败的 Wine 环境")
     }
 
+    func testStartupShowsStillWhileVideoRunsAndPublishesFinishedVideoAfterGameSwitch() async throws {
+        let directory = try makeTemporaryDirectory()
+        let gate = directory.appendingPathComponent("release-video")
+        defer {
+            try? Data().write(to: gate)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let script = directory.appendingPathComponent("ffmpeg.sh")
+        try Data(#"""
+        #!/bin/sh
+        control="$(dirname "$0")"
+        for last; do :; done
+        case "$last" in
+          *.mp4)
+            touch "$control/video-started"
+            count=0
+            while [ ! -f "$control/release-video" ] && [ "$count" -lt 200 ]; do
+              sleep 0.05
+              count=$((count + 1))
+            done
+            [ -f "$control/release-video" ] || exit 42
+            printf 'finished-video' > "$last"
+            ;;
+          *) exit 43 ;;
+        esac
+        """#.utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let metadata = Self.backgroundResponseJSON(
+            groupIDs: ["progressive"], videoURLs: ["progressive": "https://example.com/video.webm"]
+        )
+        MockURLProtocol.configure { request in
+            if request.url?.lastPathComponent == "getAllGameBasicInfo" { return .init(data: metadata) }
+            return .init(data: request.url?.pathExtension == "webp" ? Self.backgroundWebPFixture : Data("media".utf8))
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let fixture = try await makeScheduler(
+            networkProvider: NetworkDownloadProvider(session: URLSession(configuration: configuration)),
+            backgroundFFmpegPath: script.path
+        )
+        let model = LibraryViewModel(
+            gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+            backgroundMediaService: fixture.backgroundMediaService, persistenceStore: fixture.persistence,
+            taskScheduler: fixture.scheduler, logWriter: fixture.logger
+        )
+        let initialization = Task { await model.initialize() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (!model.isInitialized || !FileManager.default.fileExists(atPath: directory.appendingPathComponent("video-started").path)),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let enteredBeforeVideoCompleted = model.isInitialized
+        // Release even on failure so the pre-change implementation terminates
+        // cleanly instead of leaving the fixture process running.
+        if !enteredBeforeVideoCompleted { try Data().write(to: gate) }
+        await initialization.value
+        XCTAssertTrue(enteredBeforeVideoCompleted, "Startup must not wait for the video encoder")
+        XCTAssertEqual(model.startupPhase, .ready)
+        XCTAssertFalse(model.isStartupPreparationVisible)
+        XCTAssertNotNil(model.backgroundMedia[.genshinImpact]?.imagePath)
+        XCTAssertTrue(model.backgroundMedia[.genshinImpact]?.imagePath.hasSuffix("background.webp") == true)
+        XCTAssertNil(model.backgroundMedia[.genshinImpact]?.videoPath)
+        let snapshots = await fixture.scheduler.allTaskSnapshots()
+        let mediaTask = try XCTUnwrap(snapshots.first {
+            $0.type == .backgroundMediaLoad && $0.gameId == GameType.genshinImpact.rawValue
+        })
+        XCTAssertEqual(mediaTask.state, .running, "The scheduler must keep owning the unfinished video")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("video-started").path))
+
+        model.selectGame(id: GameType.honkaiStarRail.rawValue)
+        try Data().write(to: gate)
+        let finished = try await waitForTask(mediaTask.id, scheduler: fixture.scheduler)
+        XCTAssertEqual(finished.state, .completed)
+        let publicationDeadline = ContinuousClock.now + .seconds(2)
+        while model.backgroundMedia[.genshinImpact]?.videoPath == nil, ContinuousClock.now < publicationDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNotNil(model.backgroundMedia[.genshinImpact]?.videoPath,
+                        "Task completion must update non-selected games without another reload")
+        XCTAssertEqual(model.selectedGameId, GameType.honkaiStarRail.rawValue)
+        model.selectGame(id: GameType.genshinImpact.rawValue)
+        guard case .ready(_, let isVideo) = model.backgroundMediaState else {
+            return XCTFail("Switching back must display the completed video")
+        }
+        XCTAssertTrue(isVideo)
+    }
+
     func testStartupWaitsForRemainingMediaWhenWineFinishesFirst() async throws {
         MockURLProtocol.configure { _ in
             .init(data: Data(), statusCode: 404, delay: 0.5)
@@ -1699,5 +1786,120 @@ private actor LSFGToolInvocationRecorder {
         XCTAssertEqual(urls.count, 1)
         XCTAssertEqual(urls[.genshinImpact], target)
         XCTAssertNil(urls[.zenlessZoneZero])
+    }
+}
+
+extension MiPlayCoreTests {
+    private func makeGraphicsDeploymentFixture(at root: URL) throws -> (URL, URL, GraphicsComponentStore.Component, GraphicsComponentStore.Component) {
+        let runtime = root.appendingPathComponent("runtime")
+        let prefix = root.appendingPathComponent("prefix")
+        let dxmt = root.appendingPathComponent("dxmt")
+        let gptk = root.appendingPathComponent("gptk")
+        func write(_ url: URL, _ value: String) throws {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(value.utf8).write(to: url)
+        }
+        for name in ["d3d10", "d3d10core", "d3d11", "d3d12", "d3d12core", "dxgi", "winemetal", "nvapi64", "nvngx"] {
+            try write(runtime.appendingPathComponent("lib/wine/x86_64-windows/\(name).dll"), "wine-\(name)")
+            try write(prefix.appendingPathComponent("drive_c/windows/system32/\(name).dll"), "prefix-\(name)")
+        }
+        try write(runtime.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll.bak"), "pristine-d3d11")
+        try write(runtime.appendingPathComponent("lib/wine/x86_64-unix/winemetal.so"), "wine-winemetal")
+        for name in ["d3d10core.dll", "d3d11.dll", "dxgi.dll", "winemetal.dll", "winemetal.so", "nvapi64.dll", "nvngx.dll"] {
+            try write(dxmt.appendingPathComponent(name), "dxmt-\(name)")
+        }
+        for name in ["d3d10", "d3d11", "d3d12", "d3d12core", "dxgi", "nvapi64", "nvngx-on-metalfx"] {
+            try write(gptk.appendingPathComponent("wine/x86_64-windows/\(name).dll"), "gptk-\(name)")
+        }
+        try write(gptk.appendingPathComponent("external/libd3dshared.dylib"), "gptk-bridge")
+        return (runtime, prefix, .init(backend: .dxmt, id: "dxmt", displayName: "DXMT", directoryURL: dxmt),
+                .init(backend: .gptk, id: "gptk", displayName: "GPTK", directoryURL: gptk))
+    }
+
+    func testGraphicsDeploymentRoundTripRestoresFilesAndRemovesPreviousBackendBridges() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (runtime, prefix, dxmt, gptk) = try makeGraphicsDeploymentFixture(at: root)
+        let pe = runtime.appendingPathComponent("lib/wine/x86_64-windows")
+        let unix = runtime.appendingPathComponent("lib/wine/x86_64-unix")
+        let system32 = prefix.appendingPathComponent("drive_c/windows/system32")
+        _ = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime, prefixURL: prefix, enableVendorExtensions: true)
+        XCTAssertEqual(try String(contentsOf: pe.appendingPathComponent("d3d11.dll"), encoding: .utf8), "dxmt-d3d11.dll")
+        _ = try GraphicsRuntimeDeployment.stage(component: gptk, runtimeRootURL: runtime, prefixURL: prefix, enableVendorExtensions: false)
+        XCTAssertEqual(try String(contentsOf: pe.appendingPathComponent("d3d11.dll"), encoding: .utf8), "gptk-d3d11")
+        XCTAssertEqual(try String(contentsOf: system32.appendingPathComponent("d3d11.dll"), encoding: .utf8), "pristine-d3d11")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pe.appendingPathComponent("nvapi64.dll").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unix.appendingPathComponent("winemetal.so").path))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: unix.appendingPathComponent("d3d11.so").path),
+                       gptk.directoryURL.appendingPathComponent("external/libd3dshared.dylib").resolvingSymlinksInPath().path)
+        _ = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime, prefixURL: prefix, enableVendorExtensions: false)
+        XCTAssertEqual(try String(contentsOf: pe.appendingPathComponent("d3d11.dll"), encoding: .utf8), "dxmt-d3d11.dll")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unix.appendingPathComponent("d3d11.so").path))
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        XCTAssertEqual(try String(contentsOf: pe.appendingPathComponent("d3d11.dll"), encoding: .utf8), "wine-d3d11")
+        XCTAssertEqual(try String(contentsOf: system32.appendingPathComponent("d3d11.dll"), encoding: .utf8), "prefix-d3d11")
+        XCTAssertEqual(try String(contentsOf: pe.appendingPathComponent("nvapi64.dll"), encoding: .utf8), "wine-nvapi64")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: prefix.appendingPathComponent(".miplay-graphics-deployment").path))
+    }
+
+    func testGraphicsDeploymentUsesAppleVendorPairAndDoesNotMutateOnIncompleteInput() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (runtime, prefix, dxmt, gptk) = try makeGraphicsDeploymentFixture(at: root)
+        let output = try GraphicsRuntimeDeployment.stage(component: gptk, runtimeRootURL: runtime, prefixURL: prefix, enableVendorExtensions: true)
+        XCTAssertTrue(output.vendorExtensionsReady)
+        let nvngx = prefix.appendingPathComponent("drive_c/windows/system32/nvngx.dll")
+        XCTAssertEqual(try String(contentsOf: nvngx, encoding: .utf8), "gptk-nvngx-on-metalfx")
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        try FileManager.default.removeItem(at: dxmt.directoryURL.appendingPathComponent("dxgi.dll"))
+        XCTAssertThrowsError(try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime, prefixURL: prefix, enableVendorExtensions: false))
+        XCTAssertEqual(try String(contentsOf: runtime.appendingPathComponent("lib/wine/x86_64-windows/d3d11.dll"), encoding: .utf8), "wine-d3d11")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: prefix.appendingPathComponent(".miplay-graphics-deployment").path))
+    }
+
+    func testGraphicsRecoveryRejectsDifferentRuntimeAndOutsideDestination() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (runtime, prefix, dxmt, _) = try makeGraphicsDeploymentFixture(at: root)
+        _ = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime, prefixURL: prefix, enableVendorExtensions: false)
+        XCTAssertThrowsError(try GraphicsRuntimeDeployment.recover(runtimeRootURL: root.appendingPathComponent("other"), prefixURL: prefix))
+        let journal = prefix.appendingPathComponent(".miplay-graphics-deployment/journal.json")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
+        let original = try Data(contentsOf: journal)
+        object["entries"] = [["area": "windows", "name": "../../outside.dll", "hadOriginal": false]]
+        try JSONSerialization.data(withJSONObject: object).write(to: journal)
+        XCTAssertThrowsError(try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix))
+        try original.write(to: journal)
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+    }
+
+    func testGraphicsEnvironmentSelectsOnlyRequestedBackendAndHelperFiltersInheritance() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, _, dxmt, gptk) = try makeGraphicsDeploymentFixture(at: root)
+        let pollution = ["D3DM_MAX_FPS": "20", "D3DMETAL_FRAMEWORK_PATH": "/unexpected/framework", "DXMT_CONFIG": "untrusted", "DXVK_CONFIG": "untrusted",
+                         "CX_APPLEGPTK_LIBD3DSHARED_PATH": "/unexpected/lib.dylib", "CX_ACTIVE_GRAPHICS_BACKEND": "stale",
+                         "WINEDLLPATH": "/unexpected", "WINEDLLPATH_PREPEND": "/unexpected"]
+        XCTAssertTrue(pollution.keys.allSatisfy { ProcessManager.filteredChildEnvironment(base: pollution)[$0] == nil })
+        let base = ["WINEDLLOVERRIDES": "winemenubuilder.exe=d", "DXMT_CONFIG": "selected", "MTL_HUD_ENABLED": "1"]
+        let helper = try XCTUnwrap(Bundle.main.url(forResource: "GameLauncher", withExtension: nil))
+        let probe = try await makeLSFGRuntimeEnvironmentProbe(at: root)
+        for component in [gptk, dxmt] {
+            let planned = GraphicsLaunchEnvironment.applying(component: component, vendorExtensions: false, to: base)
+            if component.backend == .gptk {
+                XCTAssertNil(planned["DXMT_CONFIG"])
+                XCTAssertEqual(planned["D3DM_ENABLE_METALFX"], "0")
+            } else {
+                XCTAssertNil(planned["CX_APPLEGPTK_LIBD3DSHARED_PATH"])
+                XCTAssertEqual(planned["DXMT_CONFIG"], "selected")
+            }
+            let relay = try ApplicationLauncher.launchServicesEnvironment(planned)
+            let output = try await ProcessManager().launchAndWait(executablePath: helper.path,
+                arguments: [probe.path] + pollution.keys.sorted(), environment: pollution.merging(relay) { _, value in value }, timeout: 5)
+            for key in pollution.keys {
+                XCTAssertTrue(output.contains("\(key)=\(planned[key] ?? "<unset>")\n"), "\(key): \(output)")
+            }
+        }
     }
 }
