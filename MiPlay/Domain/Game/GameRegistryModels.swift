@@ -2,10 +2,23 @@
 // MiPlay
 
 import Foundation
+import CryptoKit
 
 // Source: Architecture Design -> Domain Model -> Game
 /// Domain values persisted by GameRegistry.
 // MARK: - Domain values
+
+nonisolated public enum LaunchRecoveryKind: String, Codable, Sendable {
+    case directoryAuthorization
+    case gameFiles
+    case wineEnvironment
+    case graphicsComponents
+    case diskSpace
+    case systemCompatibility
+    case pendingUpdate
+    case cleanup
+    case process
+}
 
 public struct Game: Codable, Sendable, Identifiable, Equatable {
     public let id: String
@@ -18,6 +31,7 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
     public var metadataFailure: String?
     /// Last launch diagnostic retained for the UI and support logs.
     public var lastLaunchFailure: String?
+    public var lastLaunchRecoveryKind: LaunchRecoveryKind?
     public var lastLaunchDate: Date?
     public var solutionApplications: [SolutionApplication]
 
@@ -38,6 +52,7 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
         lastMetadata: GameMetadata? = nil,
         metadataFailure: String? = nil,
         lastLaunchFailure: String? = nil,
+        lastLaunchRecoveryKind: LaunchRecoveryKind? = nil,
         lastLaunchDate: Date?,
         solutionApplications: [SolutionApplication]
     ) {
@@ -51,6 +66,7 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
             lastMetadata: lastMetadata,
             metadataFailure: metadataFailure,
             lastLaunchFailure: lastLaunchFailure,
+            lastLaunchRecoveryKind: lastLaunchRecoveryKind,
             lastLaunchDate: lastLaunchDate,
             solutionApplications: solutionApplications
         )
@@ -66,6 +82,7 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
         lastMetadata: GameMetadata? = nil,
         metadataFailure: String? = nil,
         lastLaunchFailure: String? = nil,
+        lastLaunchRecoveryKind: LaunchRecoveryKind? = nil,
         lastLaunchDate: Date?,
         solutionApplications: [SolutionApplication]
     ) {
@@ -78,6 +95,7 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
         self.lastMetadata = lastMetadata
         self.metadataFailure = metadataFailure
         self.lastLaunchFailure = lastLaunchFailure
+        self.lastLaunchRecoveryKind = lastLaunchRecoveryKind
         self.lastLaunchDate = lastLaunchDate
         self.solutionApplications = solutionApplications
     }
@@ -99,6 +117,8 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
         lastMetadata = try container.decodeIfPresent(GameMetadata.self, forKey: .lastMetadata)
         metadataFailure = try container.decodeIfPresent(String.self, forKey: .metadataFailure)
         lastLaunchFailure = try container.decodeIfPresent(String.self, forKey: .lastLaunchFailure)
+        lastLaunchRecoveryKind = try container.decodeIfPresent(String.self, forKey: .lastLaunchRecoveryKind)
+            .flatMap(LaunchRecoveryKind.init(rawValue:))
         lastLaunchDate = try container.decodeIfPresent(Date.self, forKey: .lastLaunchDate)
         solutionApplications = try container.decodeIfPresent([SolutionApplication].self, forKey: .solutionApplications) ?? []
     }
@@ -114,12 +134,18 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
         try container.encodeIfPresent(lastMetadata, forKey: .lastMetadata)
         try container.encodeIfPresent(metadataFailure, forKey: .metadataFailure)
         try container.encodeIfPresent(lastLaunchFailure, forKey: .lastLaunchFailure)
+        try container.encodeIfPresent(lastLaunchRecoveryKind?.rawValue, forKey: .lastLaunchRecoveryKind)
         try container.encodeIfPresent(lastLaunchDate, forKey: .lastLaunchDate)
         try container.encode(solutionApplications, forKey: .solutionApplications)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, type, location, installPath, state, version, lastIntegrity, lastMetadata, metadataFailure, lastLaunchFailure, lastLaunchDate, solutionApplications
+        case id, type, location, installPath, state, version, lastIntegrity, lastMetadata, metadataFailure, lastLaunchFailure, lastLaunchRecoveryKind, lastLaunchDate, solutionApplications
+    }
+
+    nonisolated mutating func clearLaunchFailure() {
+        lastLaunchFailure = nil
+        lastLaunchRecoveryKind = nil
     }
 
     nonisolated public static func == (lhs: Game, rhs: Game) -> Bool { lhs.id == rhs.id }
@@ -153,6 +179,24 @@ public struct GameMetadata: Codable, Sendable, Equatable {
 }
 
 public struct IntegritySummary: Codable, Sendable, Equatable {
+    public let version: String?
+    public let locationDigest: String?
+    public let errors: [String]?
+
+    nonisolated static func digest(_ bookmark: Data?) -> String? {
+        bookmark.map { SHA256.hash(data: $0).lowercaseHexString }
+    }
+
+    nonisolated func isCurrent(for game: Game) -> Bool {
+        version != nil && version == game.version && locationDigest != nil &&
+            locationDigest == Self.digest(game.location?.bookmarkData)
+    }
+
+    nonisolated func repairPaths(for game: Game) -> Set<String> {
+        guard isCurrent(for: game), status == FileIntegrityVerifier.VerificationStatus.failed.rawValue else { return [] }
+        return Set(missingFiles + corruptedFiles)
+    }
+
     public let status: String
     public let checkedAt: Date
     public let totalFiles: Int
@@ -166,8 +210,14 @@ public struct IntegritySummary: Codable, Sendable, Equatable {
         totalFiles: Int,
         verifiedFiles: Int,
         missingFiles: [String],
-        corruptedFiles: [String]
+        corruptedFiles: [String],
+        version: String? = nil,
+        locationDigest: String? = nil,
+        errors: [String]? = nil
     ) {
+        self.version = version
+        self.locationDigest = locationDigest
+        self.errors = errors
         self.status = status
         self.checkedAt = checkedAt
         self.totalFiles = totalFiles

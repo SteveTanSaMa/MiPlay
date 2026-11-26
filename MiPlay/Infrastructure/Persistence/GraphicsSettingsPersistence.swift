@@ -1,12 +1,39 @@
 import Foundation
 
-/// Register before a Picker setter returns. A launch waits only for pending
-/// renderer writes belonging to its own PersistenceStore and game.
+nonisolated public enum GameRenderer: String, Sendable, CaseIterable {
+    case dxmt, gptk
+}
+
+/// Renderer and global Wine preferences captured together for one launch.
+nonisolated public struct GraphicsLaunchSettings: Sendable, Equatable {
+    public let backend: GraphicsBackend
+    public let useDirectX12: Bool
+    public var renderer: GameRenderer { backend == .gptk ? .gptk : .dxmt }
+    public let runtimeVariant: WineRuntimeVariant
+
+    public init(
+        backend: GraphicsBackend = .defaultBackend,
+        useDirectX12: Bool = false,
+        runtimeVariant: WineRuntimeVariant = .stable
+    ) {
+        self.backend = useDirectX12 ? .gptk : backend
+        self.useDirectX12 = useDirectX12
+        self.runtimeVariant = runtimeVariant.isSelectable ? runtimeVariant : .stable
+    }
+
+    init(_ settings: PerGameSettings?, runtimeVariant: WineRuntimeVariant = .stable) {
+        self.init(backend: settings?.graphicsBackend ?? .defaultBackend,
+                  useDirectX12: settings?.useDirectX12 ?? false, runtimeVariant: runtimeVariant)
+    }
+}
+
+/// Register before a renderer preference setter returns so a launch can wait
+/// for pending writes for its own store and game.
 @MainActor
 enum GraphicsSettingsPersistence {
     private struct Key: Hashable {
         let store: ObjectIdentifier
-        let gameID: String
+        let gameID: String?
     }
 
     private struct Pending {
@@ -21,7 +48,7 @@ enum GraphicsSettingsPersistence {
     @discardableResult
     static func enqueue(
         store: PersistenceStore,
-        gameID: String,
+        gameID: String?,
         operation: @escaping @MainActor @Sendable () async -> Void
     ) -> Task<Void, Never> {
         let key = Key(store: ObjectIdentifier(store), gameID: gameID)
@@ -36,16 +63,26 @@ enum GraphicsSettingsPersistence {
         return task
     }
 
-    static func flush(store: PersistenceStore, gameID: String) async {
+    static func flush(store: PersistenceStore, gameID: String?) async {
         let key = Key(store: ObjectIdentifier(store), gameID: gameID)
         while let task = pending[key]?.task { await task.value }
+    }
+
+    static func flushLaunch(store: PersistenceStore, gameID: String) async {
+        let keys = [Key(store: ObjectIdentifier(store), gameID: nil), Key(store: ObjectIdentifier(store), gameID: gameID)]
+        while let task = keys.compactMap({ pending[$0]?.task }).first { await task.value }
     }
 }
 
 extension WineVersionManager {
-    public func graphicsBackend(for gameID: String) async throws -> GraphicsBackend {
-        await GraphicsSettingsPersistence.flush(store: persistenceStore, gameID: gameID)
+    public func graphicsLaunchSettings(for gameID: String) async throws -> GraphicsLaunchSettings {
+        await GraphicsSettingsPersistence.flushLaunch(store: persistenceStore, gameID: gameID)
         try Task.checkCancellation()
-        return try await persistenceStore.readAppData().perGameSettings[gameID]?.graphicsBackend ?? .defaultBackend
+        let data = try await persistenceStore.readAppData()
+        return GraphicsLaunchSettings(data.perGameSettings[gameID], runtimeVariant: data.wineRuntimeVariant)
+    }
+
+    public func graphicsBackend(for gameID: String) async throws -> GraphicsBackend {
+        try await graphicsLaunchSettings(for: gameID).backend
     }
 }

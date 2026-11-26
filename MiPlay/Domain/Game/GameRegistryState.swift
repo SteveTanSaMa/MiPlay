@@ -7,20 +7,41 @@ import Foundation
 extension GameRegistry {
     // MARK: - Business state and facts
 
-    public func transitionGame(id: String, to newState: GameBusinessState, environmentScope: String? = nil) async throws {
-        guard let index = games.firstIndex(where: { $0.id == id }) else { throw RegistrationError.gameNotFound(id) }
-        let old = games[index]
+    @discardableResult
+    public func transitionGame(id: String, to newState: GameBusinessState, environmentScope: String? = nil) async throws -> Game {
+        try await transitionGame(id: id, to: newState, environmentScope: environmentScope, holding: nil)
+    }
+
+    internal func beginGameLaunch(id: String, holding lease: GameInstallationLease) async throws -> Game {
+        try await transitionGame(id: id, to: .launching, environmentScope: "perGame", holding: lease)
+    }
+
+    private func transitionGame(id: String, to newState: GameBusinessState,
+                                environmentScope: String?, holding lease: GameInstallationLease?) async throws -> Game {
         if newState == .launching || newState == .running {
             let pending = await pendingRecoveryRecords(gameID: id)
             if let recovery = pending.first {
                 throw RegistrationError.recoveryRequired(
-                    "游戏存在未完成恢复事实: \(recovery.detail)"
+                    L10n.text("游戏存在未完成恢复事实: %@", String(describing: recovery.detail))
                 )
             }
+        }
+        guard let index = games.firstIndex(where: { $0.id == id }) else { throw RegistrationError.gameNotFound(id) }
+        let old = games[index]
+        if newState == .launching || newState == .running {
             guard let location = old.location,
                   location.bookmarkData != nil,
                   location.resolutionState == .resolvable || location.resolutionState == .stale else {
-                throw RegistrationError.permissionRequired("游戏目录授权尚未确认")
+                throw RegistrationError.permissionRequired(L10n.text("游戏目录授权尚未确认"))
+            }
+            if let lease {
+                let access: SecurityScopedAccess
+                do { access = try fileSystemRepository.acquireSecurityScopedAccess(location) }
+                catch { throw RegistrationError.permissionRequired(error.localizedDescription) }
+                defer { access.stop() }
+                guard lease.matches(access.url) else {
+                    throw RegistrationError.permissionRequired(L10n.text("游戏目录授权尚未确认"))
+                }
             }
         }
         let result = try stateMachine.transition(from: old.state, to: newState)
@@ -40,6 +61,22 @@ extension GameRegistry {
         }
         catch { games[index] = old; throw error }
         emit(games[index])
+        return old
+    }
+
+    internal func beginInstallingUpdate(id: String, holding lease: GameInstallationLease) async throws {
+        guard let game = games.first(where: { $0.id == id }), let location = game.location else {
+            throw RegistrationError.gameNotFound(id)
+        }
+        guard location.scope == .readWrite else {
+            throw RegistrationError.permissionRequired(L10n.text("游戏目录没有写入授权"))
+        }
+        let access = try fileSystemRepository.acquireSecurityScopedAccess(location)
+        defer { access.stop() }
+        guard lease.matches(access.url) else {
+            throw RegistrationError.permissionRequired(L10n.text("确认后的游戏目录已变化，请重新确认国服客户端"))
+        }
+        if game.state != .gameUpdating { try await transitionGame(id: id, to: .gameUpdating) }
     }
 
     public func updateLastLaunchDate(id: String, date: Date) async throws {
@@ -59,19 +96,20 @@ extension GameRegistry {
         let nextState = try stateMachine.transition(from: old.state, to: .running)
         games[index].state = nextState
         games[index].lastLaunchDate = date
-        games[index].lastLaunchFailure = nil
+        games[index].clearLaunchFailure()
         do { try await persistLibrary() }
         catch { games[index] = old; throw error }
         emit(games[index])
     }
 
     /// Retains a bounded, user-readable launch diagnostic.
-    public func recordLaunchFailure(id: String, detail: String) async throws {
+    public func recordLaunchFailure(id: String, detail: String, recoveryKind: LaunchRecoveryKind? = nil) async throws {
         guard let index = games.firstIndex(where: { $0.id == id }) else {
             throw RegistrationError.gameNotFound(id)
         }
         let old = games[index]
         games[index].lastLaunchFailure = detail
+        games[index].lastLaunchRecoveryKind = recoveryKind
         do {
             try await persistLibrary()
         } catch {
@@ -81,10 +119,71 @@ extension GameRegistry {
         emit(games[index])
     }
 
+    /// Complete an abandoned launch only after the caller has confirmed that
+    /// the session's processes and temporary changes have been cleaned up.
+    internal func finishAbortedLaunch(startingFrom original: Game, enteredLaunching: Bool,
+                                      detail: String? = nil, recoveryKind: LaunchRecoveryKind? = nil) async throws {
+        guard let index = games.firstIndex(where: { $0.id == original.id }) else {
+            throw RegistrationError.gameNotFound(original.id)
+        }
+        let old = games[index]
+        guard Self.sameLaunchInstallation(old, original) else {
+            if enteredLaunching, old.state == .launching {
+                throw RegistrationError.recoveryRequired(L10n.text("游戏状态已变化，请重新选择操作。"))
+            }
+            return
+        }
+        if enteredLaunching, old.state == .launching {
+            let target = Self.abortedLaunchTarget(current: old, original: original)
+            games[index].state = try stateMachine.transition(from: old.state, to: target)
+        }
+        if let detail, old.state != .running, old.state != .gameUpdating {
+            games[index].lastLaunchFailure = detail
+            games[index].lastLaunchRecoveryKind = recoveryKind
+        } else if old.state == games[index].state {
+            return
+        }
+        do { try await persistLibrary() }
+        catch { games[index] = old; throw error }
+        emit(games[index])
+    }
+
+    internal nonisolated static func abortedLaunchTarget(current: Game, original: Game) -> GameBusinessState {
+        guard sameLaunchInstallation(current, original) else { return .installed }
+        if original.state == .updateAvailable, !keepsKnownUpdate(current, startingFrom: original) { return .installed }
+        return original.state
+    }
+
+    internal nonisolated static func keepsKnownUpdate(_ game: Game, startingFrom original: Game?) -> Bool {
+        guard let original, original.state == .updateAvailable,
+              sameLaunchInstallation(game, original), game.version == original.version,
+              game.metadataFailure == original.metadataFailure else { return false }
+        if game.lastMetadata == original.lastMetadata { return true }
+        guard let metadata = game.lastMetadata, metadata.outcome == .updateAvailable,
+              metadata.locationRevision == game.location?.bookmarkVersion,
+              metadata.localEvidence.gameVersion == game.version else { return false }
+        return metadata.conflictDetails.isEmpty
+    }
+
+    internal nonisolated static func sameLaunchInstallation(_ current: Game, _ original: Game) -> Bool {
+        guard current.id == original.id else { return false }
+        switch (current.location, original.location) {
+        case (nil, nil): return true
+        case (let current?, let original?):
+            guard current.gameID == original.gameID else { return false }
+            if let bookmark = current.bookmarkData, bookmark == original.bookmarkData { return true }
+            // A stale bookmark can be renewed during launch. Its registered
+            // path remains usable as the identity of the registration.
+            return current.lastKnownPath != nil && current.lastKnownPath == original.lastKnownPath
+        default: return false
+        }
+    }
+
     public func updateGameVersion(id: String, version: String) async throws {
         guard let index = games.firstIndex(where: { $0.id == id }) else { throw RegistrationError.gameNotFound(id) }
         let old = games[index]
         games[index].version = version
+        if old.version != version { games[index].clearLaunchFailure() }
         do { try await persistLibrary() }
         catch { games[index] = old; throw error }
         emit(games[index])
@@ -101,7 +200,7 @@ extension GameRegistry {
         }
         guard result.outcome == .current || result.outcome == .updateAvailable,
               let currentVersion = result.currentVersion else {
-            throw RegistrationError.recoveryRequired("版本证据冲突不能提交为可信状态")
+            throw RegistrationError.recoveryRequired(L10n.text("版本证据冲突不能提交为可信状态"))
         }
         let old = games[index]
         let metadata = GameMetadata(
@@ -114,6 +213,7 @@ extension GameRegistry {
         games[index].lastMetadata = metadata
         games[index].metadataFailure = nil
         games[index].version = currentVersion
+        if let previousVersion = old.version, previousVersion != currentVersion { games[index].clearLaunchFailure() }
         if result.updateAvailable,
            games[index].state == .installed || games[index].state == .launchFailed {
             games[index].state = try stateMachine.transition(from: games[index].state, to: .updateAvailable)
@@ -156,17 +256,23 @@ extension GameRegistry {
 
     /// Archives a real integrity result. Unsupported and failed results are facts,
     /// but neither is allowed to promote the Game to a ready state.
-    public func updateIntegrity(id: String, result: FileIntegrityVerifier.VerificationResult) async throws {
+    public func updateIntegrity(id: String, result: FileIntegrityVerifier.VerificationResult,
+                                version: String?, location: GameLocation) async throws {
         guard let index = games.firstIndex(where: { $0.id == id }) else { throw RegistrationError.gameNotFound(id) }
         let old = games[index]
+        guard old.version == version, old.location?.bookmarkData == location.bookmarkData else {
+            throw RegistrationError.invalidPath(L10n.text("游戏版本或目录已变化，请重新校验"))
+        }
         games[index].lastIntegrity = IntegritySummary(
             status: result.status.rawValue,
             checkedAt: Date(),
             totalFiles: result.totalFiles,
             verifiedFiles: result.verifiedFiles,
             missingFiles: result.missingFiles,
-            corruptedFiles: result.corruptedFiles
+            corruptedFiles: result.corruptedFiles, version: version, locationDigest: IntegritySummary.digest(location.bookmarkData),
+            errors: result.errors
         )
+        if result.passed, old.lastLaunchRecoveryKind == .gameFiles { games[index].clearLaunchFailure() }
         do { try await persistLibrary() }
         catch { games[index] = old; throw error }
         emit(games[index])
@@ -284,7 +390,7 @@ extension GameRegistry {
                             kind: "bookmarkRefresh",
                             gameID: id,
                             phase: "accessDenied",
-                            detail: "游戏目录授权不可用且状态无法持久化: \(error.localizedDescription)"
+                            detail: L10n.text("游戏目录授权不可用且状态无法持久化: %@", String(describing: error.localizedDescription))
                         ))
                     } catch {
                         await logWriter.error("授权失效恢复事实无法保存: \(error.localizedDescription)", module: "GameRegistry")
@@ -319,10 +425,10 @@ extension GameRegistry {
 
         public var description: String {
             switch self {
-            case .valid: return "路径有效"
-            case .pathNotAccessible(let path): return "路径不可访问: \(path)"
-            case .executableNotFound(let path): return "未找到游戏可执行文件: \(path)"
-            case .gameFilesMissing(let detail): return "游戏文件缺失: \(detail)"
+            case .valid: return L10n.text("路径有效")
+            case .pathNotAccessible(let path): return L10n.text("路径不可访问: %@", String(describing: path))
+            case .executableNotFound(let path): return L10n.text("未找到游戏可执行文件: %@", String(describing: path))
+            case .gameFilesMissing(let detail): return L10n.text("游戏文件缺失: %@", String(describing: detail))
             }
         }
     }

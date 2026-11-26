@@ -31,7 +31,6 @@ nonisolated public struct BuiltInGameDefinition: Sendable {
     public let displayName: String
     public let englishName: String
     public let settingsSidebarTitle: String
-    public let symbolName: String
     public let mainlandGameID: String
     public let mainlandBiz: String
     /// Some mainland games do not have an international launcher entry.
@@ -60,7 +59,7 @@ public enum GameType: String, Codable, CaseIterable, Sendable {
         switch self {
         case .genshinImpact:
             return BuiltInGameDefinition(
-                displayName: "原神", englishName: "Genshin Impact", settingsSidebarTitle: "原神", symbolName: "wind",
+                displayName: "原神", englishName: "Genshin Impact", settingsSidebarTitle: "原神",
                 mainlandGameID: "1Z8W5NHUQb", mainlandBiz: "hk4e_cn", globalBiz: "hk4e_global", requiresMainlandIdentityConfirmation: false,
                 contentCapabilities: .init(sophonInstall: true, sophonUpdate: true, sophonPredownload: true),
                 officialDownloadURL: URL(string: "https://sg-hk4e-api.hoyoverse.com/common/download"),
@@ -71,7 +70,7 @@ public enum GameType: String, Codable, CaseIterable, Sendable {
             )
         case .honkaiStarRail:
             return BuiltInGameDefinition(
-                displayName: "崩坏：星穹铁道", englishName: "Honkai: Star Rail", settingsSidebarTitle: "星穹铁道", symbolName: "star",
+                displayName: "崩坏：星穹铁道", englishName: "Honkai: Star Rail", settingsSidebarTitle: "星穹铁道",
                 mainlandGameID: "64kMb5iAWu", mainlandBiz: "hkrpg_cn", globalBiz: "hkrpg_global", requiresMainlandIdentityConfirmation: true,
                 contentCapabilities: .init(sophonInstall: true, sophonUpdate: true, sophonPredownload: true),
                 officialDownloadURL: URL(string: "https://sg-hkrpg-api.hoyoverse.com/common/download"),
@@ -81,7 +80,7 @@ public enum GameType: String, Codable, CaseIterable, Sendable {
             )
         case .zenlessZoneZero:
             return BuiltInGameDefinition(
-                displayName: "绝区零", englishName: "Zenless Zone Zero", settingsSidebarTitle: "绝区零", symbolName: "bolt.fill",
+                displayName: "绝区零", englishName: "Zenless Zone Zero", settingsSidebarTitle: "绝区零",
                 mainlandGameID: "x6znKlJ0xK", mainlandBiz: "nap_cn", globalBiz: "nap_global", requiresMainlandIdentityConfirmation: false,
                 contentCapabilities: .init(sophonInstall: true, sophonUpdate: true, sophonPredownload: true),
                 officialDownloadURL: URL(string: "https://sg-nap-api.hoyoverse.com/common/download"),
@@ -93,7 +92,7 @@ public enum GameType: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    nonisolated public var displayName: String { definition.displayName }
+    nonisolated public var displayName: String { L10n.text(definition.displayName) }
     nonisolated public var englishName: String { definition.englishName }
 
     /// 官方下载页面 URL
@@ -218,9 +217,9 @@ public enum SolutionRiskLevel: String, Codable, Sendable, CaseIterable {
 
     public var displayName: String {
         switch self {
-        case .low: return "低风险"
-        case .medium: return "中风险"
-        case .high: return "高风险"
+        case .low: return L10n.text("低风险")
+        case .medium: return L10n.text("中风险")
+        case .high: return L10n.text("高风险")
         }
     }
 }
@@ -228,22 +227,19 @@ public enum SolutionRiskLevel: String, Codable, Sendable, CaseIterable {
 /// 性能选项类型
 public enum PerformanceOptionType: String, Codable, Sendable, CaseIterable {
     case metalHUD = "MetalHUD"
-    case fpsUnlock = "FpsUnlock"
     case metalFXUpscale = "MetalFXUpscale"
 
     public var displayName: String {
         switch self {
         case .metalHUD: return "Metal HUD"
-        case .fpsUnlock: return "解锁帧率"
-        case .metalFXUpscale: return "MetalFX 空间缩放"
+        case .metalFXUpscale: return L10n.text("MetalFX 空间缩放")
         }
     }
 
     public var description: String {
         switch self {
-        case .metalHUD: return "在画面上显示帧率（纯 FPS、最小缩放）"
-        case .fpsUnlock: return "解除帧率上限（等待解锁工具接入后生效）"
-        case .metalFXUpscale: return "以较低分辨率渲染并由 MetalFX 放大"
+        case .metalHUD: return L10n.text("在画面上显示帧率（纯 FPS、最小缩放）")
+        case .metalFXUpscale: return L10n.text("以较低分辨率渲染并由 MetalFX 放大")
         }
     }
 }

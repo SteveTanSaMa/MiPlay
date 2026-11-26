@@ -45,21 +45,21 @@ public actor NetworkDownloadProvider {
         public var errorDescription: String? {
             switch self {
             case .networkUnavailable:
-                return "网络不可用"
+                return L10n.text("网络不可用")
             case .serviceUnavailable(let detail):
-                return "服务不可用: \(detail)"
+                return L10n.text("服务不可用: %@", String(describing: detail))
             case .downloadInterrupted(let detail):
-                return "下载中断: \(detail)"
+                return L10n.text("下载中断: %@", String(describing: detail))
             case .diskSpaceInsufficient(let detail):
-                return "磁盘空间不足: \(detail)"
+                return L10n.text("磁盘空间不足: %@", String(describing: detail))
             case .integrityMismatch(let detail):
-                return "文件完整性不匹配: \(detail)"
+                return L10n.text("文件完整性不匹配: %@", String(describing: detail))
             case .invalidURL(let url):
-                return "无效URL: \(url)"
+                return L10n.text("无效URL: %@", String(describing: url))
             case .httpError(let code, let msg):
-                return "HTTP错误 \(code): \(msg)"
+                return L10n.text("HTTP错误 %@: %@", String(describing: code), String(describing: msg))
             case .cancelled:
-                return "下载已取消"
+                return L10n.text("下载已取消")
             }
         }
     }
@@ -87,21 +87,21 @@ public actor NetworkDownloadProvider {
             case .http(let statusCode, let message):
                 return "HTTP \(statusCode): \(message)"
             case .cancelled:
-                return "下载已取消"
+                return L10n.text("下载已取消")
             case .transport(let detail):
-                return "下载中断: \(detail)"
+                return L10n.text("下载中断: %@", String(describing: detail))
             case .missingHTTPResponse:
-                return "下载失败: 未收到 HTTP 响应"
+                return L10n.text("下载失败: 未收到 HTTP 响应")
             case .nonHTTPResponse:
-                return "下载失败: 响应不是 HTTP"
+                return L10n.text("下载失败: 响应不是 HTTP")
             case .temporaryFileMissing:
-                return "下载失败: 未收到临时文件"
+                return L10n.text("下载失败: 未收到临时文件")
             case .diskSpaceInsufficient(let detail):
-                return "下载失败: 磁盘空间不足，\(detail)"
+                return L10n.text("下载失败: 磁盘空间不足，%@", String(describing: detail))
             case .integrityMismatch(let detail):
-                return "下载文件完整性校验失败: \(detail)"
+                return L10n.text("下载文件完整性校验失败: %@", String(describing: detail))
             case .fileOperation(let detail):
-                return "下载文件处理失败: \(detail)"
+                return L10n.text("下载文件处理失败: %@", String(describing: detail))
             }
         }
 
@@ -216,7 +216,7 @@ public actor NetworkDownloadProvider {
                         bytesReceived: 0,
                         totalBytes: 0,
                         speed: 0,
-                        error: response == nil ? failure.localizedDescription : "下载失败: 未收到 HTTP 响应",
+                        error: response == nil ? failure.localizedDescription : L10n.text("下载失败: 未收到 HTTP 响应"),
                         failure: failure
                     ))
                     continuation.finish()
@@ -229,7 +229,7 @@ public actor NetworkDownloadProvider {
                         bytesReceived: 0,
                         totalBytes: 0,
                         speed: 0,
-                        error: response == nil ? failure.localizedDescription : "下载失败: 未收到 HTTP 响应",
+                        error: response == nil ? failure.localizedDescription : L10n.text("下载失败: 未收到 HTTP 响应"),
                         failure: failure
                     ))
                     continuation.finish()
@@ -406,7 +406,7 @@ public actor NetworkDownloadProvider {
         let (data, response) = try await session.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
-            throw NetworkError.serviceUnavailable("无效的响应")
+            throw NetworkError.serviceUnavailable(L10n.text("无效的响应"))
         }
 
         guard (200...299).contains(httpResponse.statusCode) else {
@@ -428,7 +428,7 @@ public actor NetworkDownloadProvider {
         do {
             return try decoder.decode(type, from: data)
         } catch {
-            throw NetworkError.serviceUnavailable("响应解码失败: \(error.localizedDescription)")
+            throw NetworkError.serviceUnavailable(L10n.text("响应解码失败: %@", String(describing: error.localizedDescription)))
         }
     }
 
@@ -446,7 +446,7 @@ public actor NetworkDownloadProvider {
         let (data, response) = try await session.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
-            throw NetworkError.serviceUnavailable("无效的响应")
+            throw NetworkError.serviceUnavailable(L10n.text("无效的响应"))
         }
 
         guard (200...299).contains(httpResponse.statusCode) else {

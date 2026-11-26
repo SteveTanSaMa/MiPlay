@@ -4,6 +4,7 @@ import Observation
 import CryptoKit
 import Darwin
 import AppKit
+import Combine
 @testable import MiPlay
 
 private final class SophonResumeProgressEvidence: @unchecked Sendable {
@@ -68,7 +69,7 @@ private actor SophonIncrementalProgressProbe {
             }
         }
         peakTemporaryBytes = max(peakTemporaryBytes, bytes)
-        guard progress.message.hasPrefix("已安装 ") else { return false }
+        guard matchesLocalizedProgress(progress.message, key: "已安装 %@/%@ 个文件") else { return false }
         installedPaths = targets.keys.sorted().filter { (try? Data(contentsOf: root.appendingPathComponent($0))) == targets[$0] }
         if pauseAfterFirstFile, !cancelled, !installedPaths.isEmpty, installedPaths.count < targets.count {
             cancelled = true
@@ -181,9 +182,9 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
                 for await update in progressStream where update.taskId == taskID {
                     guard let download = update.download else { continue }
                     let phase = update.phase
-                    if phase.contains("预下载差分资源") {
+                    if matchesLocalizedProgress(phase, key: "正在预下载差分资源（阶段进度，%@/%@ 组）") {
                         stageMaxBytes["patch"] = max(stageMaxBytes["patch"] ?? 0, download.bytesReceived)
-                    } else if phase.contains("预下载完整资源") || phase.contains("预下载游戏资源") {
+                    } else if phase == L10n.text("正在预下载完整资源（阶段进度）") || phase == L10n.text("正在预下载游戏资源") {
                         stageMaxBytes["full"] = max(stageMaxBytes["full"] ?? 0, download.bytesReceived)
                         // Avoid an unexpected tens-of-GB FULL fallback. This
                         // is detected from scheduler progress, so a first
@@ -193,7 +194,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
                             NSLog("LIVE_PREDOWNLOAD cancelling oversized FULL phase total=%lld", download.totalBytes)
                             try? await fixture.scheduler.cancel(taskId: taskID)
                         }
-                    } else if phase.contains("预下载缓存已就绪") {
+                    } else if phase == L10n.text("预下载缓存已就绪，正式更新时将校验资源") {
                         finalResourceBytes = download.bytesReceived
                     }
                 }
@@ -243,6 +244,76 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             if attempt < 3 { try await Task.sleep(for: .seconds(5 * attempt)) }
         }
         XCTFail("真实预下载未完成：\(lastFailure)")
+    }
+
+    /// Live writes are opt-in and restricted to numeric .blk files that are
+    /// actually missing from the located installation. Never remove a file
+    /// to manufacture a test case. Does not load or modify the user's task store.
+    func testLiveZZZRepairMissingBlocksOnly() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["MIPLAY_LIVE_ZZZ_BLK_REPAIR"] == "1", let expectedVersion = env["MIPLAY_REPAIR_VERSION"],
+              !expectedVersion.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_MIPLAY_LIVE_ZZZ_BLK_REPAIR=1 and TEST_RUNNER_MIPLAY_REPAIR_VERSION to opt in")
+        }
+        let registry = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/MiPlay/AppData.json")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let data = try decoder.decode(AppData.self, from: Data(contentsOf: registry))
+        let game = try XCTUnwrap(data.games.first { $0.type == .zenlessZoneZero })
+        let location = try XCTUnwrap(game.location)
+        guard game.version == expectedVersion, location.scope == .readWrite,
+              [.installed, .launchFailed].contains(game.state),
+              !data.taskHistory.contains(where: { $0.gameID == game.id && ["pending", "running"].contains($0.status) }) else {
+            return XCTFail("Live repair requires the expected installed version, write authorization and an idle game")
+        }
+        let access = try GameFileSystemRepository().acquireSecurityScopedAccess(location)
+        defer { access.stop() }
+        let root = access.url.resolvingSymlinksInPath()
+        let manifest = root.appendingPathComponent("pkg_version")
+        let config = root.appendingPathComponent("config.ini")
+        let originalManifest = try Data(contentsOf: manifest)
+        let originalConfig = try Data(contentsOf: config)
+        let prefix = "ZenlessZoneZero_Data/StreamingAssets/Blocks/"
+        let entries = try VersionChecker.parsePkgVersion(originalManifest).filter { entry in
+            guard entry.remoteName.hasPrefix(prefix) else { return false }
+            let name = entry.remoteName.dropFirst(prefix.count)
+            return name.hasSuffix(".blk") && name.count > 4 && name.dropLast(4).utf8.allSatisfy { (48...57).contains($0) }
+        }
+        struct Existing: Equatable {
+            let inode: ino_t, size: off_t, seconds: Int, nanos: Int
+        }
+        func existing(_ path: String) throws -> Existing? {
+            var value = stat()
+            guard lstat(root.appendingPathComponent(path).path, &value) == 0 else {
+                if errno == ENOENT { return nil }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return Existing(inode: value.st_ino, size: value.st_size, seconds: value.st_ctimespec.tv_sec,
+                            nanos: value.st_ctimespec.tv_nsec)
+        }
+        var previous: [String: Existing] = [:], missing: [String: VersionChecker.PkgVersionEntry] = [:]
+        for entry in entries {
+            if let stamp = try existing(entry.remoteName) { previous[entry.remoteName] = stamp }
+            else { missing[entry.remoteName] = entry }
+        }
+        guard !missing.isEmpty else { throw XCTSkip("All declared block files are present; no live repair needed") }
+        let total = missing.values.reduce(Int64(0)) { $0 + $1.fileSize }
+        guard missing.count <= 64, total <= 256 * 1024 * 1024 else { return XCTFail("Exceeded live spot-test scope") }
+        NSLog("LIVE_ZZZ_REPAIR start version=%@ targets=%ld uncompressed=%lld", expectedVersion, missing.count, total)
+        let result = try await SophonInstaller().repair(game: .zenlessZoneZero, destination: root,
+                                                        expectedVersion: expectedVersion, paths: Set(missing.keys))
+        XCTAssertEqual(Set(result.repairedFiles), Set(missing.keys))
+        for (name, entry) in missing {
+            let reader = try StreamingFileHasher<Insecure.MD5>(path: root.appendingPathComponent(name).path)
+            let evidence = try reader.hash()
+            XCTAssertEqual(evidence.bytes, UInt64(entry.fileSize), name)
+            XCTAssertEqual(evidence.digest, entry.md5.lowercased(), name)
+        }
+        for (name, stamp) in previous { XCTAssertEqual(try existing(name), stamp, name) }
+        XCTAssertEqual(try Data(contentsOf: manifest), originalManifest)
+        XCTAssertEqual(try Data(contentsOf: config), originalConfig)
+        NSLog("LIVE_ZZZ_REPAIR result files=%ld payloadBytes=%lld verifiedBytes=%lld untouchedBlocks=%ld",
+              result.repairedFiles.count, result.downloadedBytes, total, previous.count)
     }
 
     /// Opt-in acceptance of the installed game against the current official
@@ -449,7 +520,41 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         catch {}
     }
 
-    func testSophonPreDownloadDoesNotChangeGameAndIsReusedByFormalUpdate() async throws {
+    func testSophonPredownloadRequiresAnOfferedDeltaForTheInstalledVersion() async throws {
+        let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: destination) }
+        _ = try seedSophonMainlandInstallation(at: destination)
+        let requests = destination.appendingPathComponent("requests")
+        try Data().write(to: requests)
+        let unsupportedSession = try makeSophonInstallerSession(files: ["YuanShen.exe": Data("new".utf8)],
+            requests: requests, branchVersion: "1.0.0", preDownloadVersion: "9.9.0")
+        defer { unsupportedSession.invalidateAndCancel() }
+        let unsupported = SophonMetadataClient(session: unsupportedSession)
+        let unsupportedVersion = try await unsupported.fetchPreDownloadVersion(for: .genshinImpact, from: "1.0.0")
+        XCTAssertNil(unsupportedVersion)
+        do {
+            _ = try await SophonInstaller(session: unsupportedSession).preDownload(
+                game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") { _ in }
+            XCTFail("No direct prerelease patch should fail instead of downloading a FULL build")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("官方未提供此版本的直接差分"))
+        }
+        let rawRequests = try String(contentsOf: requests, encoding: .utf8)
+        XCTAssertFalse(rawRequests.contains("GET chunk-"))
+        XCTAssertFalse(rawRequests.contains("GET fixture-manifest"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent(SophonInstaller.resumeDirectoryName).path))
+
+        let supportedSession = try makeSophonInstallerSession(files: [:], deletions: ["removed.bin": Data("old".utf8)],
+            branchVersion: "1.0.0", preDownloadVersion: "9.9.0")
+        defer { supportedSession.invalidateAndCancel() }
+        let supported = SophonMetadataClient(session: supportedSession)
+        let supportedVersion = try await supported.fetchPreDownloadVersion(for: .genshinImpact, from: "1.0.0")
+        let newerVersion = try await supported.fetchPreDownloadVersion(for: .genshinImpact, from: "9.9.0")
+        XCTAssertEqual(supportedVersion, "9.9.0")
+        XCTAssertNil(newerVersion)
+    }
+
+    func testSophonReleasedDownloadDoesNotChangeGameAndIsReusedByFormalUpdate() async throws {
         let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: destination) }
         let oldConfig = try seedSophonMainlandInstallation(at: destination)
@@ -457,8 +562,8 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         defer { try? FileManager.default.removeItem(at: requests) }
         try Data().write(to: requests)
         let files = ["YuanShen.exe": Data("updated game executable".utf8), "resource.bin": Data("future release data".utf8)]
-        let pre = SophonInstaller(session: try makeSophonInstallerSession(files: files, requests: requests, branchVersion: "1.0.0", chunkSize: 8, preDownloadVersion: "9.9.0"))
-        let result = try await pre.preDownload(game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") { _ in }
+        let pre = SophonInstaller(session: try makeSophonInstallerSession(files: files, requests: requests, chunkSize: 8))
+        let result = try await pre.downloadUpdate(game: .genshinImpact, destination: destination) { _ in }
         XCTAssertEqual(result.version, "9.9.0")
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("YuanShen.exe"), encoding: .utf8), "original executable")
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("config.ini"), encoding: .utf8), oldConfig)
@@ -472,7 +577,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         _ = try await update.run(game: .genshinImpact, destination: destination, mode: .update) { _ in }
         try await update.finalizeCommittedUpdate(destination: destination, game: .genshinImpact)
         let updateRequests = try String(contentsOf: requests, encoding: .utf8)
-        XCTAssertFalse(updateRequests.contains("chunk-"), "The released build must reuse verified pre-download chunks")
+        XCTAssertFalse(updateRequests.contains("chunk-"), "Commit must reuse verified released download chunks")
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("YuanShen.exe")), files["YuanShen.exe"])
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("resource.bin")), files["resource.bin"])
     }
@@ -485,10 +590,10 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
             _ = try seedSophonMainlandInstallation(at: destination)
             let files = ["YuanShen.exe": Data("updated executable".utf8), "resource.bin": Data("release data".utf8)]
-            let preSession = try makeSophonInstallerSession(files: files, branchVersion: "1.0.0", preDownloadVersion: "9.9.0")
+            let preSession = try makeSophonInstallerSession(files: files)
             defer { preSession.invalidateAndCancel() }
             let pre = SophonInstaller(session: preSession)
-            _ = try await pre.preDownload(game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") { _ in }
+            _ = try await pre.downloadUpdate(game: .genshinImpact, destination: destination) { _ in }
             let cacheDestination = try await pre.canonicalDestination(destination)
             let cacheRoot = destination.appendingPathComponent(SophonInstaller.resumeDirectoryName)
             let contexts = cacheRoot.appendingPathComponent("contexts")
@@ -560,6 +665,32 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         }
     }
 
+    func testSophonInitialCheckpointSurvivesInterruptionAndKeepsLegacyRecords() throws {
+        let destination = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: destination) }
+        let cache = try SophonResumeCache.open(destination: destination, game: .honkaiStarRail,
+                                               identity: "test", filePaths: ["file"])
+        let location = try cache.locations(for: "file")
+        XCTAssertEqual(location.checkpoint.pathExtension, "resume")
+        _ = try cache.checkpoint(at: location.checkpoint, key: location.key, count: 3, dataExists: false)
+        XCTAssertEqual(try Data(contentsOf: location.checkpoint), Data())
+        var recovered = try cache.checkpoint(at: location.checkpoint, key: location.key, count: 3, dataExists: false)
+        XCTAssertFalse(recovered.contains(1))
+        recovered.set(1, true)
+        try cache.save(recovered, to: location.checkpoint)
+        let legacy = location.checkpoint.deletingPathExtension().appendingPathExtension("json")
+        try FileManager.default.moveItem(at: location.checkpoint, to: legacy)
+        XCTAssertEqual(try cache.locations(for: "file").checkpoint, legacy)
+        XCTAssertTrue(try cache.checkpoint(at: legacy, key: location.key, count: 3, dataExists: true).contains(1))
+        try Data().write(to: legacy)
+        XCTAssertThrowsError(try cache.checkpoint(at: legacy, key: location.key, count: 3, dataExists: true))
+        try Data("external".utf8).write(to: location.checkpoint)
+        XCTAssertThrowsError(try cache.locations(for: "file"))
+        XCTAssertThrowsError(try cache.cleanup(ownedKeys: [location.key]))
+        XCTAssertEqual(try Data(contentsOf: location.checkpoint), Data("external".utf8))
+        XCTAssertEqual(try Data(contentsOf: legacy), Data())
+    }
+
     func testSophonResumeContextUpgradesLegacyIdentityWithoutInvalidatingDownloads() throws {
         let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: destination) }
@@ -606,7 +737,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         }
     }
 
-    func testSophonPreDownloadSkipsHashWhenSizeDiffersAndReportsScanProgress() async throws {
+    func testSophonReleasedDownloadSkipsHashWhenSizeDiffersAndReportsScanProgress() async throws {
         let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: destination) }
         _ = try seedSophonMainlandInstallation(at: destination)
@@ -622,14 +753,14 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
                      "old-resource.bin": Data("new larger resource".utf8)]
         let recorder = SophonScanProgressEvidence()
         let installer = SophonInstaller(session: try makeSophonInstallerSession(
-            files: files, branchVersion: "1.0.0", preDownloadVersion: "9.9.0"
+            files: files
         ), preDownloadAvailableBytes: { _ in UInt64.max })
-        _ = try await installer.preDownload(game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") {
+        _ = try await installer.downloadUpdate(game: .genshinImpact, destination: destination) {
             recorder.record($0)
         }
-        let scan = recorder.values.filter { $0.message.contains("正在检查已有游戏文件") }
-        XCTAssertEqual(scan.first?.message, "正在检查已有游戏文件（0/3）")
-        XCTAssertEqual(scan.last?.message, "正在检查已有游戏文件（3/3）")
+        let scan = recorder.values.filter { matchesLocalizedProgress($0.message, key: "正在检查已有游戏文件（%@/%@）") }
+        XCTAssertEqual(scan.first?.message, L10n.text("正在检查已有游戏文件（%@/%@）", "0", "3"))
+        XCTAssertEqual(scan.last?.message, L10n.text("正在检查已有游戏文件（%@/%@）", "3", "3"))
         XCTAssertTrue(scan.allSatisfy { $0.fractionCompleted == nil && $0.bytesCompleted == 0 && $0.bytesTotal == nil },
                       "扫描进度不能伪装成下载百分比或字节数")
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: oldResource.path)
@@ -638,24 +769,22 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertEqual(try Data(contentsOf: cached), files["old-resource.bin"])
     }
 
-    func testSophonPreDownloadCancellationResumesVerifiedChunks() async throws {
+    func testSophonReleasedDownloadCancellationResumesVerifiedChunks() async throws {
         let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: destination) }
         let originalConfig = try seedSophonMainlandInstallation(at: destination)
         let paused = ObservationFlag()
         let first = SophonInstaller(session: try makeSophonInstallerSession(
-            files: sophonResumeFiles, branchVersion: "1.0.0", chunkSize: 8,
-            pauseAfterChunk: 4, pauseSignal: paused, preDownloadVersion: "9.9.0"
+            files: sophonResumeFiles, chunkSize: 8,
+            pauseAfterChunk: 4, pauseSignal: paused
         ))
         let operation = Task {
-            try await first.preDownload(game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") { _ in }
+            try await first.downloadUpdate(game: .genshinImpact, destination: destination) { _ in }
         }
         defer { operation.cancel() }
-        let deadline = Date().addingTimeInterval(5)
-        while !paused.isSet && Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertTrue(paused.isSet)
+        try await waitForPartialSophonDownload(at: destination, delayedRequest: paused)
         operation.cancel()
-        do { _ = try await operation.value; XCTFail("Expected interrupted pre-download") }
+        do { _ = try await operation.value; XCTFail("Expected interrupted download") }
         catch { XCTAssertTrue(error is CancellationError, "\(error)") }
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("YuanShen.exe"), encoding: .utf8), "original executable")
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("config.ini"), encoding: .utf8), originalConfig)
@@ -665,15 +794,15 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         defer { try? FileManager.default.removeItem(at: requests) }
         try Data().write(to: requests)
         let retry = SophonInstaller(session: try makeSophonInstallerSession(
-            files: sophonResumeFiles, requests: requests, branchVersion: "1.0.0", chunkSize: 8, preDownloadVersion: "9.9.0"
+            files: sophonResumeFiles, requests: requests, chunkSize: 8
         ))
-        _ = try await retry.preDownload(game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") { _ in }
+        _ = try await retry.downloadUpdate(game: .genshinImpact, destination: destination) { _ in }
         let resumed = try String(contentsOf: requests, encoding: .utf8)
         for name in sophonVerifiedResumeChunks { XCTAssertFalse(resumed.contains("GET \(name)"), "Reused chunks must not be downloaded again") }
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("config.ini"), encoding: .utf8), originalConfig)
     }
 
-    func testSophonPreDownloadReservesDiskAndDoesNotRecountCachedData() async throws {
+    func testSophonReleasedDownloadReservesDiskAndDoesNotRecountCachedData() async throws {
         let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: destination) }
         let originalConfig = try seedSophonMainlandInstallation(at: destination)
@@ -683,25 +812,32 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         try Data().write(to: requests)
         let reserve = SophonInstaller.preDownloadSpaceReserve
         let limited = SophonInstaller(
-            session: try makeSophonInstallerSession(files: files, requests: requests, branchVersion: "1.0.0", preDownloadVersion: "9.9.0"),
+            session: try makeSophonInstallerSession(files: files, requests: requests),
             preDownloadAvailableBytes: { _ in reserve }
         )
-        do { _ = try await limited.preDownload(game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") { _ in }; XCTFail("Insufficient space must fail before downloading") }
-        catch { XCTAssertTrue(error.localizedDescription.contains("空间"), "\(error)") }
+        do { _ = try await limited.downloadUpdate(game: .genshinImpact, destination: destination) { _ in }; XCTFail("Insufficient space must fail before downloading") }
+        catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("下载更新的磁盘空间不足，需保留至少 2 GiB；已下载的资源可以稍后继续"))
+        }
         XCTAssertFalse(try String(contentsOf: requests, encoding: .utf8).contains("GET chunk-"))
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("config.ini"), encoding: .utf8), originalConfig)
 
         let sufficient = SophonInstaller(
-            session: try makeSophonInstallerSession(files: files, requests: requests, branchVersion: "1.0.0", preDownloadVersion: "9.9.0"),
+            session: try makeSophonInstallerSession(files: files, requests: requests),
             preDownloadAvailableBytes: { _ in reserve + 1_000_000 }
         )
-        _ = try await sufficient.preDownload(game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") { _ in }
+        let downloaded = SophonScanProgressEvidence()
+        _ = try await sufficient.downloadUpdate(game: .genshinImpact, destination: destination) { downloaded.record($0) }
+        XCTAssertTrue(downloaded.values.contains { $0.isTransferring })
+        XCTAssertEqual(downloaded.values.last?.isTransferring, false)
         try Data().write(to: requests)
         let completeCache = SophonInstaller(
-            session: try makeSophonInstallerSession(files: files, requests: requests, branchVersion: "1.0.0", preDownloadVersion: "9.9.0"),
+            session: try makeSophonInstallerSession(files: files, requests: requests),
             preDownloadAvailableBytes: { _ in 0 }
         )
-        _ = try await completeCache.preDownload(game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") { _ in }
+        let reused = SophonScanProgressEvidence()
+        _ = try await completeCache.downloadUpdate(game: .genshinImpact, destination: destination) { reused.record($0) }
+        XCTAssertFalse(reused.values.contains { $0.isTransferring }, "Cache reads must not report a network transfer")
         XCTAssertFalse(try String(contentsOf: requests, encoding: .utf8).contains("GET chunk-"), "已验证缓存不应被重复计入所需空间")
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("config.ini"), encoding: .utf8), originalConfig)
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent(SophonInstaller.transactionDirectoryName).path))
@@ -713,11 +849,13 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         try Data(repeating: 0, count: files["YuanShen.exe"]!.count).write(to: cached)
         try Data().write(to: requests)
         let corrupt = SophonInstaller(
-            session: try makeSophonInstallerSession(files: files, requests: requests, branchVersion: "1.0.0", preDownloadVersion: "9.9.0"),
+            session: try makeSophonInstallerSession(files: files, requests: requests),
             preDownloadAvailableBytes: { _ in reserve }
         )
-        do { _ = try await corrupt.preDownload(game: .genshinImpact, destination: destination, expectedVersion: "9.9.0") { _ in }; XCTFail("Corrupt cache must not bypass disk reserve") }
-        catch { XCTAssertTrue(error.localizedDescription.contains("空间"), "\(error)") }
+        do { _ = try await corrupt.downloadUpdate(game: .genshinImpact, destination: destination) { _ in }; XCTFail("Corrupt cache must not bypass disk reserve") }
+        catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("下载更新的磁盘空间不足，需保留至少 2 GiB；已下载的资源可以稍后继续"))
+        }
         XCTAssertFalse(try String(contentsOf: requests, encoding: .utf8).contains("GET chunk-"))
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("config.ini"), encoding: .utf8), originalConfig)
     }
@@ -835,10 +973,12 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
                                     preDownloadAvailableBytes: { _ in lowSpace.isSet ? 0 : UInt64.max })
         do {
             _ = try await first.run(game: .genshinImpact, destination: game, mode: .update) { progress in
-                if progress.message.hasPrefix("已安装 ") { lowSpace.mark() }
+                if matchesLocalizedProgress(progress.message, key: "已安装 %@/%@ 个文件") { lowSpace.mark() }
             }
             XCTFail("Every new batch must check disk space before its writes")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("空间"), "\(error)") }
+        } catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("本批更新空间不足，已安装进度和下载缓存已保留；腾出空间后可继续更新"))
+        }
         XCTAssertTrue(lowSpace.isSet, "The space failure must happen after a successful first commit")
         XCTAssertEqual(try Data(contentsOf: game.appendingPathComponent("A.bin")), files["A.bin"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: game.appendingPathComponent("B.bin").path))
@@ -926,7 +1066,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             let first = SophonInstaller(session: try makeSophonInstallerSession(files: files))
             let operation = Task {
                 try await first.run(game: .genshinImpact, destination: root, mode: .update) { progress in
-                    if progress.message.hasPrefix("已安装 ") { withUnsafeCurrentTask { $0?.cancel() } }
+                    if matchesLocalizedProgress(progress.message, key: "已安装 %@/%@ 个文件") { withUnsafeCurrentTask { $0?.cancel() } }
                 }
             }
             do { _ = try await operation.value; XCTFail("Expected a paused update") }
@@ -971,8 +1111,306 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertFalse(pending)
     }
 
+    /// Includes a real installed package list so a requested path alone cannot authorize a write.
+    private func makeRepairInstallation(at root: URL, declared: [String: Data], gameType: GameType = .genshinImpact) throws -> [String: Data] {
+        let exe = Data("official executable".utf8)
+        var files = declared
+        files[gameType.definition.mainlandExecutableName] = exe
+        var pkg = Data()
+        for path in files.keys.sorted() {
+            let bytes = try XCTUnwrap(files[path])
+            let entry = VersionChecker.PkgVersionEntry(remoteName: path, fileSize: Int64(bytes.count),
+                                                       md5: SophonMetadataClient.md5(bytes))
+            pkg.append(try JSONEncoder().encode(entry))
+            pkg.append(10)
+        }
+        try exe.write(to: root.appendingPathComponent(gameType.definition.mainlandExecutableName))
+        try Data("[General]\ngame_version=9.9.0\nchannel=1\nsub_channel=1\ncps=mihoyo\n".utf8)
+            .write(to: root.appendingPathComponent("config.ini"))
+        try pkg.write(to: root.appendingPathComponent("pkg_version"))
+        files["pkg_version"] = pkg
+        return files
+    }
+
+    func testSchedulerRepairsVerifiedFileAndPersistsPassingRescan() async throws {
+        let root = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "missing.blk"
+        let payload = Data("official block".utf8)
+        let official = try makeRepairInstallation(at: root, declared: [path: payload])
+        let session = try makeSophonInstallerSession(files: official)
+        defer { session.invalidateAndCancel() }
+        let id = GameType.genshinImpact.rawValue
+        let bookmark = Data([1])
+        let resolver = BookmarkResolver(resolve: { _ in .init(url: root, isStale: false) },
+                                        refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let location = GameLocation(gameID: id, bookmarkData: bookmark, lastKnownPath: root.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: id, type: .genshinImpact, location: location, state: .installed, version: "9.9.0",
+                        lastLaunchDate: nil, solutionApplications: [])
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver, sophonSession: session)
+        let scan = try await fixture.scheduler.enqueue(type: .integrityVerification, gameId: id)
+        let scanResult = try await waitForTask(scan, scheduler: fixture.scheduler)
+        XCTAssertEqual(scanResult.state, .completed)
+        let scannedData = try await fixture.persistence.readAppData()
+        let scanned = try XCTUnwrap(scannedData.games.first)
+        XCTAssertEqual(scanned.lastIntegrity?.repairPaths(for: scanned), [path])
+
+        let repair = try await fixture.scheduler.enqueue(type: .gameRepair, gameId: id)
+        let repairResult = try await waitForTask(repair, scheduler: fixture.scheduler)
+        XCTAssertEqual(repairResult.state, .completed, repairResult.error ?? "")
+        XCTAssertEqual(repairResult.outcome, FileIntegrityVerifier.VerificationStatus.passed.rawValue)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(path)), payload)
+        let repairedData = try await fixture.persistence.readAppData()
+        let repaired = try XCTUnwrap(repairedData.games.first)
+        let report = try XCTUnwrap(repaired.lastIntegrity)
+        XCTAssertTrue(report.isCurrent(for: repaired))
+        XCTAssertEqual(report.status, FileIntegrityVerifier.VerificationStatus.passed.rawValue)
+        XCTAssertTrue(report.repairPaths(for: repaired).isEmpty)
+    }
+
+    func testLaunchRepairsMissingExecutableOnceOnlyWhenAuthorizedAndIdentified() async throws {
+        for (hasWriteAccess, hasMainlandIdentity) in [(true, true), (true, false), (false, true)] {
+            let root = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let gameType = GameType.genshinImpact
+            let gameID = gameType.rawValue
+            let executable = gameType.definition.mainlandExecutableName
+            let executableURL = root.appendingPathComponent(executable)
+            let official = try makeRepairInstallation(at: root, declared: [:], gameType: gameType)
+            try FileManager.default.removeItem(at: executableURL)
+            if hasMainlandIdentity {
+                let marker = root.appendingPathComponent(".miplay-sophon-install.json")
+                let identity = try JSONEncoder().encode(["game": gameID, "region": "cn"])
+                try identity.write(to: marker)
+            }
+            let requests = root.appendingPathComponent("requests.txt")
+            try Data().write(to: requests)
+            let session = try makeSophonInstallerSession(files: official, requests: requests)
+            defer { session.invalidateAndCancel() }
+            let bookmark = Data([1])
+            let resolver = BookmarkResolver(resolve: { _ in .init(url: root, isStale: false) },
+                                            refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+            let location = GameLocation(gameID: gameID, bookmarkData: bookmark, lastKnownPath: root.path,
+                                        scope: hasWriteAccess ? .readWrite : .readOnly, resolutionState: .resolvable)
+            let game = Game(id: gameID, type: gameType, location: location, state: .installed, version: "9.9.0",
+                            lastLaunchDate: nil, solutionApplications: [])
+            let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver, sophonSession: session)
+
+            let launchID = try await fixture.scheduler.enqueue(type: .gameLaunch, gameId: gameID)
+            let result = try await waitForTask(launchID, scheduler: fixture.scheduler)
+            let tasks = await fixture.scheduler.allTaskSnapshots()
+            XCTAssertEqual(tasks.map(\.id), [launchID], "Recovery uses the original launch without issuing another task")
+            let updated = await fixture.registry.getGame(by: gameID)
+            XCTAssertNil(updated?.lastLaunchDate, "Repair must never spawn the game")
+
+            if hasWriteAccess && hasMainlandIdentity {
+                XCTAssertEqual(result.state, .completed, result.error ?? "")
+                XCTAssertEqual(result.outcome, "filesRepaired")
+                XCTAssertEqual(try Data(contentsOf: executableURL), official[executable])
+                XCTAssertEqual(updated?.lastIntegrity?.status, FileIntegrityVerifier.VerificationStatus.passed.rawValue)
+            } else {
+                XCTAssertEqual(result.state, .failed)
+                XCTAssertEqual(result.outcome, LaunchRecoveryKind.gameFiles.rawValue)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: executableURL.path))
+                XCTAssertEqual(try Data(contentsOf: requests).count, 0, "Missing identity or permission forbids even fetching a repair manifest")
+            }
+        }
+    }
+
+    func testSettingsIntegrityAutomaticallyRepairsOnceAndReportsFinalVerification() async throws {
+        for passesFinalVerification in [true, false] {
+            let root = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let path = "missing.blk"
+            let payload = Data("official block".utf8)
+            let official = try makeRepairInstallation(at: root, declared: [path: payload])
+            let session = try makeSophonInstallerSession(files: official)
+            defer { session.invalidateAndCancel() }
+            let type = GameType.genshinImpact
+            let id = type.rawValue
+            let bookmark = Data([1])
+            let resolver = BookmarkResolver(resolve: { _ in .init(url: root, isStale: false) },
+                                            refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+            let location = GameLocation(gameID: id, bookmarkData: bookmark, lastKnownPath: root.path,
+                                        scope: .readWrite, resolutionState: .resolvable)
+            let game = Game(id: id, type: type, location: location, state: .installed, version: "9.9.0",
+                            lastLaunchDate: nil, solutionApplications: [])
+            let officialHash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+            let manifest = FileIntegrityVerifier.Manifest(gameID: id, version: game.version,
+                files: [path: passesFinalVerification ? officialHash : String(repeating: "0", count: 64)])
+            let fixture = try await makeScheduler(games: [game], integrityManifests: [type: manifest],
+                                                  bookmarkResolver: resolver, sophonSession: session)
+            let model = SettingsViewModel(
+                systemDetector: SystemEnvironmentDetector(), wineVersionManager: fixture.wineManager,
+                gameRegistry: fixture.registry, fileSystemRepository: await fixture.registry.fileSystemRepository,
+                taskScheduler: fixture.scheduler,
+                performanceOptionManager: PerformanceOptionManager(persistenceStore: fixture.persistence, logWriter: fixture.logger)
+            )
+            var messages: [ToastMessage] = []
+            let subscription = model.toastCenter.messages.sink { messages.append($0) }
+            defer { subscription.cancel() }
+            await model.loadSettings()
+            await model.verifyGameFiles(for: id)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while messages.isEmpty, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            await model.loadSettings()
+
+            let tasks = await fixture.scheduler.allTaskSnapshots()
+            let repairs = tasks.filter { $0.type == .gameRepair }
+            XCTAssertEqual(tasks.filter { $0.type == .integrityVerification }.count, 1)
+            XCTAssertEqual(repairs.count, 1)
+            let repaired = try XCTUnwrap(repairs.first)
+            XCTAssertEqual(repaired.state, .completed, repaired.error ?? "")
+            let expected: FileIntegrityVerifier.VerificationStatus = passesFinalVerification ? .passed : .failed
+            XCTAssertEqual(repaired.outcome, expected.rawValue)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(path)), payload)
+            XCTAssertEqual(messages.count, 1)
+            XCTAssertEqual(messages.first?.title, L10n.text(passesFinalVerification ? "游戏文件已修复" : "修复失败"))
+            XCTAssertNil(model.integrityRepairAuthorization)
+            XCTAssertFalse(model.isVerifyingFiles(for: id))
+        }
+    }
+
+    func testZZZManualIntegrityRestoresMatchingVulkanBackupOffline() async throws {
+        try await checkZZZVulkanBackup(backupBeforeScan: true, matchingBackup: true)
+    }
+
+    func testZZZManualRepairRestoresMatchingVulkanBackupOffline() async throws {
+        try await checkZZZVulkanBackup(backupBeforeScan: false, matchingBackup: true)
+    }
+
+    func testZZZManualRepairPreservesUnmatchedVulkanBackupAndDownloadsOnlyOfficialDLL() async throws {
+        try await checkZZZVulkanBackup(backupBeforeScan: true, matchingBackup: false)
+    }
+
+    private func checkZZZVulkanBackup(backupBeforeScan: Bool, matchingBackup: Bool) async throws {
+        let gameType = GameType.zenlessZoneZero
+        let id = gameType.rawValue
+        let root = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "ZenlessZoneZero_Data/Plugins/x86_64/vulkan-1.dll"
+        let original = root.appendingPathComponent(path)
+        let backup = original.appendingPathExtension("bak")
+        try FileManager.default.createDirectory(at: original.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let officialBytes = Data("official Vulkan library".utf8)
+        let backupBytes = matchingBackup ? officialBytes : Data(repeating: 0x7F, count: officialBytes.count)
+        let files = try makeRepairInstallation(at: root, declared: [path: officialBytes], gameType: gameType)
+        let requests = root.appendingPathComponent("requests.log")
+        try Data().write(to: requests)
+        let session = try makeSophonInstallerSession(files: files, requests: requests,
+                                                    branchGameID: gameType.definition.mainlandGameID)
+        defer { session.invalidateAndCancel() }
+        let bookmark = Data([1])
+        let resolver = BookmarkResolver(resolve: { _ in .init(url: root, isStale: false) },
+                                        refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let location = GameLocation(gameID: id, bookmarkData: bookmark, lastKnownPath: root.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: id, type: gameType, location: location, state: .installed, version: "9.9.0",
+                        lastLaunchDate: nil, solutionApplications: [])
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver, sophonSession: session)
+
+        if backupBeforeScan { try backupBytes.write(to: backup) }
+        let scan = try await fixture.scheduler.enqueue(type: .integrityVerification, gameId: id)
+        let scanned = try await waitForTask(scan, scheduler: fixture.scheduler)
+        XCTAssertEqual(scanned.state, .completed, scanned.error ?? "")
+        XCTAssertTrue(try Data(contentsOf: requests).isEmpty)
+        if backupBeforeScan && matchingBackup {
+            XCTAssertEqual(scanned.outcome, FileIntegrityVerifier.VerificationStatus.passed.rawValue)
+        } else {
+            XCTAssertEqual(scanned.outcome, FileIntegrityVerifier.VerificationStatus.failed.rawValue)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+            if backupBeforeScan {
+                XCTAssertEqual(try Data(contentsOf: backup), backupBytes)
+            } else {
+                // The stored scan still lists the DLL as missing when a matching backup becomes available.
+                try backupBytes.write(to: backup)
+            }
+            let repair = try await fixture.scheduler.enqueue(type: .gameRepair, gameId: id)
+            let repaired = try await waitForTask(repair, scheduler: fixture.scheduler)
+            XCTAssertEqual(repaired.state, .completed, repaired.error ?? "")
+            XCTAssertEqual(repaired.outcome, FileIntegrityVerifier.VerificationStatus.passed.rawValue)
+        }
+        XCTAssertEqual(try Data(contentsOf: original), officialBytes)
+        let http = try String(contentsOf: requests, encoding: .utf8)
+        if matchingBackup {
+            XCTAssertTrue(http.isEmpty)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+        } else {
+            XCTAssertEqual(try Data(contentsOf: backup), backupBytes)
+            let chunkRequests = http.components(separatedBy: .newlines).filter { $0.contains("chunk-") }
+            XCTAssertEqual(chunkRequests, ["GET chunk-" + SophonMetadataClient.md5(officialBytes)])
+        }
+    }
+
+    func testSophonRepairDownloadsOnlyDamagedOrAbsentFilesAndIsIdempotent() async throws {
+        let root = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bad = "blocks/a.blk", absent = "blocks/b.blk", good = "keep.blk"
+        let official = try makeRepairInstallation(at: root, declared: [
+            bad: Data("official-A".utf8), absent: Data("official-B".utf8), good: Data("healthy bytes".utf8)])
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("blocks"), withIntermediateDirectories: false)
+        try Data("incorrect!".utf8).write(to: root.appendingPathComponent(bad))
+        let healthy = root.appendingPathComponent(good)
+        try official[good]!.write(to: healthy)
+        let healthyID = try healthy.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        let requests = root.appendingPathComponent("requests.log")
+        try Data().write(to: requests)
+        let installer = SophonInstaller(session: try makeSophonInstallerSession(files: official, requests: requests))
+        let paths: Set<String> = [bad, absent, good]
+        let result = try await installer.repair(game: .genshinImpact, destination: root, expectedVersion: "9.9.0", paths: paths)
+        XCTAssertEqual(Set(result.repairedFiles), [bad, absent])
+        XCTAssertGreaterThan(result.downloadedBytes, 0)
+        for path in paths { XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(path)), official[path]) }
+        XCTAssertEqual(healthyID as? NSObject, try healthy.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject)
+        func requestedChunks() throws -> [String] {
+            try String(contentsOf: requests, encoding: .utf8).split(separator: "\n").map(String.init).filter { $0.contains("chunk-") }
+        }
+        let chunks = try requestedChunks()
+        XCTAssertEqual(Set(chunks), Set([bad, absent].map { "GET chunk-" + SophonMetadataClient.md5(official[$0]!) }))
+        let second = try await installer.repair(game: .genshinImpact, destination: root, expectedVersion: "9.9.0", paths: paths)
+        XCTAssertTrue(second.repairedFiles.isEmpty)
+        XCTAssertEqual(second.downloadedBytes, 0)
+        XCTAssertEqual(try requestedChunks(), chunks)
+    }
+
+    func testSophonRepairRejectsStaleBuildConflictingManifestAndCorruptPayload() async throws {
+        let root = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = "asset.blk"
+        let original = Data("previous bytes".utf8)
+        let target = root.appendingPathComponent(path)
+        let official = try makeRepairInstallation(at: root, declared: [path: Data("official bytes".utf8)])
+        try original.write(to: target)
+        let installConfig = try Data(contentsOf: root.appendingPathComponent("config.ini"))
+        for mode in ["version", "checksum", "truncated", "busy"] {
+            var served = official
+            if mode == "checksum" { served[path] = Data("disagrees".utf8) }
+            let version = mode == "version" ? "10.0.0" : "9.9.0"
+            let requests = root.appendingPathComponent("requests.log")
+            try Data().write(to: requests)
+            let session = try makeSophonInstallerSession(files: served, corruptPath: mode == "truncated" ? path : nil,
+                                                        requests: requests, buildVersion: version, branchVersion: version)
+            let play = mode == "busy" ? try XCTUnwrap(GameInstallationLease.acquireIfAvailable(at: root, access: .play)) : nil
+            defer { withExtendedLifetime(play) {} }
+            do {
+                _ = try await SophonInstaller(session: session).repair(game: .genshinImpact, destination: root,
+                                                                      expectedVersion: "9.9.0", paths: [path])
+                XCTFail("Unexpected repair: " + mode)
+            } catch is CancellationError { throw CancellationError() }
+            catch { /* Expected rejection. Verify concrete effects below. */ }
+            XCTAssertEqual(try Data(contentsOf: target), original, mode)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("config.ini")), installConfig)
+            if mode != "truncated" {
+                XCTAssertFalse(try String(contentsOf: requests, encoding: .utf8).contains("chunk-"), mode)
+            }
+        }
+    }
+
     func testSophonInstallerFreshInstallCommitsVerifiedFilesConfigAndIdentity() async throws {
-        let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        let destination = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: destination) }
         let executable = Data("verified executable fixture".utf8)
         let resource = Data("verified game resource".utf8)
@@ -1035,7 +1473,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
     }
 
     func testSophonFreshInstallCancellationBeforeCommitLeavesDirectoryUninstalled() async throws {
-        let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        let destination = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: destination) }
         let installer = SophonInstaller(session: try makeSophonInstallerSession(
             files: ["YuanShen.exe": Data("updated executable".utf8)]
@@ -1054,6 +1492,134 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("config.ini").path))
         let pending = await installer.hasPendingTransaction(destination: destination)
         XCTAssertFalse(pending)
+    }
+
+    func testSophonFreshInstallMovesSingleCopyAndRestoresItForRetry() async throws {
+        let base = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let destination = base.appendingPathComponent("game", isDirectory: true)
+        let requests = base.appendingPathComponent("retry-requests.txt")
+        let path = "YuanShen.exe"
+        let executable = Data("verified resource".utf8)
+        let config = destination.appendingPathComponent("config.ini")
+        let unexpected = Data("appeared during commit".utf8)
+        let installer = SophonInstaller(session: try makeSophonInstallerSession(files: [path: executable]))
+        let work = destination.appendingPathComponent(SophonInstaller.transactionDirectoryName)
+        let contexts = destination.appendingPathComponent(SophonInstaller.resumeDirectoryName + "/contexts")
+        let cacheFileName = SophonResumeCache.hash(path) + ".data"
+        do {
+            _ = try await installer.run(game: .genshinImpact, destination: destination, mode: .install) { progress in
+                guard progress.message == ScheduledTask.sophonCommitPhaseDescription else { return }
+                do {
+                    let context = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+                        at: contexts, includingPropertiesForKeys: nil).first)
+                    let cached = context.appendingPathComponent("files/" + cacheFileName)
+                    if progress.fractionCompleted == 0 {
+                        XCTAssertEqual(try Data(contentsOf: cached), executable)
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: work.appendingPathComponent("staged/" + path).path))
+                    } else if !FileManager.default.fileExists(atPath: config.path) {
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: cached.path))
+                        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(path)), executable)
+                        try unexpected.write(to: config, options: .withoutOverwriting)
+                    }
+                } catch { XCTFail("Commit probe failed: \(error)") }
+            }
+            XCTFail("A newly created config file must stop the commit")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("config.ini"), "\(error)")
+        }
+        XCTAssertEqual(try Data(contentsOf: config), unexpected)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent(path).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: work.path))
+        let restored = try sophonCachedFile(in: destination, startingWith: executable)
+        XCTAssertEqual(try Data(contentsOf: restored), executable)
+
+        try FileManager.default.removeItem(at: config)
+        try Data().write(to: requests)
+        let retry = SophonInstaller(session: try makeSophonInstallerSession(files: [path: executable], requests: requests))
+        _ = try await retry.run(game: .genshinImpact, destination: destination, mode: .install) { _ in }
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(path)), executable)
+        XCTAssertFalse(try String(contentsOf: requests, encoding: .utf8).contains("chunk-"))
+    }
+
+    func testSophonFreshInstallRechecksCompactedFilesAndRepairsOnlyDamagedChunk() async throws {
+        let base = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let destination = base.appendingPathComponent("game", isDirectory: true)
+        let requests = base.appendingPathComponent("requests.txt")
+        let executable = Data("000000001111111122222222".utf8)
+        let missing = Data("download".utf8)
+        let files = ["YuanShen.exe": executable, "empty.bin": Data(), "z-missing.bin": missing]
+        let installer = SophonInstaller(session: try makeSophonInstallerSession(files: files, chunkSize: 8))
+        let operation = Task {
+            try await installer.run(game: .genshinImpact, destination: destination, mode: .install) { progress in
+                if progress.message == ScheduledTask.sophonCommitPhaseDescription, progress.fractionCompleted == 0 {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+        }
+        do { _ = try await operation.value; XCTFail("Expected cancellation before commit") }
+        catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+
+        let cached = try sophonCachedFile(in: destination, startingWith: executable)
+        for path in files.keys {
+            let marker = cached.deletingLastPathComponent().appendingPathComponent(SophonResumeCache.hash(path) + ".resume")
+            XCTAssertEqual(try Data(contentsOf: marker).count, 0)
+        }
+        try FileManager.default.removeItem(at: sophonCachedFile(in: destination, startingWith: missing))
+        let handle = try FileHandle(forUpdating: cached)
+        try handle.seek(toOffset: 8)
+        try handle.write(contentsOf: Data([0xff]))
+        try handle.close()
+
+        try Data().write(to: requests)
+        let retry = SophonInstaller(session: try makeSophonInstallerSession(files: files, requests: requests, chunkSize: 8))
+        _ = try await retry.run(game: .genshinImpact, destination: destination, mode: .install) { _ in }
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("YuanShen.exe")), executable)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("empty.bin")), Data())
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("z-missing.bin")), missing)
+        let log = try String(contentsOf: requests, encoding: .utf8)
+        let missingRequest = try XCTUnwrap(log.range(of: sophonChunkNames(missing)[0]))
+        let repairRequest = try XCTUnwrap(log.range(of: sophonChunkNames(executable)[1]))
+        XCTAssertLessThan(missingRequest.lowerBound, repairRequest.lowerBound,
+                          "Resume known missing chunks before repairing a previously completed file")
+        for (index, name) in sophonChunkNames(executable).enumerated() {
+            XCTAssertEqual(log.contains(name), index == 1, name)
+        }
+    }
+
+    func testSophonResumeRepairsLateCacheDamageBeforePublishing() async throws {
+        let base = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let game = base.appendingPathComponent("game", isDirectory: true)
+        try await createPartialSophonDownload(at: game)
+        let complete = try sophonCachedFile(in: game, startingWith: sophonResumeCompleteFile)
+        let requests = base.appendingPathComponent("requests.txt")
+        try Data().write(to: requests)
+        let installer = SophonInstaller(session: try makeSophonInstallerSession(
+            files: sophonResumeFiles, requests: requests, chunkSize: 8
+        ))
+
+        let damaged = ObservationFlag()
+        _ = try await installer.run(game: .genshinImpact, destination: game, mode: .install) { progress in
+            guard progress.message == ScheduledTask.sophonCommitPhaseDescription,
+                  progress.fractionCompleted == 0, !damaged.isSet else { return }
+            do {
+                let writer = try FileHandle(forWritingTo: complete)
+                try writer.write(contentsOf: Data([0xff]))
+                try writer.close()
+                damaged.mark()
+            } catch { XCTFail("Could not prepare the damaged cached file: \(error)") }
+        }
+        XCTAssertTrue(damaged.isSet)
+        let chunks = try String(contentsOf: requests, encoding: .utf8)
+        let damagedChunk = sophonChunkNames(sophonResumeCompleteFile)[0]
+        XCTAssertEqual(chunks.components(separatedBy: damagedChunk).count - 1, 1)
+        for name in sophonVerifiedResumeChunks where name != damagedChunk {
+            XCTAssertFalse(chunks.contains(name), "Intact cached chunk was requested: \(name)")
+        }
+        XCTAssertEqual(try Data(contentsOf: game.appendingPathComponent("A-complete.bin")), sophonResumeCompleteFile)
+        XCTAssertEqual(try Data(contentsOf: game.appendingPathComponent("YuanShen.exe")), sophonResumeExecutable)
     }
 
     func testSophonInstallerUpdateReusesVerifiedFilesAndPreservesUserFiles() async throws {
@@ -1390,6 +1956,150 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertFalse(pending)
     }
 
+    func testSophonDownloadsSixteenIndependentAssetsBeforeFirstResponse() async throws {
+        let base = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let destination = base.appendingPathComponent("game", isDirectory: true)
+        let requests = base.appendingPathComponent("requests.txt")
+        try Data().write(to: requests)
+
+        var files = ["YuanShen.exe": Data("game executable".utf8)]
+        for index in 0..<24 { files["resource-\(index).bin"] = Data([UInt8(index)]) }
+        let gate = DispatchGroup()
+        gate.enter()
+        let installer = SophonInstaller(session: try makeSophonInstallerSession(
+            files: files, requests: requests, chunkGate: gate
+        ))
+        let install = Task {
+            try await installer.run(game: .genshinImpact, destination: destination, mode: .install) { _ in }
+        }
+        func startedChunks() -> Int {
+            let log = (try? String(contentsOf: requests, encoding: .utf8)) ?? ""
+            return log.components(separatedBy: .newlines).filter { $0.hasPrefix("GET chunk-") }.count
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while startedChunks() < 16 && Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+        try? await Task.sleep(for: .milliseconds(100))
+        let observed = startedChunks()
+        gate.leave()
+        XCTAssertEqual(observed, 16)
+        _ = try await install.value
+        for (path, bytes) in files { XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(path)), bytes) }
+    }
+
+    func testSophonPausedOutOfOrderInstallResumesOnlyDurableChunks() async throws {
+        let base = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let destination = base.appendingPathComponent("game", isDirectory: true)
+        let bytes = Data(sophonResumeExecutable.prefix(64))
+        let names = sophonChunkNames(bytes)
+        let files = ["YuanShen.exe": bytes]
+        let held: Set<String> = [names[4]]
+        let gate = DispatchGroup()
+        gate.enter()
+        let installer = SophonInstaller(session: try makeSophonInstallerSession(
+            files: files, chunkSize: 8, reverseManifestChunks: true, reverseChunkResponses: true, chunkGate: gate, gatedChunkNames: held
+        ))
+        let install = Task {
+            try await installer.run(game: .genshinImpact, destination: destination, mode: .install) { _ in }
+        }
+        defer { install.cancel(); gate.leave() }
+
+        // Chunks 5–7 can arrive while 4 is missing. A checkpoint must never
+        // claim an unwritten range, regardless of when cancellation arrives.
+        let contexts = destination.appendingPathComponent(SophonInstaller.resumeDirectoryName + "/contexts")
+        let key = SophonResumeCache.hash("YuanShen.exe")
+        var marker: URL?
+        let deadline = Date().addingTimeInterval(4)
+        while marker == nil && Date() < deadline {
+            if let context = try? FileManager.default.contentsOfDirectory(at: contexts, includingPropertiesForKeys: nil).first {
+                let url = context.appendingPathComponent("files/" + key + ".resume")
+                if let data = try? Data(contentsOf: url),
+                   let checkpoint = try? JSONDecoder().decode(SophonResumeCache.Checkpoint.self, from: data),
+                   names.indices.contains(where: checkpoint.contains) { marker = url }
+            }
+            if marker == nil { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        if let marker {
+            let written = try Data(contentsOf: marker.deletingPathExtension().appendingPathExtension("data"))
+            XCTAssertLessThanOrEqual(written.count, 32, "Three later chunks should stay buffered behind the gap at byte 32")
+            XCTAssertEqual(written, Data(bytes.prefix(written.count)))
+        }
+        install.cancel()
+        do { _ = try await install.value; XCTFail("Expected the gated install to pause") }
+        catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+
+        let checkpointURL = try XCTUnwrap(marker, "A verified batch should reach the disk while later requests are pending")
+        let persisted = try JSONDecoder().decode(SophonResumeCache.Checkpoint.self, from: Data(contentsOf: checkpointURL))
+        let payload = try Data(contentsOf: checkpointURL.deletingPathExtension().appendingPathExtension("data"))
+        // Checkpoint bits refer to the official (reversed here) manifest,
+        // even though the writer orders the chunks by their physical offsets.
+        func isDurable(_ index: Int) -> Bool { persisted.contains(names.count - index - 1) }
+        for index in names.indices {
+            if held.contains(names[index]) { XCTAssertFalse(isDurable(index), "Blocked chunk \(index)") }
+            if isDurable(index) {
+                let range = index * 8..<(index + 1) * 8
+                XCTAssertGreaterThanOrEqual(payload.count, range.upperBound)
+                if payload.count >= range.upperBound {
+                    XCTAssertEqual(payload.subdata(in: range), bytes.subdata(in: range), "Durable chunk \(index)")
+                }
+            }
+        }
+        let requests = base.appendingPathComponent("retry-requests")
+        try Data().write(to: requests)
+        let resumed = SophonInstaller(session: try makeSophonInstallerSession(files: files, requests: requests, chunkSize: 8, reverseManifestChunks: true))
+        _ = try await resumed.run(game: .genshinImpact, destination: destination, mode: .install) { _ in }
+        let resumedRequests = Set(try String(contentsOf: requests, encoding: .utf8).components(separatedBy: .newlines))
+        for index in names.indices {
+            XCTAssertEqual(resumedRequests.contains("GET " + names[index]), !isDurable(index), "Chunk \(index)")
+        }
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("YuanShen.exe")), bytes)
+    }
+
+    func testSophonDelayedLeadingChunkDoesNotStallTheWriteWindow() async throws {
+        let base = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let destination = base.appendingPathComponent("game", isDirectory: true)
+        let requests = base.appendingPathComponent("requests")
+        try Data().write(to: requests)
+        let bytes = Data(0...UInt8.max)
+        let names = sophonChunkNames(bytes)
+        let gate = DispatchGroup()
+        gate.enter()
+        let installer = SophonInstaller(session: try makeSophonInstallerSession(
+            files: ["YuanShen.exe": bytes], requests: requests, chunkSize: 8,
+            chunkGate: gate, gatedChunkNames: [names[0]]
+        ))
+        let install = Task {
+            try await installer.run(game: .genshinImpact, destination: destination, mode: .install) { _ in }
+        }
+
+        // The head request stays blocked. A bounded reorder buffer must spill
+        // later verified chunks, freeing slots before it can schedule the tail.
+        let root = destination.appendingPathComponent(SophonInstaller.resumeDirectoryName)
+        let key = SophonResumeCache.hash("YuanShen.exe") + ".data"
+        let deadline = Date().addingTimeInterval(4)
+        var sawTailAndSpill = false
+        while Date() < deadline && !sawTailAndSpill {
+            let log = (try? String(contentsOf: requests, encoding: .utf8)) ?? ""
+            if log.components(separatedBy: .newlines).contains("GET " + names[24]) {
+                let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
+                if let cached = entries.first(where: { $0.lastPathComponent == key }), let data = try? Data(contentsOf: cached) {
+                    sawTailAndSpill = names.indices.dropFirst().contains { index in
+                        let range = index * 8..<(index + 1) * 8
+                        return data.count >= range.upperBound && data.subdata(in: range) == bytes.subdata(in: range)
+                    }
+                }
+            }
+            if !sawTailAndSpill { try? await Task.sleep(for: .milliseconds(10)) }
+        }
+        gate.leave()
+        _ = try await install.value
+
+        XCTAssertTrue(sawTailAndSpill, "A bounded writer must spill and continue scheduling while the head is blocked")
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("YuanShen.exe")), bytes)
+    }
+
     func testSophonInstallerAssemblesOutOfOrderChunks() async throws {
         let base = try makeTemporaryDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: base) }
@@ -1428,7 +2138,9 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             let unexpected = try await other.acquireExclusiveAccess(destination: directory)
             unexpected.release()
             XCTFail("The lock must survive file commit until registration")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("另一个 MiPlay")) }
+        } catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("此游戏目录正在被另一个 MiPlay 进程下载、更新或恢复，请等待其完成"))
+        }
 
         let bookmark = try directory.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
         var stale = false
@@ -1445,7 +2157,9 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             let unexpected = try await other.acquireExclusiveAccess(destination: directory)
             unexpected.release()
             XCTFail("The lock must remain held after registration")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("另一个 MiPlay")) }
+        } catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("此游戏目录正在被另一个 MiPlay 进程下载、更新或恢复，请等待其完成"))
+        }
         try await installer.finalizeCommittedInstall(destination: directory, game: .genshinImpact, holding: held)
         held.release()
         let after = try await other.acquireExclusiveAccess(destination: directory)
@@ -1479,9 +2193,13 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
                                                                                       processManager: process, logWriter: logger),
                                          logWriter: logger, wineRuntimeProvider: wine)
         await manager.initialize()
+        let executableHash = try await fileSystem.calculateSHA256(of: directory.appendingPathComponent("YuanShen.exe").path)
+        let verifier = FileIntegrityVerifier(fileSystemRepository: fileSystem, manifests: [
+            .genshinImpact: .init(gameID: game.id, version: game.version, files: ["YuanShen.exe": executableHash])
+        ])
         let validator = PreLaunchValidator(fileSystemRepository: fileSystem,
                                            systemDetector: SystemEnvironmentDetector { _ in (free: UInt64.max, total: UInt64.max) },
-                                           wineRuntimeProvider: wine, wineVersionManager: manager)
+                                           wineRuntimeProvider: wine, wineVersionManager: manager, integrityVerifier: verifier)
         let ready = await validator.validate(game: game)
         XCTAssertTrue(ready.isPassed, "The executable and fake runtime should otherwise be launchable: \(ready.errors)")
         let transaction = directory.appendingPathComponent(SophonInstaller.transactionDirectoryName, isDirectory: true)
@@ -1491,7 +2209,9 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
 
         XCTAssertFalse(blocked.isPassed)
         XCTAssertTrue(blocked.errors.contains {
-            if case .invalidFileState(_, let detail) = $0 { return detail.contains("事务") }
+            if case .pendingGameUpdate(_, let detail) = $0 {
+                return $0.recoveryKind == .pendingUpdate && detail == L10n.text("游戏存在未完成的下载事务，请先恢复更新")
+            }
             return false
         }, "An existing executable must not bypass the transaction recovery guard")
         try FileManager.default.removeItem(at: transaction)
@@ -1500,18 +2220,24 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
     }
 
     func testSophonResumeSkipsVerifiedChunksAndFilesAfterCancellation() async throws {
-        let base = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        let base = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: base) }
         let destination = base.appendingPathComponent("game", isDirectory: true)
         try await createPartialSophonDownload(at: destination)
         let requests = base.appendingPathComponent("retry-requests.txt")
         try Data().write(to: requests)
         let evidence = SophonResumeProgressEvidence()
+        let started = ObservationFlag()
+        let showedCachedWork = ObservationFlag()
         let retry = SophonInstaller(session: try makeSophonInstallerSession(
-            files: sophonResumeFiles, requests: requests, chunkSize: 8
+            files: sophonResumeFiles, requests: requests, chunkSize: 8, chunkStarted: started
         ))
 
-        _ = try await retry.run(game: .genshinImpact, destination: destination, mode: .install) { evidence.record($0) }
+        _ = try await retry.run(game: .genshinImpact, destination: destination, mode: .install) { value in
+            evidence.record(value)
+            if value.bytesCompleted > 0, value.message.contains("下载"), !started.isSet { showedCachedWork.mark() }
+        }
+        XCTAssertTrue(showedCachedWork.isSet, "Display verified cached work before the first missing chunk arrives")
 
         let requested = try String(contentsOf: requests, encoding: .utf8)
         for name in sophonVerifiedResumeChunks { XCTAssertFalse(requested.contains(name), "Verified cached chunk was downloaded twice: \(name)") }
@@ -1527,7 +2253,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
     }
 
     func testSophonCommittedReceiptResumesOfflineBeforeRegistration() async throws {
-        let base = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        let base = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: base) }
         let destination = base.appendingPathComponent("game", isDirectory: true)
         let executable = Data("verified executable awaiting registration".utf8)
@@ -1623,15 +2349,17 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
     }
 
     func testSophonResumeRedownloadsOnlyCorruptCachedChunk() async throws {
-        let base = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        let base = try makeSophonInstallTestDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: base) }
         let destination = base.appendingPathComponent("game", isDirectory: true)
         try await createPartialSophonDownload(at: destination)
         let cacheFile = try sophonCachedFile(in: destination, startingWith: Data(sophonResumeExecutable.prefix(8)))
+        let modified = try XCTUnwrap(cacheFile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
         let handle = try FileHandle(forWritingTo: cacheFile)
         try handle.write(contentsOf: Data([sophonResumeExecutable[0] ^ 0xff]))
         try handle.synchronize()
         try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: cacheFile.path)
         let requests = base.appendingPathComponent("retry-requests.txt")
         try Data().write(to: requests)
         let retry = SophonInstaller(session: try makeSophonInstallerSession(files: sophonResumeFiles, requests: requests, chunkSize: 8))
@@ -1724,7 +2452,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             let destination = base.appendingPathComponent("game", isDirectory: true)
             try await createPartialSophonDownload(at: destination)
             let cacheFile = try sophonCachedFile(in: destination, startingWith: Data(sophonResumeExecutable.prefix(8)))
-            let checkpoint = cacheFile.deletingPathExtension().appendingPathExtension("json")
+            let checkpoint = cacheFile.deletingPathExtension().appendingPathExtension("resume")
             if missing { try FileManager.default.removeItem(at: checkpoint) }
             else { try Data("invalid progress map".utf8).write(to: checkpoint) }
             let original = try Data(contentsOf: cacheFile)
@@ -1882,6 +2610,33 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         }
     }
 
+    /// The next request may start before earlier results have reached disk.
+    /// Cancel after observing the actual fixture data and its durable bitmap.
+    private func waitForPartialSophonDownload(at destination: URL, delayedRequest: ObservationFlag) async throws {
+        let contexts = destination.appendingPathComponent(SophonInstaller.resumeDirectoryName + "/contexts")
+        let executableKey = SophonResumeCache.hash("YuanShen.exe")
+        let completeKey = SophonResumeCache.hash("A-complete.bin")
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if delayedRequest.isSet, let directories = try? FileManager.default.contentsOfDirectory(at: contexts, includingPropertiesForKeys: nil) {
+                for context in directories {
+                    let cacheFiles = context.appendingPathComponent("files")
+                    let checkpoint = cacheFiles.appendingPathComponent(executableKey + ".resume")
+                    let complete = cacheFiles.appendingPathComponent(completeKey + ".data")
+                    let installed = destination.appendingPathComponent("A-complete.bin")
+                    if let data = try? Data(contentsOf: checkpoint),
+                       let saved = try? JSONDecoder().decode(SophonResumeCache.Checkpoint.self, from: data),
+                       (0..<4).allSatisfy(saved.contains),
+                       [complete, installed].contains(where: { (try? Data(contentsOf: $0)) == sophonResumeCompleteFile }) {
+                        return
+                    }
+                }
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Expected the first four chunks to be durable while the remaining fixture requests are delayed")
+    }
+
     private func createPartialSophonDownload(at destination: URL, mode: SophonInstallMode = .install) async throws {
         let paused = ObservationFlag()
         let installer = SophonInstaller(session: try makeSophonInstallerSession(
@@ -1889,9 +2644,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         ))
         let operation = Task { try await installer.run(game: .genshinImpact, destination: destination, mode: mode) { _ in } }
         defer { operation.cancel() }
-        let deadline = Date().addingTimeInterval(5)
-        while !paused.isSet && Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertTrue(paused.isSet, "The second batch must begin only after four chunks have been persisted")
+        try await waitForPartialSophonDownload(at: destination, delayedRequest: paused)
         operation.cancel()
         do { _ = try await operation.value; XCTFail("Expected cancellation with reusable verified staging") }
         catch { XCTAssertTrue(error is CancellationError, "\(error)") }
@@ -1931,7 +2684,9 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
                                            branchGameID: String = "1Z8W5NHUQb", buildVersion: String = "9.9.0", branchVersion: String = "9.9.0",
                                            historicalFiles: [String: Data] = [:],
                                            historicalResponseVersion: String? = nil, chunkSize: Int? = nil,
-                                           reverseChunkResponses: Bool = false, chunkStarted: ObservationFlag? = nil,
+                                           reverseManifestChunks: Bool = false,
+                                           reverseChunkResponses: Bool = false, chunkStarted: ObservationFlag? = nil, chunkGate: DispatchGroup? = nil,
+                                           gatedChunkNames: Set<String>? = nil,
                                            pauseAfterChunk: Int? = nil, pauseSignal: ObservationFlag? = nil,
                                            preDownloadVersion: String? = nil) throws -> URLSession {
         var manifest = Data()
@@ -1954,7 +2709,9 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
                 let chunk = sophonProtobufBytes(1, Data(chunkName.utf8))
                     + sophonProtobufBytes(2, Data(digest.utf8)) + sophonProtobufNumber(3, offset)
                     + sophonProtobufNumber(4, UInt64(compressed.count)) + sophonProtobufNumber(5, UInt64(piece.count))
-                chunks.append(sophonProtobufBytes(2, chunk))
+                let entry = sophonProtobufBytes(2, chunk)
+                if reverseManifestChunks { chunks.insert(contentsOf: entry, at: 0) }
+                else { chunks.append(entry) }
                 offset += UInt64(piece.count)
                 responses[chunkName] = path == corruptPath ? Data(compressed.dropLast()) : compressed
                 if reverseChunkResponses { delays[chunkName] = Double(max(0, min(3, pieces.count - index - 1))) * 0.2 }
@@ -2064,7 +2821,8 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             }
             if name.hasPrefix("chunk-") { chunkStarted?.mark() }
             if pausedNames.contains(name) { pauseSignal?.mark() }
-            return .init(data: data, delay: responseDelays[name] ?? 0)
+            let gated = gatedChunkNames?.contains(name) ?? name.hasPrefix("chunk-")
+            return .init(data: data, delay: responseDelays[name] ?? 0, deliveryGate: gated ? chunkGate : nil)
         }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -2259,7 +3017,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         )
 
         XCTAssertTrue(phases.contains {
-            if case .failed(let detail) = $0 { return detail.contains("未批准来源") }
+            if case .failed(let detail) = $0 { return detail == L10n.text("Wine asset 重定向到未批准来源: %@", "https://unapproved.example/wine-arm64.tar.xz") }
             return false
         }, "phases: \(phases)")
         XCTAssertFalse(phases.contains {
@@ -2282,7 +3040,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         )
 
         let progress = await collectDownloadProgress(stream)
-        XCTAssertTrue(progress.contains { $0.error == "下载失败: 未收到 HTTP 响应" })
+        XCTAssertTrue(progress.contains { $0.error == L10n.text("下载失败: 未收到 HTTP 响应") })
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
     }
 
@@ -2349,11 +3107,11 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         let starRail = GameType.honkaiStarRail.rawValue
         let zzz = GameType.zenlessZoneZero.rawValue
 
-        // Metal HUD 三款都可用；解锁帧率只对原神/星铁开放（绝区零原生无限帧率）。
+        // Metal HUD 三款都可用；已移除的解锁帧率不再提供选项。
         XCTAssertTrue(manager.getOptions(for: genshin).contains { $0.id == "metal_hud" })
         XCTAssertTrue(manager.getOptions(for: zzz).contains { $0.id == "metal_hud" })
-        XCTAssertTrue(manager.getOptions(for: genshin).contains { $0.id == "fps_unlock" })
-        XCTAssertTrue(manager.getOptions(for: starRail).contains { $0.id == "fps_unlock" })
+        XCTAssertFalse(manager.getOptions(for: genshin).contains { $0.id == "fps_unlock" })
+        XCTAssertFalse(manager.getOptions(for: starRail).contains { $0.id == "fps_unlock" })
         XCTAssertFalse(manager.getOptions(for: zzz).contains { $0.id == "fps_unlock" })
 
         // 每游戏独立：只打开原神的 Metal HUD。
@@ -4693,8 +5451,11 @@ private final class SophonPatchProtocolStub: URLProtocol {
 
 private actor SophonPatchProgressValues {
     private var values: [UInt64] = []
+    private var transferStates: [Bool] = []
     func record(_ value: UInt64) { values.append(value) }
+    func recordTransfer(_ active: Bool) { transferStates.append(active) }
     func snapshot() -> [UInt64] { values }
+    func transfers() -> [Bool] { transferStates }
 }
 
 @MainActor extension MiPlayCoreTests {
@@ -4712,9 +5473,222 @@ private actor SophonPatchProgressValues {
         XCTAssertEqual(tail, 17)
         do { try await cache.download(object); XCTFail("Expected fixture failure") } catch {}
         let observed = SophonPatchProgressValues()
-        try await cache.download(object, progress: { value in await observed.record(value) })
+        try await cache.download(object,
+            transferProgress: { _, active in await observed.recordTransfer(active) },
+            progress: { value in await observed.record(value) })
         let values = await observed.snapshot()
+        let transferStates = await observed.transfers()
         XCTAssertEqual(values, [part, part + 17])
+        XCTAssertEqual(transferStates, [false, true, false])
         XCTAssertEqual(fixture.ranges.filter { $0.hasPrefix("bytes=0-") }.count, 1)
+    }
+}
+
+/// Exercises URLSession delegate header validation and actual concurrent request counts.
+private final class SophonChunkTransferFixture: @unchecked Sendable {
+    enum Behavior { case valid, ignore, changeToFull, wrongRange, shortBody, encoded, oversized, invalidLength }
+    let behavior: Behavior
+    let body: Data
+    let delay: TimeInterval
+    private let lock = NSLock()
+    private var running = 0
+    private var peak = 0
+    private var ranges: [String] = []
+
+    init(_ behavior: Behavior = .valid, size: Int = 2 * 1024 * 1024 + 37, delay: TimeInterval = 0.02) {
+        self.behavior = behavior
+        self.delay = delay
+        let part = 512 * 1024
+        var content = Data(capacity: size)
+        for start in stride(from: 0, to: size, by: part) {
+            content.append(Data(repeating: UInt8(start / part), count: min(part, size - start)))
+        }
+        self.body = content
+    }
+
+    func begin(_ range: String) {
+        lock.withLock { running += 1; peak = max(peak, running); ranges.append(range) }
+    }
+
+    func end() { lock.withLock { running -= 1 } }
+
+    func snapshot() -> (running: Int, peak: Int, ranges: [String]) {
+        lock.withLock { (running, peak, ranges) }
+    }
+
+    func reply(_ header: String, url: URL) -> (status: Int, headers: [String: String], bytes: Data) {
+        if url.lastPathComponent.hasPrefix("tiny-") { return (200, ["Content-Length": "1"], Data([0])) }
+        guard header.hasPrefix("bytes="), behavior != .ignore,
+              behavior != .changeToFull || header.hasPrefix("bytes=0-") else {
+            return (200, ["Content-Length": String(body.count)], body)
+        }
+        let bounds = header.dropFirst(6).split(separator: "-").compactMap { Int($0) }
+        guard bounds.count == 2, bounds[0] <= bounds[1], bounds[1] < body.count else { return (416, [:], Data()) }
+        let range = bounds[0]...bounds[1]
+        let total = body.count + (behavior == .wrongRange ? 1 : 0)
+        var headers = ["Content-Range": "bytes \(range.lowerBound)-\(range.upperBound)/\(total)"]
+        var bytes = body.subdata(in: Range(range))
+        if behavior == .shortBody { bytes.removeLast() }
+        if behavior == .encoded { headers["Content-Encoding"] = "gzip" }
+        if behavior == .invalidLength { headers["Content-Length"] = "+\(bytes.count)" }
+        if behavior == .oversized { bytes.append(0) }
+        return (206, headers, bytes)
+    }
+}
+
+private final class SophonChunkTransferProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var fixture: SophonChunkTransferFixture?
+    private let stateLock = NSLock()
+    private var current: SophonChunkTransferFixture?
+
+    static func install(_ value: SophonChunkTransferFixture) { lock.withLock { fixture = value } }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let fixture = Self.lock.withLock { Self.fixture! }
+        let header = request.value(forHTTPHeaderField: "Range") ?? ""
+        let url = request.url!
+        fixture.begin(header)
+        stateLock.withLock { current = fixture }
+        // Vary response order so bytes have to be assembled by offsets.
+        let delay = header.hasPrefix("bytes=524288-") ? fixture.delay * 2 : fixture.delay
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, let value = finishOnce() else { return }
+            let reply = value.reply(header, url: url)
+            let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: reply.headers)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: reply.bytes)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    private func finishOnce() -> SophonChunkTransferFixture? {
+        stateLock.withLock {
+            let value = current
+            current = nil
+            value?.end()
+            return value
+        }
+    }
+    override func stopLoading() { _ = finishOnce() }
+}
+
+final class SophonChunkTransportTests: XCTestCase {
+    private let url = URL(string: "https://chunks.example.invalid/asset")!
+    private func transport(_ fixture: SophonChunkTransferFixture) -> SophonChunkTransport {
+        SophonChunkTransferProtocol.install(fixture)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SophonChunkTransferProtocol.self]
+        return SophonChunkTransport(configuration: config)
+    }
+
+    func testParallelRangesShareSixteenSlotsAndReassembleByOffset() async throws {
+        let fixture = SophonChunkTransferFixture(size: 4 * 1024 * 1024 + 19)
+        let transport = transport(fixture)
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            for n in 0..<5 {
+                let object = url.appendingPathComponent(String(n))
+                group.addTask { try await transport.download(object, compressedSize: fixture.body.count) }
+            }
+            for try await result in group { XCTAssertEqual(result, fixture.body) }
+        }
+        let evidence = fixture.snapshot()
+        XCTAssertEqual(evidence.peak, 16)
+        XCTAssertTrue(evidence.ranges.allSatisfy { $0.hasPrefix("bytes=") })
+    }
+
+    func testPrefersWholeChunkWhenOtherRequestsAlreadyFillThePool() async throws {
+        let fixture = SophonChunkTransferFixture(delay: 0.2)
+        let transport = transport(fixture)
+        let url = self.url
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            for n in 0..<12 {
+                group.addTask { try await transport.download(url.appendingPathComponent("tiny-\(n)"), compressedSize: 1) }
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while fixture.snapshot().running < 12 && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertEqual(fixture.snapshot().running, 12)
+            let bytes = try await transport.download(url, compressedSize: fixture.body.count)
+            XCTAssertEqual(bytes, fixture.body)
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(fixture.snapshot().ranges, Array(repeating: "", count: 13))
+    }
+
+    func testIgnoresRangeUsesOneBoundedBodyAndRemembersOrigin() async throws {
+        let fixture = SophonChunkTransferFixture(.ignore)
+        let transport = transport(fixture)
+        for index in 0..<2 {
+            let result = try await transport.download(url.appendingPathComponent(String(index)), compressedSize: fixture.body.count)
+            XCTAssertEqual(result, fixture.body)
+        }
+        XCTAssertEqual(fixture.snapshot().ranges, ["bytes=0-524287", ""])
+    }
+
+    func testValidatesOnlyTheReassembledObjectAndPropagatesIntegrityFailure() async throws {
+        let fixture = SophonChunkTransferFixture()
+        let transport = transport(fixture)
+        do {
+            _ = try await transport.download(url, compressedSize: fixture.body.count) { bytes in
+                XCTAssertEqual(bytes, fixture.body)
+                throw SophonProtocolError.corrupt("invalid fixture MD5")
+            }
+            XCTFail("Expected content validation to fail")
+        } catch SophonProtocolError.corrupt(let reason) {
+            XCTAssertEqual(reason, "invalid fixture MD5")
+        }
+        let retry = try await transport.download(url, compressedSize: fixture.body.count, useSystemRoute: true) { bytes in
+            Data(bytes.suffix(37))
+        }
+        XCTAssertEqual(retry, Data(fixture.body.suffix(37)))
+    }
+
+    func testRangeIgnoredAfterPartialResponseRefetchesWholeExactlyOnce() async throws {
+        let fixture = SophonChunkTransferFixture(.changeToFull)
+        let result = try await transport(fixture).download(url, compressedSize: fixture.body.count)
+        XCTAssertEqual(result, fixture.body)
+        XCTAssertEqual(fixture.snapshot().ranges.filter(\.isEmpty).count, 1)
+    }
+
+    func testRejectsWrongRangeAndInvalidPayloadLengthsOrEncoding() async throws {
+        for behavior in [SophonChunkTransferFixture.Behavior.wrongRange, .shortBody, .oversized, .encoded, .invalidLength] {
+            let fixture = SophonChunkTransferFixture(behavior)
+            do {
+                _ = try await transport(fixture).download(url, compressedSize: fixture.body.count)
+                XCTFail("Invalid Range response should be rejected")
+            } catch { XCTAssertTrue(error is SophonProtocolError, "\(error)") }
+            XCTAssertEqual(fixture.snapshot().ranges.count, 1)
+        }
+    }
+
+    func testCancellationRemovesWaitingRequestsAndReleasesAllSlots() async throws {
+        let fixture = SophonChunkTransferFixture(size: 1024, delay: 8)
+        let transport = transport(fixture)
+        let url = self.url
+        let operation = Task {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for n in 0..<40 {
+                    group.addTask { _ = try await transport.download(url.appendingPathComponent(String(n)), compressedSize: 1024) }
+                }
+                try await group.waitForAll()
+            }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while fixture.snapshot().running < 16 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(fixture.snapshot().running, 16)
+        operation.cancel()
+        do { try await operation.value; XCTFail("Expected cancellation") }
+        catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertEqual(fixture.snapshot().ranges.count, 16)
+        let retry = SophonChunkTransferFixture(size: 1024)
+        SophonChunkTransferProtocol.install(retry)
+        let recovered = try await transport.download(url, compressedSize: 1024)
+        XCTAssertEqual(recovered, retry.body)
     }
 }

@@ -1,0 +1,417 @@
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 73bdbd5..68b1564 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -621,7 +621,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
+             NSInteger origLevel = [window level];
+             NSInteger newLevel = [window minimumLevelForActive:active];
+ 
+-            if (window.floating)
++            if (window.floating && !(window.fullscreen && macdrv_cocoa_miplay_uses_borderless(window)))
+             {
+                 if (minFloatingLevel <= maxNonfloatingLevel)
+                     minFloatingLevel = maxNonfloatingLevel + 1;
+@@ -696,6 +696,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
+                     [window setLevel:newLevel];
+             }
+         }
++        macdrv_cocoa_miplay_update_presentation(active);
+     }
+ 
+     - (void) adjustWindowLevels
+diff --git a/dlls/winemac.drv/cocoa_fullscreen.h b/dlls/winemac.drv/cocoa_fullscreen.h
+index c1a8677..13560f4 100644
+--- a/dlls/winemac.drv/cocoa_fullscreen.h
++++ b/dlls/winemac.drv/cocoa_fullscreen.h
+@@ -35,4 +35,10 @@ void macdrv_cocoa_fullscreen_transition(NSWindow *window, BOOL entering, BOOL co
+ NSApplicationPresentationOptions macdrv_cocoa_fullscreen_options(NSWindow *window,
+                                                                 NSApplicationPresentationOptions proposed);
+ 
++BOOL macdrv_cocoa_miplay_uses_borderless(NSWindow *window);
++BOOL macdrv_cocoa_miplay_covers_screen(NSWindow *window, NSRect content, NSScreen *screen);
++NSRect macdrv_cocoa_miplay_fullscreen_exit_frame(NSWindow *window, NSRect fallback);
++void macdrv_cocoa_miplay_update_presentation(BOOL active);
++void macdrv_cocoa_miplay_restore_presentation(void);
++
+ #endif
+diff --git a/dlls/winemac.drv/cocoa_fullscreen.m b/dlls/winemac.drv/cocoa_fullscreen.m
+index 2c69ed1..f684837 100644
+--- a/dlls/winemac.drv/cocoa_fullscreen.m
++++ b/dlls/winemac.drv/cocoa_fullscreen.m
+@@ -20,6 +20,8 @@
+  */
+ 
+ #include "config.h"
++#include <stdlib.h>
++#include <string.h>
+ #import <objc/runtime.h>
+ #import "cocoa_app.h"
+ #import "cocoa_window.h"
+@@ -30,6 +32,8 @@
+ {
+ @public
+     BOOL requested, managed, transitioning, failed, suppressed, suspended;
++    BOOL automaticExit;
++    CGDirectDisplayID borderlessExitDisplay;
+     BOOL restoreResizable;
+     NSWindowCollectionBehavior restoreFullscreenBehavior;
+ }
+@@ -42,11 +46,12 @@
+ {
+     NSApplicationPresentationOptions savedOptions;
+     NSWindow *owner;
+-    BOOL owned, failed;
+-    BOOL observingOptions, settingOptions, updateQueued;
++    BOOL owned, ownerBorderless, failed;
++    BOOL observingOptions, settingOptions, updateQueued, screenUpdateQueued;
+ }
+ + (instancetype) sharedController;
+ - (void) update;
++- (void) restoreBorderless;
+ @end
+ 
+ static char presentation_options_context;
+@@ -59,6 +64,45 @@ int macdrv_cocoa_fullscreen_available(void)
+     return FALSE;
+ }
+ 
++/* Only the signed window bundle selected by MiPlay's loader opts in. Other
++ * processes in the prefix can inherit the same environment. */
++static BOOL miplay_game_window_process(void)
++{
++    static dispatch_once_t once;
++    static BOOL matches;
++    dispatch_once(&once, ^{
++        const char *expected = getenv("MIPLAY_GUI_GAME_BUNDLE_EXECUTABLE");
++        const char *actual = NSBundle.mainBundle.executablePath.fileSystemRepresentation;
++        NSString *identifier = NSBundle.mainBundle.bundleIdentifier;
++        matches = expected && expected[0] == '/' && actual && !strcmp(actual, expected) &&
++                  [identifier hasPrefix:@"dev.miplay.game."] && [identifier hasSuffix:@".window"];
++    });
++    return matches;
++}
++
++static BOOL miplay_borderless_on_screen(NSWindow *window, NSScreen *screen)
++{
++    if (!macdrv_cocoa_fullscreen_available() || !miplay_game_window_process() || !screen ||
++        window.parentWindow ||
++        (window.styleMask & (NSWindowStyleMaskTitled | NSWindowStyleMaskUtilityWindow |
++                             NSWindowStyleMaskNonactivatingPanel)))
++        return NO;
++    if (@available(macOS 12.0, *)) return screen.safeAreaInsets.top > 0;
++    return NO;
++}
++
++BOOL macdrv_cocoa_miplay_uses_borderless(NSWindow *window)
++{
++    return miplay_borderless_on_screen(window, window.screen);
++}
++
++BOOL macdrv_cocoa_miplay_covers_screen(NSWindow *window, NSRect content, NSScreen *screen)
++{
++    /* Allow at most one point of rounding from Wine's fractional frame. */
++    return !(window.styleMask & NSWindowStyleMaskFullScreen) && miplay_borderless_on_screen(window, screen) &&
++           NSContainsRect(NSInsetRect(content, -1, -1), screen.frame);
++}
++
+ static WineDarwinFullscreenState *fullscreen_state(NSWindow *window, BOOL create)
+ {
+     static char state_key;
+@@ -75,6 +119,29 @@ static WineDarwinFullscreenState *fullscreen_state(NSWindow *window, BOOL create
+     return state;
+ }
+ 
++static CGDirectDisplayID screen_display_id(NSScreen *screen)
++{
++    return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
++}
++
++NSRect macdrv_cocoa_miplay_fullscreen_exit_frame(NSWindow *window, NSRect fallback)
++{
++    WineDarwinFullscreenState *state = fullscreen_state(window, NO);
++    if (!state || !state->requested || !state->borderlessExitDisplay) return fallback;
++
++    /* AppKit restores the old window frame on exit, possibly on another display. */
++    NSArray<NSScreen *> *screens = NSScreen.screens;
++    NSScreen *fallbackScreen = screens.firstObject;
++    CGDirectDisplayID currentDisplay = screen_display_id(window.screen);
++    for (NSScreen *screen in screens)
++    {
++        CGDirectDisplayID display = screen_display_id(screen);
++        if (display == state->borderlessExitDisplay) return screen.frame;
++        if (display == currentDisplay) fallbackScreen = screen;
++    }
++    return fallbackScreen ? fallbackScreen.frame : fallback;
++}
++
+ BOOL macdrv_cocoa_fullscreen_managed(NSWindow *window)
+ {
+     WineDarwinFullscreenState *state = fullscreen_state(window, NO);
+@@ -101,6 +168,12 @@ BOOL macdrv_cocoa_fullscreen_managed(NSWindow *window)
+                                 NSWindowDidDeminiaturizeNotification, NSWindowDidChangeOcclusionStateNotification])
+             [center addObserver:self selector:@selector(activated:) name:name object:nil];
+         [center addObserver:self selector:@selector(suspended:) name:NSApplicationWillResignActiveNotification object:nil];
++        if (miplay_game_window_process())
++        {
++            [center addObserver:self selector:@selector(suspended:) name:NSApplicationWillHideNotification object:nil];
++            [center addObserver:self selector:@selector(screensChanged:) name:NSWindowDidChangeScreenNotification object:nil];
++            [center addObserver:self selector:@selector(screensChanged:) name:NSApplicationDidChangeScreenParametersNotification object:NSApp];
++        }
+         [center addObserver:self selector:@selector(suspended:) name:NSWindowDidResignKeyNotification object:nil];
+         [center addObserver:self selector:@selector(closing:) name:NSWindowWillCloseNotification object:nil];
+         [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(activated:)
+@@ -152,6 +225,7 @@ BOOL macdrv_cocoa_fullscreen_managed(NSWindow *window)
+     {
+         [self setOptions:savedOptions];
+         owned = NO;
++        ownerBorderless = NO;
+         [owner release];
+         owner = nil;
+         return YES;
+@@ -163,13 +237,24 @@ BOOL macdrv_cocoa_fullscreen_managed(NSWindow *window)
+     }
+ }
+ 
++- (void) restoreBorderless
++{
++    if (ownerBorderless) [self restore];
++}
++
+ - (void) update
+ {
+     NSWindow *window = NSApp.keyWindow;
+     WineDarwinFullscreenState *state = fullscreen_state(window, NO);
+-    BOOL eligible = NSApp.active && state && state->managed && !state->transitioning && !state->failed &&
+-                    window.visible && window.onActiveSpace && !window.miniaturized &&
+-                    (window.styleMask & NSWindowStyleMaskFullScreen);
++    BOOL borderless = [window isKindOfClass:[WineWindow class]] && [(WineWindow *)window isFullscreen] &&
++                      macdrv_cocoa_miplay_uses_borderless(window) &&
++                      !(window.styleMask & NSWindowStyleMaskFullScreen) &&
++                      !(NSApp.presentationOptions & NSApplicationPresentationFullScreen) &&
++                      ![[WineApplicationController sharedController] areDisplaysCaptured];
++    BOOL native = state && state->managed && !state->transitioning && !state->failed &&
++                  (window.styleMask & NSWindowStyleMaskFullScreen);
++    BOOL eligible = NSApp.active && window.visible && window.onActiveSpace && !window.miniaturized &&
++                    (borderless || native);
+     if (!eligible)
+     {
+         [self restore];
+@@ -177,11 +262,12 @@ BOOL macdrv_cocoa_fullscreen_managed(NSWindow *window)
+         return;
+     }
+     if (failed) return;
+-    if (owned && owner != window && ![self restore]) return;
++    if (owned && (owner != window || ownerBorderless != borderless) && ![self restore]) return;
+     if (!owned)
+     {
+         savedOptions = NSApp.presentationOptions;
+         owner = [window retain];
++        ownerBorderless = borderless;
+         owned = YES;
+     }
+     @try
+@@ -190,6 +276,10 @@ BOOL macdrv_cocoa_fullscreen_managed(NSWindow *window)
+         NSApplicationPresentationOptions controlled = NSApplicationPresentationHideDock |
+             NSApplicationPresentationAutoHideDock | NSApplicationPresentationHideMenuBar |
+             NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideToolbar;
++        if (borderless)
++            options = (savedOptions & ~(NSApplicationPresentationAutoHideDock |
++                                        NSApplicationPresentationAutoHideMenuBar)) |
++                      NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+ #ifdef MAC_OS_VERSION_27_0
+         if (@available(macOS 27.0, *)) controlled |= NSApplicationPresentationDisableScreenCornerInteractions;
+ #endif
+@@ -215,6 +305,24 @@ BOOL macdrv_cocoa_fullscreen_managed(NSWindow *window)
+     });
+ }
+ 
++- (void) screensChanged:(NSNotification*)notification
++{
++    if ([notification.name isEqualToString:NSWindowDidChangeScreenNotification] &&
++        ![notification.object isKindOfClass:[WineWindow class]]) return;
++    if (screenUpdateQueued) return;
++    screenUpdateQueued = YES;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        screenUpdateQueued = NO;
++        for (NSWindow *window in NSApp.windows)
++        {
++            if (![window isKindOfClass:[WineWindow class]]) continue;
++            [(WineWindow *)window updateFullscreen];
++            macdrv_cocoa_fullscreen_reconcile(window);
++        }
++        [[WineApplicationController sharedController] adjustWindowLevels];
++    });
++}
++
+ - (void) suspended:(NSNotification*)notification
+ {
+     if (notification.object == NSApp || notification.object == owner) [self restore];
+@@ -227,6 +335,20 @@ BOOL macdrv_cocoa_fullscreen_managed(NSWindow *window)
+ 
+ @end
+ 
++void macdrv_cocoa_miplay_update_presentation(BOOL active)
++{
++    if (!macdrv_cocoa_fullscreen_available() || !miplay_game_window_process()) return;
++    WineDarwinFullscreenPresentation *presentation = [WineDarwinFullscreenPresentation sharedController];
++    if (active) [presentation update];
++    else [presentation restoreBorderless];
++}
++
++void macdrv_cocoa_miplay_restore_presentation(void)
++{
++    if (macdrv_cocoa_fullscreen_available() && miplay_game_window_process())
++        [[WineDarwinFullscreenPresentation sharedController] restoreBorderless];
++}
++
+ NSRect macdrv_cocoa_fullscreen_confinement(NSWindow *window, NSRect requested)
+ {
+     NSRect screen;
+@@ -260,10 +382,16 @@ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
+     BOOL native = !!(window.styleMask & NSWindowStyleMaskFullScreen);
+     if (!state || state->transitioning || state->failed) return;
+ 
+-    if (!state->requested)
++    /* AppKit places a native fullscreen Space below the camera housing.
++     * Keep the requested Wine window borderless on a notched display. */
++    NSScreen *screen = window.screen;
++    BOOL borderless = state->requested && miplay_borderless_on_screen(window, screen);
++    if (!state->requested || borderless)
+     {
+         if (native && state->managed)
+         {
++            state->automaticExit = TRUE;
++            state->borderlessExitDisplay = borderless ? screen_display_id(screen) : kCGNullDirectDisplay;
+             state->transitioning = TRUE;
+             [window toggleFullScreen:nil];
+         }
+@@ -316,14 +444,15 @@ void macdrv_cocoa_fullscreen_transition(NSWindow *window, BOOL entering, BOOL co
+     if ((!entering && !failed) || (entering && failed))
+     {
+         state->managed = FALSE;
+-        /* Wine temporarily closes a native window while hiding it. That is
+-         * not a user request to leave fullscreen when it is shown again. */
+-        state->suppressed = state->requested && !state->suspended;
++        /* Hiding a window or switching its fullscreen mode keeps Win32 intent. */
++        state->suppressed = state->requested && !state->suspended && !state->automaticExit;
+         if (!state->restoreResizable)
+             [window setStyleMask:window.styleMask & ~NSWindowStyleMaskResizable];
+         [window setCollectionBehavior:(window.collectionBehavior & ~(NSWindowCollectionBehaviorFullScreenPrimary |
+                                      NSWindowCollectionBehaviorFullScreenAuxiliary)) | state->restoreFullscreenBehavior];
+     }
++    state->automaticExit = FALSE;
++    state->borderlessExitDisplay = kCGNullDirectDisplay;
+     [[WineDarwinFullscreenPresentation sharedController] update];
+     dispatch_async(dispatch_get_main_queue(), ^{
+         macdrv_cocoa_fullscreen_reconcile(window);
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 61e8f37..5df00f4 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1196,7 +1196,7 @@ static inline BOOL stage_manager_enabled(void)
+ 
+             captured = (fullscreen || [self screen]) && [[WineApplicationController sharedController] areDisplaysCaptured];
+ 
+-            if (captured || fullscreen)
++            if (captured || (fullscreen && !macdrv_cocoa_miplay_uses_borderless(self)))
+             {
+                 if (captured)
+                     level = CGShieldingWindowLevel() + 1; /* Need +1 or we don't get mouse moves */
+@@ -1292,14 +1292,12 @@ static inline BOOL stage_manager_enabled(void)
+                          */
+                         if (stage_manager_enabled())
+                         {
+-                            [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
+-                            [super miniaturize:nil];
++                            [self miniaturizeForWin32];
+                         }
+                     }
+                     else
+                     {
+-                        [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
+-                        [super miniaturize:nil];
++                        [self miniaturizeForWin32];
+                         discard |= event_mask_for_type(WINDOW_BROUGHT_FORWARD) |
+                                    event_mask_for_type(WINDOW_GOT_FOCUS) |
+                                    event_mask_for_type(WINDOW_LOST_FOCUS);
+@@ -1766,8 +1764,7 @@ static inline BOOL stage_manager_enabled(void)
+ 
+             if (pendingMinimize)
+             {
+-                [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
+-                [super miniaturize:nil];
++                [self miniaturizeForWin32];
+                 pendingMinimize = FALSE;
+             }
+ 
+@@ -1843,7 +1840,9 @@ static inline BOOL stage_manager_enabled(void)
+     - (void) updateFullscreen
+     {
+         NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
+-        BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) && screen_covered_by_rect(contentRect, [NSScreen screens]);
++        BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) &&
++                             (screen_covered_by_rect(contentRect, [NSScreen screens]) ||
++                              macdrv_cocoa_miplay_covers_screen(self, contentRect, self.screen));
+ 
+         if (nowFullscreen != fullscreen)
+         {
+@@ -2328,6 +2327,7 @@ static inline BOOL stage_manager_enabled(void)
+         NSArray* screens = [NSScreen screens];
+         NSRect contentRect = [self contentRectForFrameRect:frameRect];
+         if (!screen_covered_by_rect(contentRect, screens) &&
++            !macdrv_cocoa_miplay_covers_screen(self, contentRect, screen) &&
+             frame_intersects_screens(frameRect, screens))
+             frameRect = [super constrainFrameRect:frameRect toScreen:screen];
+         return frameRect;
+@@ -2492,6 +2492,13 @@ static inline BOOL stage_manager_enabled(void)
+         }
+     }
+ 
++    - (void) miniaturizeForWin32
++    {
++        macdrv_cocoa_miplay_restore_presentation();
++        [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
++        [super miniaturize:nil];
++    }
++
+     - (void) miniaturize:(id)sender
+     {
+         /* When Stage Manager is enabled, miniaturize: just moves the app/window to
+@@ -2500,6 +2507,7 @@ static inline BOOL stage_manager_enabled(void)
+          */
+         if (stage_manager_enabled())
+         {
++            macdrv_cocoa_miplay_restore_presentation();
+             [super miniaturize:sender];
+             return;
+         }
+@@ -2514,7 +2522,10 @@ static inline BOOL stage_manager_enabled(void)
+     - (void) toggleFullScreen:(id)sender
+     {
+         if (!self.disabled && !maximized)
++        {
++            macdrv_cocoa_miplay_restore_presentation();
+             [super toggleFullScreen:sender];
++        }
+     }
+ 
+     - (void) windowDidDrawContent
+@@ -2815,7 +2826,7 @@ static inline BOOL stage_manager_enabled(void)
+     - (void) windowDidExitFullScreen:(NSNotification*)notification
+     {
+         exitingFullScreen = FALSE;
+-        [self setFrameAndWineFrame:nonFullscreenFrame];
++        [self setFrameAndWineFrame:macdrv_cocoa_miplay_fullscreen_exit_frame(self, nonFullscreenFrame)];
+         [self windowDidResize:nil];
+         macdrv_cocoa_fullscreen_transition(self, NO, YES, NO);
+         if (pendingOrderOut)
+@@ -2960,7 +2971,8 @@ static inline BOOL stage_manager_enabled(void)
+     {
+         exitingFullScreen = TRUE;
+         macdrv_cocoa_fullscreen_transition(self, NO, NO, NO);
+-        [self postWindowFrameChanged:nonFullscreenFrame fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
++        NSRect frame = macdrv_cocoa_miplay_fullscreen_exit_frame(self, nonFullscreenFrame);
++        [self postWindowFrameChanged:frame fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
+     }
+ 
+     - (NSApplicationPresentationOptions) window:(NSWindow*)window

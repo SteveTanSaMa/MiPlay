@@ -29,12 +29,12 @@ public actor GameRegistry {
 
         public var errorDescription: String? {
             switch self {
-            case .gameAlreadyExists(let type): return "游戏已存在: \(type.displayName)"
-            case .gameNotFound(let id): return "游戏未找到: \(id)"
-            case .invalidPath(let path): return "无效路径: \(path)"
-            case .permissionRequired(let detail): return "需要重新授权游戏目录: \(detail)"
-            case .persistenceFailed(let detail): return "持久化失败: \(detail)"
-            case .recoveryRequired(let detail): return "应用数据恢复未完成: \(detail)"
+            case .gameAlreadyExists(let type): return L10n.text("游戏已存在: %@", String(describing: type.displayName))
+            case .gameNotFound(let id): return L10n.text("游戏未找到: %@", String(describing: id))
+            case .invalidPath(let path): return L10n.text("无效路径: %@", String(describing: path))
+            case .permissionRequired(let detail): return L10n.text("需要重新授权游戏目录: %@", String(describing: detail))
+            case .persistenceFailed(let detail): return L10n.text("持久化失败: %@", String(describing: detail))
+            case .recoveryRequired(let detail): return L10n.text("应用数据恢复未完成: %@", String(describing: detail))
             }
         }
     }
@@ -50,11 +50,14 @@ public actor GameRegistry {
         public let sequence: UInt64
         public let game: Game
         public let occurredAt: Date
+        /// A diagnostic from this event's process exit, independent of saved history.
+        public let processExitFailure: String?
 
-        public init(sequence: UInt64, game: Game, occurredAt: Date = Date()) {
+        public init(sequence: UInt64, game: Game, occurredAt: Date = Date(), processExitFailure: String? = nil) {
             self.sequence = sequence
             self.game = game
             self.occurredAt = occurredAt
+            self.processExitFailure = processExitFailure
         }
     }
 
@@ -129,7 +132,7 @@ public actor GameRegistry {
                 }
                 if let collision = newDefaults.first(where: { existingIDs.contains($0.id) }) {
                     games = data.games
-                    catalogMigrationFailure = RegistrationError.recoveryRequired("新游戏的标识已被现有记录占用：\(collision.id)")
+                    catalogMigrationFailure = RegistrationError.recoveryRequired(L10n.text("新游戏的标识已被现有记录占用：%@", String(describing: collision.id)))
                 } else {
                     var needsMigrationWrite = data.knownBuiltInGameTypes == nil || !newDefaults.isEmpty
                     var updatedCatalog = oldCatalog
@@ -221,13 +224,23 @@ public actor GameRegistry {
 
     // MARK: - Persistence and events
 
-    internal func persistLibrary(knownBuiltInGameTypes: [String]? = nil) async throws {
+    internal func persistLibrary(knownBuiltInGameTypes: [String]? = nil,
+                                 resolvingBookmarkRecoveryFor gameID: String? = nil) async throws {
         do {
             let gamesSnapshot = games
             try await persistenceStore.updateAppData { appData in
                 appData.games = gamesSnapshot
                 if let knownBuiltInGameTypes {
                     appData.knownBuiltInGameTypes = knownBuiltInGameTypes
+                }
+                if let gameID {
+                    let resolvedAt = Date()
+                    for index in appData.recoveryRecords.indices {
+                        let record = appData.recoveryRecords[index]
+                        if record.kind == "bookmarkRefresh", record.gameID == gameID, record.resolvedAt == nil {
+                            appData.recoveryRecords[index].resolvedAt = resolvedAt
+                        }
+                    }
                 }
             }
         } catch {
@@ -236,9 +249,9 @@ public actor GameRegistry {
         }
     }
 
-    internal func emit(_ game: Game) {
+    internal func emit(_ game: Game, processExitFailure: String? = nil) {
         sequence += 1
-        let event = RegistryEvent(sequence: sequence, game: game)
+        let event = RegistryEvent(sequence: sequence, game: game, processExitFailure: processExitFailure)
         eventContinuation?.yield(event)
         for continuation in eventSubscribers.values {
             continuation.yield(event)

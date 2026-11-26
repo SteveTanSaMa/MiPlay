@@ -23,19 +23,101 @@ public final class ApplicationLauncher: Sendable {
 
         public var errorDescription: String? {
             switch self {
-            case .notLaunched: return "LaunchServices 未能启动游戏应用"
-            case .invalidBundle(let detail): return "游戏启动应用不可用: \(detail)"
-            case .handshakeFailed(let reason): return "游戏启动器确认失败（尚未启动 Wine）: \(reason)"
+            case .notLaunched: return L10n.text("LaunchServices 未能启动游戏应用")
+            case .invalidBundle(let detail): return L10n.text("游戏启动应用不可用: %@", String(describing: detail))
+            case .handshakeFailed(let reason): return L10n.text("游戏启动器确认失败（尚未启动 Wine）: %@", String(describing: reason))
             }
         }
     }
 
-    /// One exit fact for a LaunchServices-launched game.
+    /// One exit fact reported by GameLauncher.
     public struct ExitResult: Sendable {
         /// -1 表示未取得有效状态；不伪造 signal:0 或成功退出。
         public let statusCode: Int32
         public let terminatedBySignal: Bool
         public let output: String
+    }
+
+    /// The latest local raw output for one game and region. Structured log
+    /// exports never read this file.
+    nonisolated struct GameOutputLog: Sendable {
+        let url: URL
+        var directory: URL { url.deletingLastPathComponent() }
+
+        init?(context: GameLogContext, logs: URL) {
+            let support = logs.deletingLastPathComponent()
+            guard (try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)) != nil,
+                  let canonical = realpath(support.path, nil) else { return nil }
+            defer { free(canonical) }
+            // Foundation can preserve the /var alias. Resolve the authorized
+            // Support directory before enforcing no symlinks below that root.
+            let root = URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
+                .appendingPathComponent(logs.lastPathComponent, isDirectory: true)
+            let directory = context.directory(in: root)
+            guard Self.ensureOwnedDirectory(root), Self.ensureOwnedDirectory(directory.deletingLastPathComponent()),
+                  Self.ensureOwnedDirectory(directory) else { return nil }
+            url = directory.appendingPathComponent("launch.log")
+        }
+
+        static func ensureOwnedDirectory(_ directory: URL) -> Bool {
+            if mkdir(directory.path, 0o700) != 0 && errno != EEXIST { return false }
+            var info = stat()
+            return lstat(directory.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid()
+        }
+
+        func prepareForLaunch() -> Bool {
+            guard let file = openFile(flags: O_CREAT) else { return false }
+            return (try? file.truncate(atOffset: 0)) != nil
+        }
+
+        /// Direct Wine writes to ProcessManager's pipes. A direct helper also
+        /// writes the game stream to this file, leaving its own stderr in the
+        /// pipes. Save the captured bytes once both have finished.
+        func finishDirectOutput(_ captured: String) -> String {
+            guard let file = openFile(flags: O_APPEND) else { return captured }
+            let gameOutput = String(decoding: (try? file.readToEnd()) ?? Data(), as: UTF8.self)
+            guard !captured.isEmpty else { return gameOutput }
+            let extra = gameOutput.isEmpty || gameOutput.hasSuffix("\n") ? captured : "\n" + captured
+            try? file.write(contentsOf: Data(extra.utf8))
+            return gameOutput + extra
+        }
+
+        private func openFile(flags: Int32) -> FileHandle? {
+            let descriptor = open(url.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK | flags, 0o600)
+            guard descriptor >= 0 else { return nil }
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_nlink == 1, info.st_uid == getuid(), fchmod(descriptor, 0o600) == 0 else {
+                close(descriptor)
+                return nil
+            }
+            return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        }
+    }
+
+    /// A direct child helper receives a private status path for this attempt.
+    /// Failure to prepare it only makes the exit status unavailable.
+    nonisolated final class DirectHelperStatus: Sendable {
+        let statusURL: URL?
+
+        init(temporaryRoot: URL = FileManager.default.temporaryDirectory) {
+            let directory = temporaryRoot.appendingPathComponent("MiPlay-Exit-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])
+                statusURL = directory.appendingPathComponent("launch.status")
+            } catch {
+                statusURL = nil
+            }
+        }
+
+        func exitResult(output: String) -> ExitResult {
+            ApplicationLauncher.helperExitResult(statusURL: statusURL, output: output)
+        }
+
+        deinit {
+            if let statusURL { try? FileManager.default.removeItem(at: statusURL.deletingLastPathComponent()) }
+        }
     }
 
     nonisolated public init() {}
@@ -80,9 +162,16 @@ public final class ApplicationLauncher: Sendable {
     /// contains, so GameLauncher can unset the additional inherited keys.
     /// The relay is always present, including an empty list for LSFG/HUD off.
     nonisolated static func launchServicesEnvironment(_ prepared: [String: String]) throws -> [String: String] {
-        let keys = prepared.keys.filter { key in
+        var environment = prepared
+        // Only GameLauncher can turn the managed VKD3D relay into a dyld path
+        // for Wine. A raw path would already influence the helper at startup.
+        environment.removeValue(forKey: "DYLD_LIBRARY_PATH")
+        let keys = environment.keys.filter { key in
             key.hasPrefix("MTL_") || key.hasPrefix("METAL_") || key.hasPrefix("DYLD_") ||
             key.hasPrefix("LSFGM_") || key.hasPrefix("MIPLAY_LSFG_") || key == "DISABLE_LSFGM" ||
+            key == "MIPLAY_GAME_EXECUTABLE" || key == "MIPLAY_WAIT_WINESERVER" ||
+            key == "MIPLAY_DUALSENSE_DIR" || key == "MIPLAY_FIRST_FRAME_PATH" || key.hasPrefix("MIPLAY_GUI_GAME_") ||
+            key.hasPrefix("MIPLAY_MEMORY_") ||
             GraphicsLaunchEnvironment.isControlledKey(key)
         }.sorted()
         for key in keys {
@@ -90,14 +179,13 @@ public final class ApplicationLauncher: Sendable {
             guard !bytes.isEmpty, bytes.count <= 255,
                   bytes.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
                       (48...57).contains($0) || $0 == 95 }) else {
-                throw ApplicationLaunchError.handshakeFailed("运行环境变量名无效")
+                throw ApplicationLaunchError.handshakeFailed(L10n.text("运行环境变量名无效"))
             }
         }
         let allowlist = keys.joined(separator: ",")
         guard allowlist.utf8.count <= 16_384 else {
-            throw ApplicationLaunchError.handshakeFailed("运行环境变量清单过长")
+            throw ApplicationLaunchError.handshakeFailed(L10n.text("运行环境变量清单过长"))
         }
-        var environment = prepared
         environment[runtimeVariableAllowlistKey] = allowlist
         return environment
     }
@@ -109,7 +197,8 @@ public final class ApplicationLauncher: Sendable {
         arguments: [String],
         environment: [String: String],
         logURL: URL,
-        statusURL: URL
+        statusURL: URL,
+        logIsPrepared: Bool = false
     ) async throws -> pid_t {
         try Task.checkCancellation()
         // Reject missing/incomplete generated apps locally. Passing a missing
@@ -119,13 +208,13 @@ public final class ApplicationLauncher: Sendable {
         guard bundleURL.isFileURL,
               FileManager.default.fileExists(atPath: bundleURL.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            throw ApplicationLaunchError.invalidBundle("\(bundleURL.lastPathComponent) 不存在")
+            throw ApplicationLaunchError.invalidBundle(L10n.text("%@ 不存在", String(describing: bundleURL.lastPathComponent)))
         }
         guard let executable = Bundle(url: bundleURL)?.executableURL,
               FileManager.default.isExecutableFile(atPath: executable.path) else {
-            throw ApplicationLaunchError.invalidBundle("\(bundleURL.lastPathComponent) 缺少可执行启动器")
+            throw ApplicationLaunchError.invalidBundle(L10n.text("%@ 缺少可执行启动器", String(describing: bundleURL.lastPathComponent)))
         }
-        try Self.prepareSessionFiles(logURL: logURL, statusURL: statusURL)
+        try Self.prepareSessionFiles(logURL: logIsPrepared ? nil : logURL, statusURL: statusURL)
         let token = UUID()
         let receiptURL = statusURL.deletingLastPathComponent()
             .appendingPathComponent(".miplay-launch-\(token.uuidString).pid")
@@ -156,13 +245,13 @@ public final class ApplicationLauncher: Sendable {
             try Task.checkCancellation()
             if let text = try Self.readLaunchReceipt(at: receiptURL) {
                 guard let receipt = LaunchReceipt(contents: text, expectedToken: token) else {
-                    throw ApplicationLaunchError.handshakeFailed("启动回执无效或不属于本次会话")
+                    throw ApplicationLaunchError.handshakeFailed(L10n.text("启动回执无效或不属于本次会话"))
                 }
                 let group = getpgid(receipt.pid)
                 let processExited = group == -1 && errno == ESRCH
                 let terminal = Self.readExitStatus(at: statusURL) != nil
                 guard receipt.matches(observedProcessGroup: processExited ? nil : group, hasTerminalStatus: terminal) else {
-                    throw ApplicationLaunchError.handshakeFailed("启动器进程组与回执不一致")
+                    throw ApplicationLaunchError.handshakeFailed(L10n.text("启动器进程组与回执不一致"))
                 }
                 if !processExited {
                     // Once this atomic write succeeds, ownership is handed to
@@ -175,7 +264,7 @@ public final class ApplicationLauncher: Sendable {
             if let error = request.error { throw error }
             try await Task.sleep(for: .milliseconds(20))
         }
-        throw ApplicationLaunchError.handshakeFailed("等待启动器回执超时")
+        throw ApplicationLaunchError.handshakeFailed(L10n.text("等待启动器回执超时"))
     }
 
     /// Receipts are tiny regular files atomically published by the helper.
@@ -184,19 +273,19 @@ public final class ApplicationLauncher: Sendable {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else {
             if errno == ENOENT { return nil }
-            throw ApplicationLaunchError.handshakeFailed("无法读取启动回执")
+            throw ApplicationLaunchError.handshakeFailed(L10n.text("无法读取启动回执"))
         }
         defer { close(fd) }
         var metadata = stat()
         guard fstat(fd, &metadata) == 0,
               metadata.st_mode & S_IFMT == S_IFREG,
               metadata.st_uid == getuid(), metadata.st_size > 0, metadata.st_size <= 256 else {
-            throw ApplicationLaunchError.handshakeFailed("启动回执不是有效的普通文件")
+            throw ApplicationLaunchError.handshakeFailed(L10n.text("启动回执不是有效的普通文件"))
         }
         var buffer = [UInt8](repeating: 0, count: 256)
         let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
         guard count == Int(metadata.st_size), let text = String(bytes: buffer.prefix(count), encoding: .utf8) else {
-            throw ApplicationLaunchError.handshakeFailed("启动回执内容不完整")
+            throw ApplicationLaunchError.handshakeFailed(L10n.text("启动回执内容不完整"))
         }
         return text
     }
@@ -206,7 +295,7 @@ public final class ApplicationLauncher: Sendable {
     nonisolated static func publishLaunchAcceptance(token: UUID, at url: URL) throws {
         let temporary = URL(fileURLWithPath: url.path + ".tmp")
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw ApplicationLaunchError.handshakeFailed("无法创建启动确认") }
+        guard fd >= 0 else { throw ApplicationLaunchError.handshakeFailed(L10n.text("无法创建启动确认")) }
         var bytes = Array((token.uuidString + "\n").utf8)
         var offset = 0
         while offset < bytes.count {
@@ -218,11 +307,11 @@ public final class ApplicationLauncher: Sendable {
         let closed = close(fd)
         guard offset == bytes.count, closed == 0 else {
             unlink(temporary.path)
-            throw ApplicationLaunchError.handshakeFailed("无法写入启动确认")
+            throw ApplicationLaunchError.handshakeFailed(L10n.text("无法写入启动确认"))
         }
         guard rename(temporary.path, url.path) == 0 else {
             unlink(temporary.path)
-            throw ApplicationLaunchError.handshakeFailed("无法发布启动确认")
+            throw ApplicationLaunchError.handshakeFailed(L10n.text("无法发布启动确认"))
         }
     }
 
@@ -251,7 +340,11 @@ public final class ApplicationLauncher: Sendable {
     /// file is an unknown exit (-1), not a fabricated signal or clean exit.
     public nonisolated func exitResult(logURL: URL, statusURL: URL) -> ExitResult {
         let output = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
-        guard let status = Self.readExitStatus(at: statusURL) else {
+        return Self.helperExitResult(statusURL: statusURL, output: output)
+    }
+
+    private nonisolated static func helperExitResult(statusURL: URL?, output: String) -> ExitResult {
+        guard let statusURL, let status = readExitStatus(at: statusURL) else {
             return ExitResult(statusCode: -1, terminatedBySignal: false, output: output)
         }
         return ExitResult(statusCode: status.code, terminatedBySignal: status.signaled, output: output)
@@ -271,11 +364,11 @@ public final class ApplicationLauncher: Sendable {
 
     /// Reset before LaunchServices starts the wrapper, including when the
     /// wrapper itself is killed before it can write a terminal status.
-    nonisolated static func prepareSessionFiles(logURL: URL, statusURL: URL) throws {
+    nonisolated static func prepareSessionFiles(logURL: URL?, statusURL: URL) throws {
         if FileManager.default.fileExists(atPath: statusURL.path) {
             try FileManager.default.removeItem(at: statusURL)
         }
-        try Data().write(to: logURL, options: .atomic)
+        if let logURL { try Data().write(to: logURL, options: .atomic) }
     }
 
     /// Terminates the game's process group. The GameLauncher entry is a

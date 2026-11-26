@@ -2,6 +2,19 @@
 import XCTest
 @testable import MiPlay
 
+nonisolated func shellQuote(_ value: String) -> String {
+    "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+}
+
+/// Progress rows may contain any two file counts or group indices.
+nonisolated func matchesLocalizedProgress(_ message: String, key: String) -> Bool {
+    let number = "<count>"
+    let formatted = L10n.text(key, number, number)
+    let pattern = NSRegularExpression.escapedPattern(for: formatted)
+        .replacingOccurrences(of: NSRegularExpression.escapedPattern(for: number), with: "[0-9]+")
+    return message.range(of: "^" + pattern + "$", options: .regularExpression) != nil
+}
+
 @MainActor extension MiPlayCoreTests {
     struct SchedulerFixture {
         let scheduler: TaskScheduler
@@ -24,7 +37,9 @@ import XCTest
         integrityManifests: [GameType: FileIntegrityVerifier.Manifest] = [:],
         store: PersistenceStore? = nil,
         networkProvider: NetworkDownloadProvider? = nil,
-        backgroundFFmpegPath: String? = nil
+        backgroundFFmpegPath: String? = nil,
+        bookmarkResolver: BookmarkResolver = .system,
+        sophonSession: URLSession = .shared
     ) async throws -> SchedulerFixture {
         let persistence: PersistenceStore
         if let store {
@@ -40,7 +55,7 @@ import XCTest
             try await persistence.writeAppData(data)
         }
 
-        let fileSystem = GameFileSystemRepository(appSupportDirectory: try makeTemporaryDirectory())
+        let fileSystem = GameFileSystemRepository(appSupportDirectory: try makeTemporaryDirectory(), bookmarkResolver: bookmarkResolver)
         let process = ProcessManager()
         let logger = LogWriter(fileSystemRepository: fileSystem)
         let network = networkProvider ?? NetworkDownloadProvider()
@@ -115,7 +130,7 @@ import XCTest
             persistenceStore: persistence,
             logWriter: logger,
             wineVersionManager: wineManager,
-            backgroundMediaService: backgroundMediaService
+            backgroundMediaService: backgroundMediaService, sophonSession: sophonSession
         )
         await registry.initialize()
         return SchedulerFixture(
@@ -145,11 +160,18 @@ import XCTest
         throw TestTimeout.taskDidNotFinish(id)
     }
 
-    func makeTemporaryDirectory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MiPlayTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    func makeTemporaryDirectory(in parent: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        let url = parent.appendingPathComponent("MiPlayTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         return url
+    }
+
+    /// Run the same installation fixtures on a mounted filesystem when requested.
+    func makeSophonInstallTestDirectory() throws -> URL {
+        guard let path = ProcessInfo.processInfo.environment["MIPLAY_SOPHON_TEST_VOLUME"] else {
+            return try makeTemporaryDirectory()
+        }
+        return try makeTemporaryDirectory(in: URL(fileURLWithPath: path, isDirectory: true))
     }
 
     func makeWineNetwork(
@@ -494,6 +516,7 @@ final class MockURLProtocol: URLProtocol {
         let data: Data
         let statusCode: Int
         let delay: TimeInterval
+        let deliveryGate: DispatchGroup?
         let chunkDelay: TimeInterval
         let responseURL: URL?
         let responseIsHTTP: Bool
@@ -503,6 +526,7 @@ final class MockURLProtocol: URLProtocol {
             data: Data,
             statusCode: Int = 200,
             delay: TimeInterval = 0,
+            deliveryGate: DispatchGroup? = nil,
             chunkDelay: TimeInterval = 0,
             responseURL: URL? = nil,
             responseIsHTTP: Bool = true,
@@ -511,6 +535,7 @@ final class MockURLProtocol: URLProtocol {
             self.data = data
             self.statusCode = statusCode
             self.delay = delay
+            self.deliveryGate = deliveryGate
             self.chunkDelay = chunkDelay
             self.responseURL = responseURL
             self.responseIsHTTP = responseIsHTTP
@@ -547,6 +572,7 @@ final class MockURLProtocol: URLProtocol {
         // 传输结束之后，测试观察不到持续进度——与用户实测"进度停在 5%"是同一现象。
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            _ = response.deliveryGate?.wait(timeout: .now() + 10)
             if response.delay > 0 { Thread.sleep(forTimeInterval: response.delay) }
             guard !self.isStopped else { return }
 

@@ -42,18 +42,25 @@ actor SophonPatchCache {
     /// bytes in this object, including previously completed segments.
     func download(_ object: SophonPatchObject, ranges: [Range<UInt64>]? = nil,
                   beforeWrite: (@Sendable (UInt64) async throws -> Void)? = nil,
+                  transferProgress: (@Sendable (UInt64, Bool) async -> Void)? = nil,
                   progress: (@Sendable (UInt64) async -> Void)? = nil) async throws {
         let (directory, key, url) = try openObject(object)
         defer { _ = Darwin.close(directory) }
         let lock = try openLock(directory, key)
         defer { _ = flock(lock, LOCK_UN); _ = Darwin.close(lock) }
         var completed: UInt64 = 0
-        for index in try selectedSegments(object, ranges: ranges) {
+        var isTransferring = false
+        let segments = try selectedSegments(object, ranges: ranges)
+        for (position, index) in segments.enumerated() {
             try Task.checkCancellation()
             let offset = index * Self.segmentSize
             let length = min(Self.segmentSize, object.size - offset)
             let name = "\(key)-\(index).part"
             if try readSegment(directory, name, expected: Int(length)) == nil {
+                if !isTransferring {
+                    isTransferring = true
+                    await transferProgress?(completed, true)
+                }
                 var request = URLRequest(url: url)
                 request.setValue("bytes=\(offset)-\(offset + length - 1)", forHTTPHeaderField: "Range")
                 request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
@@ -68,9 +75,12 @@ actor SophonPatchCache {
                 try await beforeWrite?(length + 32)
                 try Task.checkCancellation()
                 try storeSegment(directory, name, data: data)
+            } else {
+                isTransferring = false
             }
             completed += length
             await progress?(completed)
+            await transferProgress?(completed, isTransferring && position + 1 < segments.count)
         }
     }
 

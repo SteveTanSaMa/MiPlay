@@ -1,0 +1,2063 @@
+diff --git a/dlls/dinput/dinput.c b/dlls/dinput/dinput.c
+index 4a28b42..213ddd6 100644
+--- a/dlls/dinput/dinput.c
++++ b/dlls/dinput/dinput.c
+@@ -26,6 +26,7 @@
+ #define COBJMACROS
+ #include "windef.h"
+ #include "winbase.h"
++#include "ddk/hidsdi.h"
+ 
+ #include "dinput_private.h"
+ #include "device_private.h"
+@@ -259,6 +260,34 @@ static HRESULT WINAPI dinput7_RunControlPanel( IDirectInput7W *iface, HWND owner
+ 
+ static HRESULT WINAPI dinput7_FindDevice( IDirectInput7W *iface, const GUID *guid, const WCHAR *name, GUID *instance_guid )
+ {
++    static const WCHAR standard[] = L"\\\\?\\HID#VID_054C&PID_0CE6";
++    static const WCHAR edge[] = L"\\\\?\\HID#VID_054C&PID_0DF2";
++    static LONG logged;
++    struct dinput *impl = impl_from_IDirectInput7W( iface );
++    GUID hid;
++    HRESULT hr;
++    LONG bit;
++
++    if (guid && name && GetEnvironmentVariableW( L"MIPLAY_DUALSENSE_DIR", NULL, 0 ) > 1 &&
++        (!wcsnicmp( name, standard, ARRAY_SIZE(standard) - 1 ) ||
++         !wcsnicmp( name, edge, ARRAY_SIZE(edge) - 1 )) &&
++        (name[ARRAY_SIZE(standard) - 1] == '#' || name[ARRAY_SIZE(standard) - 1] == '&'))
++    {
++        HidD_GetHidGuid( &hid );
++        if (IsEqualGUID( guid, &hid ))
++        {
++            if (!instance_guid) return E_POINTER;
++            if (!impl->dwVersion) return DIERR_NOTINITIALIZED;
++            *instance_guid = GUID_NULL;
++            hr = hid_joystick_find_path( name, instance_guid );
++            bit = SUCCEEDED(hr) ? 1 : 2;
++            if (!(InterlockedOr( &logged, bit ) & bit))
++                MESSAGE( "MiPlay: DualSense phase=dinput_find_device result=%s win_pid=%lu hresult=0x%08lx\n",
++                         SUCCEEDED(hr) ? "matched" : "not_found", GetCurrentProcessId(), hr );
++            return hr;
++        }
++    }
++
+     FIXME( "iface %p, guid %s, name %s, instance_guid %s stub!\n", iface, debugstr_guid( guid ),
+            debugstr_w(name), debugstr_guid( instance_guid ) );
+     return DI_OK;
+diff --git a/dlls/dinput/dinput_private.h b/dlls/dinput/dinput_private.h
+index 0b0caeb..84a29d6 100644
+--- a/dlls/dinput/dinput_private.h
++++ b/dlls/dinput/dinput_private.h
+@@ -54,6 +54,7 @@ extern HRESULT mouse_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW *in
+ extern HRESULT mouse_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
+ extern HRESULT keyboard_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW *instance, DWORD version );
+ extern HRESULT keyboard_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
++extern HRESULT hid_joystick_find_path( const WCHAR *name, GUID *guid );
+ extern HRESULT hid_joystick_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW *instance, DWORD version, int index );
+ extern HRESULT hid_joystick_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
+ extern HRESULT hid_joystick_refresh_devices(void);
+diff --git a/dlls/dinput/joystick_hid.c b/dlls/dinput/joystick_hid.c
+index 2686c6a..5cf2de2 100644
+--- a/dlls/dinput/joystick_hid.c
++++ b/dlls/dinput/joystick_hid.c
+@@ -1941,6 +1941,31 @@ HRESULT hid_joystick_refresh_devices(void)
+     return hr;
+ }
+ 
++HRESULT hid_joystick_find_path( const WCHAR *name, GUID *guid )
++{
++    struct cache_entry *entry;
++    HRESULT hr;
++
++    /* Populate the same instance cache that EnumDevices and CreateDevice
++     * use. Registry-only entries have no current device path. */
++    if (FAILED(hr = hid_joystick_refresh_devices())) return hr;
++    hr = DIERR_DEVICENOTREG;
++    EnterCriticalSection( &joystick_cache_cs );
++    LIST_FOR_EACH_ENTRY( entry, &joystick_cache, struct cache_entry, entry )
++    {
++        DWORD product = entry->instance.guidProduct.Data1;
++        if (LOWORD(product) != 0x054c || (HIWORD(product) != 0x0ce6 && HIWORD(product) != 0x0df2)) continue;
++        if (*entry->path && !wcsicmp( name, entry->path ))
++        {
++            *guid = entry->instance.guidInstance;
++            hr = DI_OK;
++            break;
++        }
++    }
++    LeaveCriticalSection( &joystick_cache_cs );
++    return hr;
++}
++
+ HRESULT hid_joystick_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW *instance, DWORD version, int index )
+ {
+     struct cache_entry *entry;
+diff --git a/dlls/mmdevapi/devenum.c b/dlls/mmdevapi/devenum.c
+index 8143208..5e087ff 100644
+--- a/dlls/mmdevapi/devenum.c
++++ b/dlls/mmdevapi/devenum.c
+@@ -36,6 +36,8 @@
+ #include "endpointvolume.h"
+ #include "audiopolicy.h"
+ #include "spatialaudioclient.h"
++#include "ks.h"
++#include "ksmedia.h"
+ 
+ #include "mmdevapi_private.h"
+ #include "devpkey.h"
+@@ -47,6 +49,10 @@ DEFINE_GUID(GUID_NULL,0,0,0,0,0,0,0,0,0,0,0);
+ static HKEY key_render;
+ static HKEY key_capture;
+ 
++static const PROPERTYKEY devicepath_key = {
++    {0xb3f8fa53, 0x0004, 0x438e, {0x90, 0x03, 0x51, 0xa4, 0x6e, 0x13, 0x9b, 0xfc}}, 2
++};
++
+ typedef struct MMDevPropStoreImpl
+ {
+     IPropertyStore IPropertyStore_iface;
+@@ -70,6 +76,39 @@ static const IMMEndpointVtbl MMEndpointVtbl;
+ 
+ static MMDevEnumImpl enumerator;
+ static struct list device_list = LIST_INIT(device_list);
++static CRITICAL_SECTION device_list_lock;
++static CRITICAL_SECTION_DEBUG device_list_lock_debug =
++{
++    0, 0, &device_list_lock,
++    { &device_list_lock_debug.ProcessLocksList, &device_list_lock_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": device_list_lock") }
++};
++static CRITICAL_SECTION device_list_lock = { &device_list_lock_debug, -1, 0, 0, 0, 0 };
++
++/* Enumeration and the notification worker share the same endpoint state and
++ * enqueue changes under device_list_lock. The worker alone delivers them. */
++struct miplay_endpoint_change
++{
++    struct list entry;
++    MMDevice *device;
++    DWORD state;
++    BOOL added;
++};
++
++static struct list miplay_endpoint_changes = LIST_INIT(miplay_endpoint_changes);
++static LONG miplay_subscribers;
++
++static void miplay_queue_endpoint_change(MMDevice *device, BOOL added)
++{
++    struct miplay_endpoint_change *change;
++
++    if (!InterlockedCompareExchange(&miplay_subscribers, 0, 0)) return;
++    if (!(change = malloc(sizeof(*change)))) return;
++    change->device = device;
++    change->state = device->state;
++    change->added = added;
++    list_add_tail(&miplay_endpoint_changes, &change->entry);
++}
+ 
+ typedef struct MMDevColImpl
+ {
+@@ -137,11 +176,46 @@ struct device
+     struct list entry;
+     GUID        guid;
+     EDataFlow   flow;
++    BOOL        miplay_dualsense;
++    LONG        miplay_diagnostics;
+     char        name[];
+ };
+ 
+ static struct list devices_cache = LIST_INIT( devices_cache );
+ 
++static BOOL miplay_hotplug_enabled(void)
++{
++    DWORD saved = GetLastError();
++    BOOL enabled = !lstrcmpW(drvs.module_name, L"winecoreaudio.drv") &&
++                   GetEnvironmentVariableW(L"MIPLAY_DUALSENSE_DIR", NULL, 0) > 1;
++    SetLastError(saved);
++    return enabled;
++}
++
++static BOOL miplay_is_dualsense_render( const char *name, EDataFlow flow )
++{
++    static const char dualsense[] = "AppleUSBAudioEngine:Sony Interactive Entertainment:DualSense Wireless Controller:";
++    static const char edge[] = "AppleUSBAudioEngine:Sony Interactive Entertainment:DualSense Edge Wireless Controller:";
++
++    return flow == eRender && (!strncmp(name, dualsense, sizeof(dualsense) - 1) ||
++                             !strncmp(name, edge, sizeof(edge) - 1)) && miplay_hotplug_enabled();
++}
++
++static struct device *find_device_in_cache( const GUID *guid )
++{
++    struct device *dev, *match = NULL;
++
++    EnterCriticalSection(&device_list_lock);
++    LIST_FOR_EACH_ENTRY( dev, &devices_cache, struct device, entry )
++    {
++        if (!IsEqualGUID(guid, &dev->guid)) continue;
++        match = dev;
++        break;
++    }
++    LeaveCriticalSection(&device_list_lock);
++    return match;
++}
++
+ static void add_device_to_cache( const GUID *guid, const char *name, EDataFlow flow )
+ {
+     struct device *dev;
+@@ -149,17 +223,54 @@ static void add_device_to_cache( const GUID *guid, const char *name, EDataFlow f
+     if (!(dev = malloc( offsetof( struct device, name[strlen(name) + 1] )))) return;
+     dev->guid = *guid;
+     dev->flow = flow;
++    dev->miplay_dualsense = miplay_is_dualsense_render( name, flow );
++    dev->miplay_diagnostics = 0;
+     strcpy( dev->name, name );
+-    list_add_tail( &devices_cache, &dev->entry );
+-}
++    EnterCriticalSection(&device_list_lock);
++    if (!find_device_in_cache(guid)) list_add_tail(&devices_cache, &dev->entry);
++    else free(dev);
++    LeaveCriticalSection(&device_list_lock);
++}
++
++enum miplay_dualsense_stage
++{
++    MIPLAY_DUALSENSE_ENUMERATED = 1 << 0,
++    MIPLAY_DUALSENSE_RETURNED = 1 << 1,
++    MIPLAY_DUALSENSE_CONTAINER_RETURNED = 1 << 2,
++    MIPLAY_DUALSENSE_CONTAINER_MISSING = 1 << 3,
++    MIPLAY_DUALSENSE_ACTIVATED = 1 << 4,
++    MIPLAY_DUALSENSE_ACTIVATE_FAILED = 1 << 5,
++    MIPLAY_DUALSENSE_PHYSICAL_QUAD = 1 << 6,
++    MIPLAY_DUALSENSE_PHYSICAL_OTHER = 1 << 7,
++    MIPLAY_DUALSENSE_PHYSICAL_PATH_RETURNED = 1 << 8,
++    MIPLAY_DUALSENSE_PHYSICAL_PATH_MISSING = 1 << 9,
++    MIPLAY_DUALSENSE_REFRESHED = 1 << 10,
++};
+ 
+-static struct device *find_device_in_cache( const GUID *guid )
++static void miplay_log_dualsense_endpoint( const MMDevice *device, LONG stage, const char *phase,
++                                         const char *result, HRESULT hr )
+ {
+-    struct device *dev;
++    WCHAR module[MAX_PATH], *basename = module;
++    DWORD length, saved;
++    struct device *entry;
+ 
+-    LIST_FOR_EACH_ENTRY( dev, &devices_cache, struct device, entry )
+-        if (IsEqualGUID( guid, &dev->guid )) return dev;
+-    return NULL;
++    if (device->flow != eRender || !(entry = find_device_in_cache( &device->devguid )) ||
++        !entry->miplay_dualsense || (InterlockedOr( &entry->miplay_diagnostics, stage ) & stage)) return;
++
++    saved = GetLastError();
++    length = GetModuleFileNameW( NULL, module, ARRAY_SIZE(module) );
++    if (!length || length >= ARRAY_SIZE(module)) basename = NULL;
++    else
++    {
++        WCHAR *separator = wcsrchr( module, '\\' );
++        WCHAR *slash = wcsrchr( module, '/' );
++
++        if (slash && (!separator || slash > separator)) separator = slash;
++        if (separator) basename = separator + 1;
++    }
++    MESSAGE( "MiPlay: DualSense Sony render endpoint phase=%s result=%s process=%s win_pid=%lu hresult=0x%08lx\n",
++             phase, result, basename ? debugstr_w(basename) : "unknown", GetCurrentProcessId(), hr );
++    SetLastError( saved );
+ }
+ 
+ BOOL get_device_name_from_guid( const GUID *guid, char **name, EDataFlow *flow )
+@@ -366,10 +477,9 @@ static HRESULT MMDevice_SetPropValue(const GUID *devguid, DWORD flow, REFPROPERT
+     return hr;
+ }
+ 
+-static HRESULT set_driver_prop_value(GUID *id, const EDataFlow flow, const PROPERTYKEY *prop)
++static HRESULT get_driver_prop_value(const GUID *id, const PROPERTYKEY *prop, PROPVARIANT *pv)
+ {
+     struct get_prop_value_params params;
+-    PROPVARIANT pv;
+     char *dev_name;
+     unsigned int size = 0;
+ 
+@@ -381,7 +491,7 @@ static HRESULT set_driver_prop_value(GUID *id, const EDataFlow flow, const PROPE
+     params.device      = dev_name;
+     params.guid        = id;
+     params.prop        = prop;
+-    params.value       = &pv;
++    params.value       = pv;
+     params.buffer      = NULL;
+     params.buffer_size = &size;
+ 
+@@ -404,12 +514,21 @@ static HRESULT set_driver_prop_value(GUID *id, const EDataFlow flow, const PROPE
+ 
+     free(dev_name);
+ 
+-    if (SUCCEEDED(params.result)) {
++    return params.result;
++}
++
++static HRESULT set_driver_prop_value(GUID *id, const EDataFlow flow, const PROPERTYKEY *prop)
++{
++    PROPVARIANT pv;
++    HRESULT hr;
++
++    hr = get_driver_prop_value(id, prop, &pv);
++    if (SUCCEEDED(hr)) {
+         MMDevice_SetPropValue(id, flow, prop, &pv);
+         PropVariantClear(&pv);
+     }
+ 
+-    return params.result;
++    return hr;
+ }
+ 
+ struct product_name_overrides
+@@ -437,32 +556,48 @@ static const WCHAR *find_product_name_override(const WCHAR *device_id)
+     return NULL;
+ }
+ 
++/* The caller must hold device_list_lock. */
++static MMDevice *find_mmdevice(const GUID *id, EDataFlow flow)
++{
++    MMDevice *device;
++
++    LIST_FOR_EACH_ENTRY(device, &device_list, MMDevice, entry)
++        if (device->flow == flow && IsEqualGUID(&device->devguid, id)) return device;
++
++    return NULL;
++}
++
++static void miplay_change_device_state(MMDevice *device, DWORD state)
++{
++    WCHAR guidstr[39];
++    HKEY key;
++
++    if (device->state == state) return;
++    device->state = state;
++    StringFromGUID2(&device->devguid, guidstr, ARRAY_SIZE(guidstr));
++    if (!RegOpenKeyExW(key_render, guidstr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &key))
++    {
++        RegSetValueExW(key, L"DeviceState", 0, REG_DWORD, (const BYTE *)&state, sizeof(state));
++        RegCloseKey(key);
++    }
++    miplay_queue_endpoint_change(device, FALSE);
++}
++
+ /* Creates or updates the state of a device
+  * If GUID is null, a random guid will be assigned
+  * and the device will be created
+  */
+-static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DWORD state, BOOL setdefault)
++static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DWORD state,
++                                 BOOL setdefault, BOOL miplay_synthetic)
+ {
+     HKEY key, root;
+-    MMDevice *device, *cur = NULL;
++    MMDevice *cur = find_mmdevice(id, flow);
+     WCHAR guidstr[39];
+ 
+     static const PROPERTYKEY deviceinterface_key = {
+         {0x233164c8, 0x1b2c, 0x4c7d, {0xbc, 0x68, 0xb6, 0x71, 0x68, 0x7a, 0x25, 0x67}}, 1
+     };
+ 
+-    static const PROPERTYKEY devicepath_key = {
+-        {0xb3f8fa53, 0x0004, 0x438e, {0x90, 0x03, 0x51, 0xa4, 0x6e, 0x13, 0x9b, 0xfc}}, 2
+-    };
+-
+-    LIST_FOR_EACH_ENTRY(device, &device_list, MMDevice, entry)
+-    {
+-        if (device->flow == flow && IsEqualGUID(&device->devguid, id)){
+-            cur = device;
+-            break;
+-        }
+-    }
+-
+     if(!cur){
+         /* No device found, allocate new one */
+         cur = calloc(1, sizeof(*cur));
+@@ -471,6 +606,8 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
+ 
+         cur->IMMDevice_iface.lpVtbl = &MMDeviceVtbl;
+         cur->IMMEndpoint_iface.lpVtbl = &MMEndpointVtbl;
++        cur->flow = flow;
++        cur->devguid = *id;
+ 
+         list_add_tail(&device_list, &cur->entry);
+     }else if(cur->ref > 0)
+@@ -479,9 +616,8 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
+     free(cur->drv_id);
+     cur->drv_id = wcsdup(name);
+ 
+-    cur->flow = flow;
+     cur->state = state;
+-    cur->devguid = *id;
++    cur->miplay_synthetic = miplay_synthetic;
+ 
+     StringFromGUID2(&cur->devguid, guidstr, ARRAY_SIZE(guidstr));
+ 
+@@ -499,13 +635,16 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
+             PROPVARIANT pv;
+             WCHAR *type;
+             DWORD len;
++            if (miplay_synthetic)
++                set_driver_prop_value(id, flow, &PKEY_AudioEndpoint_FullRangeSpeakers);
+ 
+             pv.vt = VT_LPWSTR;
+             pv.pwszVal = cur->drv_id;
+ 
+             set_driver_prop_value(id, flow, (const PROPERTYKEY*)&DEVPKEY_Device_InstanceId);
+ 
+-            if (SUCCEEDED(set_driver_prop_value(id, flow, &devicepath_key))) {
++            /* Preserve the synthetic endpoint name while exposing its device path. */
++            if (SUCCEEDED(set_driver_prop_value(id, flow, &devicepath_key)) && !miplay_synthetic) {
+                 PROPVARIANT pv2;
+ 
+                 PropVariantInit(&pv2);
+@@ -521,15 +660,25 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
+ 
+             MMDevice_SetPropValue(id, flow, (const PROPERTYKEY*)&DEVPKEY_DeviceInterface_FriendlyName, &pv);
+ 
+-            pv.pwszVal = type = (WCHAR *)(flow == eCapture ? L"Microphone" : L"Speakers");
+-            MMDevice_SetPropValue(id, flow, (const PROPERTYKEY*)&DEVPKEY_Device_DeviceDesc, &pv);
+-
+-            len = (wcslen(type) + wcslen(cur->drv_id) + wcslen(L" ()") + 1);
+-            pv.vt = VT_LPWSTR;
+-            pv.pwszVal = CoTaskMemAlloc(len * sizeof(WCHAR));
+-            swprintf(pv.pwszVal, len, L"%ls (%ls)", type, cur->drv_id);
+-            MMDevice_SetPropValue(id, flow, (const PROPERTYKEY*)&DEVPKEY_Device_FriendlyName, &pv);
+-            CoTaskMemFree(pv.pwszVal);
++            if (miplay_synthetic)
++            {
++                /* Use the same endpoint name as the wired controller in the
++                 * stable Wine build. Refresh these values even on an old GUID. */
++                pv.pwszVal = cur->drv_id;
++                MMDevice_SetPropValue(id, flow, (const PROPERTYKEY*)&DEVPKEY_Device_DeviceDesc, &pv);
++                MMDevice_SetPropValue(id, flow, (const PROPERTYKEY*)&DEVPKEY_Device_FriendlyName, &pv);
++            }
++            else
++            {
++                pv.pwszVal = type = (WCHAR *)(flow == eCapture ? L"Microphone" : L"Speakers");
++                MMDevice_SetPropValue(id, flow, (const PROPERTYKEY*)&DEVPKEY_Device_DeviceDesc, &pv);
++
++                len = (wcslen(type) + wcslen(cur->drv_id) + wcslen(L" ()") + 1);
++                pv.pwszVal = CoTaskMemAlloc(len * sizeof(WCHAR));
++                swprintf(pv.pwszVal, len, L"%ls (%ls)", type, cur->drv_id);
++                MMDevice_SetPropValue(id, flow, (const PROPERTYKEY*)&DEVPKEY_Device_FriendlyName, &pv);
++                CoTaskMemFree(pv.pwszVal);
++            }
+ 
+             pv.pwszVal = guidstr;
+             MMDevice_SetPropValue(id, flow, &deviceinterface_key, &pv);
+@@ -548,8 +697,9 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
+ 
+                 PropVariantInit(&pv2);
+ 
+-                /* make read-write by not overwriting if already set */
+-                if (FAILED(MMDevice_GetPropValue(id, flow, &PKEY_AudioEndpoint_PhysicalSpeakers, &pv2)) || pv2.vt != VT_UI4)
++                /* Refresh metadata for existing synthetic Bluetooth endpoints.
++                 * Other devices keep the user's speaker configuration. */
++                if (miplay_synthetic || FAILED(MMDevice_GetPropValue(id, flow, &PKEY_AudioEndpoint_PhysicalSpeakers, &pv2)) || pv2.vt != VT_UI4)
+                     set_driver_prop_value(id, flow, &PKEY_AudioEndpoint_PhysicalSpeakers);
+ 
+                 PropVariantClear(&pv2);
+@@ -600,6 +750,7 @@ HRESULT load_devices_from_reg(void)
+         return E_FAIL;
+     }
+ 
++    EnterCriticalSection(&device_list_lock);
+     do {
+         WCHAR guidvalue[39];
+         GUID guid;
+@@ -626,10 +777,11 @@ HRESULT load_devices_from_reg(void)
+             && pv.vt == VT_LPWSTR)
+         {
+             MMDevice_Create(pv.pwszVal, &guid, curflow,
+-                    DEVICE_STATE_NOTPRESENT, FALSE);
++                    DEVICE_STATE_NOTPRESENT, FALSE, FALSE);
+             CoTaskMemFree(pv.pwszVal);
+         }
+     } while (1);
++    LeaveCriticalSection(&device_list_lock);
+ 
+     return S_OK;
+ }
+@@ -665,9 +817,10 @@ static HRESULT set_format(MMDevice *dev)
+     return S_OK;
+ }
+ 
+-HRESULT load_driver_devices(EDataFlow flow)
++static HRESULT load_driver_endpoints(EDataFlow flow, BOOL refresh_dualsense)
+ {
+     struct get_endpoint_ids_params params;
++    MMDevice *dev;
+     UINT i;
+ 
+     params.flow = flow;
+@@ -676,30 +829,82 @@ HRESULT load_driver_devices(EDataFlow flow)
+     do {
+         free(params.endpoints);
+         params.endpoints = malloc(params.size);
+-        __wine_unix_call(drvs.module_unixlib, get_endpoint_ids, &params);
++        if (!params.endpoints) return E_OUTOFMEMORY;
++        if (__wine_unix_call(drvs.module_unixlib, get_endpoint_ids, &params))
++            params.result = E_FAIL;
+     } while (params.result == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+ 
+     if (FAILED(params.result))
+         goto end;
+ 
++    if (refresh_dualsense)
++        LIST_FOR_EACH_ENTRY(dev, &device_list, MMDevice, entry) dev->miplay_present_in_scan = FALSE;
++
+     for (i = 0; i < params.num; i++) {
+-        GUID guid;
+-        MMDevice *dev;
++        GUID guid = GUID_NULL;
+         const WCHAR *name = (WCHAR *)((char *)params.endpoints + params.endpoints[i].name);
+         const char *dev_name = (char *)params.endpoints + params.endpoints[i].device;
++        BOOL candidate = miplay_is_dualsense_render(dev_name, flow);
++        BOOL synthetic = FALSE;
+ 
+-        get_device_guid( flow, dev_name, &guid );
++        if (refresh_dualsense && !candidate) continue;
++        get_device_guid(flow, dev_name, &guid);
++        if (IsEqualGUID(&guid, &GUID_NULL)) continue;
+ 
+-        dev = MMDevice_Create(name, &guid, flow, DEVICE_STATE_ACTIVE, params.default_idx == i);
++        if (candidate)
++        {
++            /* The CoreAudio bridge supplies this property only for synthetic
++             * endpoints. Real USB DualSense audio stays on the normal path. */
++            PROPVARIANT speakers = {VT_EMPTY};
++            synthetic = SUCCEEDED(get_driver_prop_value(&guid, &PKEY_AudioEndpoint_FullRangeSpeakers, &speakers)) &&
++                        speakers.vt == VT_UI4 && speakers.ulVal == KSAUDIO_SPEAKER_QUAD;
++            PropVariantClear(&speakers);
++        }
++
++        if (refresh_dualsense)
++        {
++            if (!synthetic) continue;
++            if ((dev = find_mmdevice(&guid, flow)) && dev->miplay_synthetic)
++            {
++                dev->miplay_present_in_scan = TRUE;
++                miplay_change_device_state(dev, DEVICE_STATE_ACTIVE);
++                continue;
++            }
++        }
++
++        dev = MMDevice_Create(name, &guid, flow, DEVICE_STATE_ACTIVE,
++                              !refresh_dualsense && !synthetic && params.default_idx == i, synthetic);
++        if (!dev) continue;
+         set_format(dev);
++        if (refresh_dualsense)
++        {
++            dev->miplay_present_in_scan = TRUE;
++            miplay_queue_endpoint_change(dev, TRUE);
++            miplay_log_dualsense_endpoint(dev, MIPLAY_DUALSENSE_REFRESHED, "endpoint_refresh", "listed", S_OK);
++        }
+     }
+ 
++    if (refresh_dualsense)
++        LIST_FOR_EACH_ENTRY(dev, &device_list, MMDevice, entry)
++            if (dev->miplay_synthetic && !dev->miplay_present_in_scan)
++                miplay_change_device_state(dev, DEVICE_STATE_NOTPRESENT);
++
+ end:
+     free(params.endpoints);
+ 
+     return params.result;
+ }
+ 
++HRESULT load_driver_devices(EDataFlow flow)
++{
++    HRESULT hr;
++
++    EnterCriticalSection(&device_list_lock);
++    hr = load_driver_endpoints(flow, FALSE);
++    LeaveCriticalSection(&device_list_lock);
++    return hr;
++}
++
+ static void MMDevice_Destroy(MMDevice *This)
+ {
+     TRACE("Freeing %s\n", debugstr_w(This->drv_id));
+@@ -769,6 +974,8 @@ static HRESULT WINAPI MMDevice_Activate(IMMDevice *iface, REFIID riid, DWORD cls
+             IsEqualIID(riid, &IID_IAudioClient2) ||
+             IsEqualIID(riid, &IID_IAudioClient3)){
+         hr = AudioClient_Create(&This->devguid, iface, (IAudioClient**)ppv);
++        miplay_log_dualsense_endpoint( This, SUCCEEDED(hr) ? MIPLAY_DUALSENSE_ACTIVATED : MIPLAY_DUALSENSE_ACTIVATE_FAILED,
++                                     "audio_client_activate", SUCCEEDED(hr) ? "created" : "failed", hr );
+     }else if (IsEqualIID(riid, &IID_IAudioEndpointVolume) ||
+             IsEqualIID(riid, &IID_IAudioEndpointVolumeEx))
+         hr = AudioEndpointVolume_Create(This, (IAudioEndpointVolumeEx**)ppv);
+@@ -883,7 +1090,9 @@ static HRESULT WINAPI MMDevice_GetState(IMMDevice *iface, DWORD *state)
+ 
+     if (!state)
+         return E_POINTER;
++    EnterCriticalSection(&device_list_lock);
+     *state = This->state;
++    LeaveCriticalSection(&device_list_lock);
+     return S_OK;
+ }
+ 
+@@ -968,7 +1177,11 @@ static HRESULT MMDevCol_Create(IMMDeviceCollection **ppv, EDataFlow flow, DWORD
+     {
+         This->devices = malloc(This->devices_count * sizeof(IMMDevice *));
+         if (!This->devices)
++        {
++            free(This);
++            *ppv = NULL;
+             return E_OUTOFMEMORY;
++        }
+ 
+         LIST_FOR_EACH_ENTRY(cur, &device_list, MMDevice, entry)
+         {
+@@ -976,6 +1189,7 @@ static HRESULT MMDevCol_Create(IMMDeviceCollection **ppv, EDataFlow flow, DWORD
+             {
+                 This->devices[i] = &cur->IMMDevice_iface;
+                 IMMDevice_AddRef(This->devices[i]);
++                miplay_log_dualsense_endpoint( cur, MIPLAY_DUALSENSE_ENUMERATED, "enumerate", "listed", S_OK );
+                 i++;
+             }
+         }
+@@ -1059,6 +1273,8 @@ static HRESULT WINAPI MMDevCol_Item(IMMDeviceCollection *iface, UINT n, IMMDevic
+ 
+     *dev = This->devices[n];
+     IMMDevice_AddRef(*dev);
++    miplay_log_dualsense_endpoint( impl_from_IMMDevice(*dev), MIPLAY_DUALSENSE_RETURNED,
++                                 "retrieve", "collection_item", S_OK );
+     return S_OK;
+ }
+ 
+@@ -1126,6 +1342,7 @@ static ULONG WINAPI MMDevEnum_Release(IMMDeviceEnumerator *iface)
+ static HRESULT WINAPI MMDevEnum_EnumAudioEndpoints(IMMDeviceEnumerator *iface, EDataFlow flow, DWORD mask, IMMDeviceCollection **devices)
+ {
+     MMDevEnumImpl *This = impl_from_IMMDeviceEnumerator(iface);
++    HRESULT hr;
+     TRACE("(%p)->(%u,%lu,%p)\n", This, flow, mask, devices);
+     if (!devices)
+         return E_POINTER;
+@@ -1134,7 +1351,13 @@ static HRESULT WINAPI MMDevEnum_EnumAudioEndpoints(IMMDeviceEnumerator *iface, E
+         return E_INVALIDARG;
+     if (mask & ~DEVICE_STATEMASK_ALL)
+         return E_INVALIDARG;
+-    return MMDevCol_Create(devices, flow, mask);
++    EnterCriticalSection(&device_list_lock);
++    /* A game's HID handler can enumerate audio before the next watcher tick. */
++    if (flow != eCapture && miplay_hotplug_enabled())
++        load_driver_endpoints(eRender, TRUE);
++    hr = MMDevCol_Create(devices, flow, mask);
++    LeaveCriticalSection(&device_list_lock);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI MMDevEnum_GetDefaultAudioEndpoint(IMMDeviceEnumerator *iface, EDataFlow flow, ERole role, IMMDevice **device)
+@@ -1231,6 +1454,7 @@ static HRESULT WINAPI MMDevEnum_GetDevice(IMMDeviceEnumerator *iface, const WCHA
+     if(!name || !device)
+         return E_POINTER;
+ 
++    EnterCriticalSection(&device_list_lock);
+     LIST_FOR_EACH_ENTRY(impl, &device_list, MMDevice, entry)
+     {
+         HRESULT hr;
+@@ -1248,10 +1472,13 @@ static HRESULT WINAPI MMDevEnum_GetDevice(IMMDeviceEnumerator *iface, const WCHA
+             CoTaskMemFree(str);
+             IMMDevice_AddRef(dev);
+             *device = dev;
++            LeaveCriticalSection(&device_list_lock);
++            miplay_log_dualsense_endpoint( impl, MIPLAY_DUALSENSE_RETURNED, "retrieve", "id_lookup", S_OK );
+             return S_OK;
+         }
+         CoTaskMemFree(str);
+     }
++    LeaveCriticalSection(&device_list_lock);
+     TRACE("Could not find device %s\n", debugstr_w(name));
+     return E_INVALIDARG;
+ }
+@@ -1263,6 +1490,7 @@ struct NotificationClientWrapper {
+ 
+ static struct list g_notif_clients = LIST_INIT(g_notif_clients);
+ static HANDLE g_notif_thread;
++static HANDLE g_notif_wakeup;
+ 
+ static CRITICAL_SECTION g_notif_lock;
+ static CRITICAL_SECTION_DEBUG g_notif_lock_debug =
+@@ -1273,6 +1501,54 @@ static CRITICAL_SECTION_DEBUG g_notif_lock_debug =
+ };
+ static CRITICAL_SECTION g_notif_lock = { &g_notif_lock_debug, -1, 0, 0, 0, 0 };
+ 
++static void miplay_notify_endpoint_changes(void)
++{
++    struct list changes = LIST_INIT(changes);
++    struct miplay_endpoint_change *change, *next;
++    struct NotificationClientWrapper *wrapper;
++    IMMNotificationClient **clients;
++    unsigned int count, i = 0;
++
++    EnterCriticalSection(&g_notif_lock);
++    EnterCriticalSection(&device_list_lock);
++    count = list_count(&g_notif_clients);
++    if (!count || list_empty(&miplay_endpoint_changes) || !(clients = malloc(count * sizeof(*clients))))
++    {
++        LeaveCriticalSection(&device_list_lock);
++        LeaveCriticalSection(&g_notif_lock);
++        return;
++    }
++    list_move_tail(&changes, &miplay_endpoint_changes);
++    LeaveCriticalSection(&device_list_lock);
++
++    LIST_FOR_EACH_ENTRY(wrapper, &g_notif_clients, struct NotificationClientWrapper, entry)
++    {
++        clients[i++] = wrapper->client;
++        IMMNotificationClient_AddRef(wrapper->client);
++    }
++    LeaveCriticalSection(&g_notif_lock);
++
++    /* Callback handlers may enumerate devices or open the new endpoint. */
++    LIST_FOR_EACH_ENTRY_SAFE(change, next, &changes, struct miplay_endpoint_change, entry)
++    {
++        WCHAR *id;
++
++        if (SUCCEEDED(IMMDevice_GetId(&change->device->IMMDevice_iface, &id)))
++        {
++            for (i = 0; i < count; ++i)
++            {
++                if (change->added) IMMNotificationClient_OnDeviceAdded(clients[i], id);
++                IMMNotificationClient_OnDeviceStateChanged(clients[i], id, change->state);
++            }
++            CoTaskMemFree(id);
++        }
++        list_remove(&change->entry);
++        free(change);
++    }
++    for (i = 0; i < count; ++i) IMMNotificationClient_Release(clients[i]);
++    free(clients);
++}
++
+ static void notify_clients(EDataFlow flow, ERole role, const WCHAR *id)
+ {
+     struct NotificationClientWrapper *wrapper;
+@@ -1347,12 +1623,26 @@ static BOOL notify_if_changed(EDataFlow flow, ERole role, HKEY key,
+     return TRUE;
+ }
+ 
+-static DWORD WINAPI notif_thread_proc(void *user)
++/* The caller holds g_notif_lock, so a new registration can safely start its
++ * own worker as soon as this one relinquishes ownership. */
++static void close_notif_worker(void)
+ {
+-    HKEY key;
++    CloseHandle(g_notif_thread);
++    CloseHandle(g_notif_wakeup);
++    g_notif_thread = g_notif_wakeup = NULL;
++}
++
++static DWORD WINAPI notif_thread_proc(void *module)
++{
++    HKEY key = NULL;
++    HANDLE events[2] = {NULL, g_notif_wakeup};
+     WCHAR reg_key[256];
+     WCHAR out_name[64], vout_name[64], in_name[64], vin_name[64];
+-    DWORD size;
++    DWORD size, wait, timeout, result;
++    ULONGLONG now, next_refresh = 0;
++    BOOL hotplug = miplay_hotplug_enabled();
++    BOOL closed = FALSE;
++    HRESULT com = hotplug ? CoInitializeEx(NULL, COINIT_MULTITHREADED) : E_FAIL;
+ 
+     SetThreadDescription(GetCurrentThread(), L"wine_mmdevapi_notification");
+ 
+@@ -1360,11 +1650,12 @@ static DWORD WINAPI notif_thread_proc(void *user)
+     lstrcatW(reg_key, L"\\");
+     lstrcatW(reg_key, drvs.module_name);
+ 
+-    if(RegCreateKeyExW(HKEY_CURRENT_USER, reg_key, 0, NULL, 0,
+-                MAXIMUM_ALLOWED, NULL, &key, NULL) != ERROR_SUCCESS){
+-        ERR("RegCreateKeyEx failed: %lu\n", GetLastError());
+-        return 1;
++    if ((result = RegCreateKeyExW(HKEY_CURRENT_USER, reg_key, 0, NULL, 0, MAXIMUM_ALLOWED, NULL, &key, NULL)))
++    {
++        ERR("RegCreateKeyEx failed: %lu\n", result);
++        goto done;
+     }
++    if (!(events[0] = CreateEventW(NULL, FALSE, FALSE, NULL))) goto done;
+ 
+     size = sizeof(out_name);
+     if(RegQueryValueExW(key, L"DefaultOutput", 0, NULL, (BYTE*)out_name, &size) != ERROR_SUCCESS)
+@@ -1382,17 +1673,49 @@ static DWORD WINAPI notif_thread_proc(void *user)
+     if(RegQueryValueExW(key, L"DefaultVoiceInput", 0, NULL, (BYTE*)vin_name, &size) != ERROR_SUCCESS)
+         vin_name[0] = 0;
+ 
+-    while(1){
+-        if(RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET,
+-                    NULL, FALSE) != ERROR_SUCCESS){
+-            ERR("RegNotifyChangeKeyValue failed: %lu\n", GetLastError());
+-            RegCloseKey(key);
+-            g_notif_thread = NULL;
+-            return 1;
+-        }
++    if ((result = RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, events[0], TRUE)))
++    {
++        ERR("RegNotifyChangeKeyValue failed: %lu\n", result);
++        goto done;
++    }
+ 
++    for (;;)
++    {
+         EnterCriticalSection(&g_notif_lock);
++        if (list_empty(&g_notif_clients))
++        {
++            close_notif_worker();
++            closed = TRUE;
++        }
++        LeaveCriticalSection(&g_notif_lock);
++        if (closed) break;
+ 
++        timeout = INFINITE;
++        if (hotplug)
++        {
++            now = GetTickCount64();
++            if (now >= next_refresh)
++            {
++                EnterCriticalSection(&device_list_lock);
++                load_driver_endpoints(eRender, TRUE);
++                LeaveCriticalSection(&device_list_lock);
++                miplay_notify_endpoint_changes();
++                next_refresh = GetTickCount64() + 250;
++            }
++            now = GetTickCount64();
++            timeout = now < next_refresh ? next_refresh - now : 0;
++        }
++
++        wait = WaitForMultipleObjects(ARRAY_SIZE(events), events, FALSE, timeout);
++        if (wait == WAIT_OBJECT_0 + 1 || wait == WAIT_TIMEOUT) continue;
++        if (wait != WAIT_OBJECT_0) break;
++        if ((result = RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, events[0], TRUE)))
++        {
++            ERR("RegNotifyChangeKeyValue failed: %lu\n", result);
++            break;
++        }
++
++        EnterCriticalSection(&g_notif_lock);
+         notify_if_changed(eRender, eConsole, key, L"DefaultOutput",
+                 out_name, &MMDevice_def_play->IMMDevice_iface);
+         notify_if_changed(eRender, eCommunications, key, L"DefaultVoiceOutput",
+@@ -1405,11 +1728,17 @@ static DWORD WINAPI notif_thread_proc(void *user)
+         LeaveCriticalSection(&g_notif_lock);
+     }
+ 
+-    RegCloseKey(key);
+-
+-    g_notif_thread = NULL;
+-
+-    return 0;
++done:
++    if (key) RegCloseKey(key);
++    if (events[0]) CloseHandle(events[0]);
++    if (!closed)
++    {
++        EnterCriticalSection(&g_notif_lock);
++        close_notif_worker();
++        LeaveCriticalSection(&g_notif_lock);
++    }
++    if (SUCCEEDED(com)) CoUninitialize();
++    FreeLibraryAndExitThread(module, 0);
+ }
+ 
+ static HRESULT WINAPI MMDevEnum_RegisterEndpointNotificationCallback(IMMDeviceEnumerator *iface, IMMNotificationClient *client)
+@@ -1431,11 +1760,24 @@ static HRESULT WINAPI MMDevEnum_RegisterEndpointNotificationCallback(IMMDeviceEn
+     EnterCriticalSection(&g_notif_lock);
+ 
+     list_add_tail(&g_notif_clients, &wrapper->entry);
++    InterlockedIncrement(&miplay_subscribers);
+ 
+-    if(!g_notif_thread){
+-        g_notif_thread = CreateThread(NULL, 0, notif_thread_proc, NULL, 0, NULL);
+-        if(!g_notif_thread)
++    if (!g_notif_thread)
++    {
++        HMODULE module;
++
++        g_notif_wakeup = CreateEventW(NULL, FALSE, FALSE, NULL);
++        if (g_notif_wakeup && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
++                                                (const WCHAR *)notif_thread_proc, &module))
++        {
++            if (!(g_notif_thread = CreateThread(NULL, 0, notif_thread_proc, module, 0, NULL))) FreeLibrary(module);
++        }
++        if (!g_notif_thread)
++        {
+             ERR("CreateThread failed: %lu\n", GetLastError());
++            if (g_notif_wakeup) CloseHandle(g_notif_wakeup);
++            g_notif_wakeup = NULL;
++        }
+     }
+ 
+     LeaveCriticalSection(&g_notif_lock);
+@@ -1447,6 +1789,7 @@ static HRESULT WINAPI MMDevEnum_UnregisterEndpointNotificationCallback(IMMDevice
+ {
+     MMDevEnumImpl *This = impl_from_IMMDeviceEnumerator(iface);
+     struct NotificationClientWrapper *wrapper;
++    struct miplay_endpoint_change *change, *next;
+ 
+     TRACE("(%p)->(%p)\n", This, client);
+ 
+@@ -1459,6 +1802,17 @@ static HRESULT WINAPI MMDevEnum_UnregisterEndpointNotificationCallback(IMMDevice
+         if(wrapper->client == client){
+             list_remove(&wrapper->entry);
+             free(wrapper);
++            if (!InterlockedDecrement(&miplay_subscribers))
++            {
++                EnterCriticalSection(&device_list_lock);
++                LIST_FOR_EACH_ENTRY_SAFE(change, next, &miplay_endpoint_changes, struct miplay_endpoint_change, entry)
++                {
++                    list_remove(&change->entry);
++                    free(change);
++                }
++                LeaveCriticalSection(&device_list_lock);
++                if (g_notif_wakeup) SetEvent(g_notif_wakeup);
++            }
+             LeaveCriticalSection(&g_notif_lock);
+             return S_OK;
+         }
+@@ -1608,7 +1962,9 @@ static HRESULT WINAPI MMDevPropStore_GetAt(IPropertyStore *iface, DWORD prop, PR
+ static HRESULT WINAPI MMDevPropStore_GetValue(IPropertyStore *iface, REFPROPERTYKEY key, PROPVARIANT *pv)
+ {
+     MMDevPropStore *This = impl_from_IPropertyStore(iface);
++    DWORD state;
+     HRESULT hres;
++    BOOL container, returned;
+     TRACE("(%p)->(\"%s,%lu\", %p)\n", This, key ? debugstr_guid(&key->fmtid) : NULL, key ? key->pid : 0, pv);
+ 
+     if (!key || !pv)
+@@ -1628,7 +1984,32 @@ static HRESULT WINAPI MMDevPropStore_GetValue(IPropertyStore *iface, REFPROPERTY
+         return S_OK;
+     }
+ 
+-    hres = MMDevice_GetPropValue(&This->parent->devguid, This->parent->flow, key, pv);
++    /* Asked of the driver rather than kept in the registry: games match it against a
++     * device's HID container, and an endpoint whose device is gone must not match. */
++    container = IsEqualPropertyKey(*key, DEVPKEY_Device_ContainerId);
++    if (container && SUCCEEDED(IMMDevice_GetState(&This->parent->IMMDevice_iface, &state)) &&
++        state == DEVICE_STATE_ACTIVE &&
++        SUCCEEDED(get_driver_prop_value(&This->parent->devguid, key, pv))) hres = S_OK;
++    else hres = MMDevice_GetPropValue(&This->parent->devguid, This->parent->flow, key, pv);
++
++    if (container)
++    {
++        returned = SUCCEEDED(hres) && pv->vt == VT_CLSID && pv->puuid;
++        miplay_log_dualsense_endpoint( This->parent, returned ? MIPLAY_DUALSENSE_CONTAINER_RETURNED : MIPLAY_DUALSENSE_CONTAINER_MISSING,
++                                     "container_query", returned ? "guid_returned" : "guid_unavailable", hres );
++    }
++    else if (IsEqualPropertyKey(*key, PKEY_AudioEndpoint_PhysicalSpeakers))
++    {
++        returned = SUCCEEDED(hres) && pv->vt == VT_UI4 && pv->ulVal == KSAUDIO_SPEAKER_QUAD;
++        miplay_log_dualsense_endpoint( This->parent, returned ? MIPLAY_DUALSENSE_PHYSICAL_QUAD : MIPLAY_DUALSENSE_PHYSICAL_OTHER,
++                                     "physical_speakers", returned ? "quad" : "missing_or_other", hres );
++    }
++    else if (IsEqualPropertyKey(*key, devicepath_key))
++    {
++        returned = SUCCEEDED(hres) && pv->vt == VT_LPWSTR && pv->pwszVal && *pv->pwszVal;
++        miplay_log_dualsense_endpoint( This->parent, returned ? MIPLAY_DUALSENSE_PHYSICAL_PATH_RETURNED : MIPLAY_DUALSENSE_PHYSICAL_PATH_MISSING,
++                                     "physical_path", returned ? "present" : "missing", hres );
++    }
+     if (FAILED(hres))
+         return hres;
+ 
+diff --git a/dlls/mmdevapi/mmdevapi_private.h b/dlls/mmdevapi/mmdevapi_private.h
+index b475d81..575af40 100644
+--- a/dlls/mmdevapi/mmdevapi_private.h
++++ b/dlls/mmdevapi/mmdevapi_private.h
+@@ -108,6 +108,8 @@ typedef struct MMDevice {
+     DWORD state;
+     GUID devguid;
+     WCHAR *drv_id;
++    BOOL miplay_synthetic;
++    BOOL miplay_present_in_scan;
+ 
+     struct list entry;
+ } MMDevice;
+diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
+index ebfccd4..9c17a96 100644
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -23,7 +23,15 @@
+ 
+ #include "config.h"
+ 
++#include <errno.h>
++#include <fcntl.h>
+ #include <stdarg.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/file.h>
+ #include <sys/types.h>
+ 
+ #ifdef __APPLE__
+@@ -56,6 +64,12 @@
+ #include <IOKit/IOKitLib.h>
+ #include <IOKit/hid/IOHIDLib.h>
+ #include <IOKit/usb/IOUSBLib.h>
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <mach/thread_policy.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
+ #undef ULONG
+ #undef E_INVALIDARG
+ #undef E_OUTOFMEMORY
+@@ -136,8 +150,549 @@ struct iohid_device
+     struct unix_device unix_device;
+     IOHIDDeviceRef device;
+     uint8_t *buffer;
++    struct bt_pad *bt;
+ };
+ 
++/* Bluetooth DualSense haptics adapted from MacGameFix's Wine 11.17 series
++ * (0004-winebus-bluetooth.patch, commit 2b7f350f858677c83e18b74f925c53dfaa323434),
++ * which ports NotProton's controller bridge into Wine.
++ *
++ * Games that drive the pad themselves (Sony's PC library) speak the wired
++ * protocol, and give a Bluetooth pad less, or nothing: on a cable they find
++ * the haptics output by its container, which patch 0001 builds from the USB
++ * location. So the Bluetooth pad gets the wired pad's report descriptor and
++ * bus type, keeps its own location ID (macOS gives a Bluetooth pad one, the
++ * low four bytes of its address), and its reports are translated: input 0x31
++ * becomes USB 0x01, and the game's USB output 0x02 becomes Bluetooth 0x31 with
++ * its sequence and CRC.
++ *
++ * One thread per pad is the only writer to it, as a Bluetooth link drains
++ * only about 65 reports a second: the game's output, merged, at most every
++ * 16 ms; and the haptics. Those arrive on a socket from winecoreaudio.so, which
++ * shows the wired pad's 4-channel output for this pad and sends its channels 3
++ * and 4 at the pad's 3 kHz (see dualsense_bt.h there). While they play, the
++ * writer sends them 64 frames at a time in reports 0x32 (0x33 first), every
++ * 21.3 ms, and the game's output takes what is left of the link.
++ *
++ * The launcher supplies a private short-lived directory for communicating
++ * between the Wine HID and CoreAudio drivers. Without it the controller is
++ * exposed with its original Bluetooth descriptor.
++ */
++
++#define SONY_VID       0x054c
++#define DUALSENSE_PID  0x0ce6
++#define DS_EDGE_PID    0x0df2
++
++/* The standard pad's, as published at github.com/nondebug/dualsense. */
++static const BYTE ds_usb_descriptor[] =
++{
++    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0x09, 0x30, 0x09, 0x31,
++    0x09, 0x32, 0x09, 0x35, 0x09, 0x33, 0x09, 0x34, 0x15, 0x00, 0x26, 0xff,
++    0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x20,
++    0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07,
++    0x35, 0x00, 0x46, 0x3b, 0x01, 0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81,
++    0x42, 0x65, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x0f, 0x15, 0x00, 0x25,
++    0x01, 0x75, 0x01, 0x95, 0x0f, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x21,
++    0x95, 0x0d, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x22, 0x15, 0x00, 0x26,
++    0xff, 0x00, 0x75, 0x08, 0x95, 0x34, 0x81, 0x02, 0x85, 0x02, 0x09, 0x23,
++    0x95, 0x2f, 0x91, 0x02, 0x85, 0x05, 0x09, 0x33, 0x95, 0x28, 0xb1, 0x02,
++    0x85, 0x08, 0x09, 0x34, 0x95, 0x2f, 0xb1, 0x02, 0x85, 0x09, 0x09, 0x24,
++    0x95, 0x13, 0xb1, 0x02, 0x85, 0x0a, 0x09, 0x25, 0x95, 0x1a, 0xb1, 0x02,
++    0x85, 0x20, 0x09, 0x26, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x21, 0x09, 0x27,
++    0x95, 0x04, 0xb1, 0x02, 0x85, 0x22, 0x09, 0x40, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x80, 0x09, 0x28, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x81, 0x09, 0x29,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0x82, 0x09, 0x2a, 0x95, 0x09, 0xb1, 0x02,
++    0x85, 0x83, 0x09, 0x2b, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x84, 0x09, 0x2c,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0x85, 0x09, 0x2d, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0xa0, 0x09, 0x2e, 0x95, 0x01, 0xb1, 0x02, 0x85, 0xe0, 0x09, 0x2f,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf0, 0x09, 0x30, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf1, 0x09, 0x31, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf2, 0x09, 0x32,
++    0x95, 0x0f, 0xb1, 0x02, 0x85, 0xf4, 0x09, 0x35, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf5, 0x09, 0x36, 0x95, 0x03, 0xb1, 0x02, 0xc0,
++};
++
++/* The Edge's, read from a pad on a cable. */
++static const BYTE ds_edge_usb_descriptor[] =
++{
++    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0x09, 0x30, 0x09, 0x31,
++    0x09, 0x32, 0x09, 0x35, 0x09, 0x33, 0x09, 0x34, 0x15, 0x00, 0x26, 0xff,
++    0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x20,
++    0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07,
++    0x35, 0x00, 0x46, 0x3b, 0x01, 0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81,
++    0x42, 0x65, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x0f, 0x15, 0x00, 0x25,
++    0x01, 0x75, 0x01, 0x95, 0x0f, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x21,
++    0x95, 0x0d, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x22, 0x15, 0x00, 0x26,
++    0xff, 0x00, 0x75, 0x08, 0x95, 0x34, 0x81, 0x02, 0x85, 0x02, 0x09, 0x23,
++    0x95, 0x3f, 0x91, 0x02, 0x85, 0x05, 0x09, 0x33, 0x95, 0x28, 0xb1, 0x02,
++    0x85, 0x08, 0x09, 0x34, 0x95, 0x2f, 0xb1, 0x02, 0x85, 0x09, 0x09, 0x24,
++    0x95, 0x13, 0xb1, 0x02, 0x85, 0x0a, 0x09, 0x25, 0x95, 0x1a, 0xb1, 0x02,
++    0x85, 0x0b, 0x09, 0x41, 0x95, 0x29, 0xb1, 0x02, 0x85, 0x0c, 0x09, 0x42,
++    0x95, 0x29, 0xb1, 0x02, 0x85, 0x20, 0x09, 0x26, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x21, 0x09, 0x27, 0x95, 0x04, 0xb1, 0x02, 0x85, 0x22, 0x09, 0x40,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0x80, 0x09, 0x28, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x81, 0x09, 0x29, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x82, 0x09, 0x2a,
++    0x95, 0x09, 0xb1, 0x02, 0x85, 0x83, 0x09, 0x2b, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x84, 0x09, 0x2c, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x85, 0x09, 0x2d,
++    0x95, 0x02, 0xb1, 0x02, 0x85, 0xa0, 0x09, 0x2e, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xe0, 0x09, 0x2f, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf0, 0x09, 0x30,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf1, 0x09, 0x31, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf2, 0x09, 0x32, 0x95, 0x34, 0xb1, 0x02, 0x85, 0xf4, 0x09, 0x35,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf5, 0x09, 0x36, 0x95, 0x03, 0xb1, 0x02,
++    0x85, 0x60, 0x09, 0x41, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x61, 0x09, 0x42,
++    0xb1, 0x02, 0x85, 0x62, 0x09, 0x43, 0xb1, 0x02, 0x85, 0x63, 0x09, 0x44,
++    0xb1, 0x02, 0x85, 0x64, 0x09, 0x45, 0xb1, 0x02, 0x85, 0x65, 0x09, 0x46,
++    0xb1, 0x02, 0x85, 0x68, 0x09, 0x47, 0xb1, 0x02, 0x85, 0x70, 0x09, 0x48,
++    0xb1, 0x02, 0x85, 0x71, 0x09, 0x49, 0xb1, 0x02, 0x85, 0x72, 0x09, 0x4a,
++    0xb1, 0x02, 0x85, 0x73, 0x09, 0x4b, 0xb1, 0x02, 0x85, 0x74, 0x09, 0x4c,
++    0xb1, 0x02, 0x85, 0x75, 0x09, 0x4d, 0xb1, 0x02, 0x85, 0x76, 0x09, 0x4e,
++    0xb1, 0x02, 0x85, 0x77, 0x09, 0x4f, 0xb1, 0x02, 0x85, 0x78, 0x09, 0x50,
++    0xb1, 0x02, 0x85, 0x79, 0x09, 0x51, 0xb1, 0x02, 0x85, 0x7a, 0x09, 0x52,
++    0xb1, 0x02, 0x85, 0x7b, 0x09, 0x53, 0xb1, 0x02, 0xc0,
++};
++
++struct bt_pad
++{
++    IOHIDDeviceRef device;
++    BOOL edge;
++    pthread_t writer, receiver;
++    pthread_mutex_t lock;
++    semaphore_t wake;
++    BOOL running, dirty, debug, write_failed;
++    _Atomic BOOL quit;
++    BYTE pending[47];  /* bytes 1-47 of the game's USB output report 0x02, merged */
++    BYTE motors[2];    /* the game's last rumble values, right and left */
++    BYTE seq;
++    int sock, lock_fd;
++    char path[104];
++    signed char fifo[512][2];  /* haptics at 3 kHz, channels 3 and 4 */
++    unsigned int fifo_head, fifo_count;
++    UInt64 input_at, audio_at, nonzero_at;
++};
++
++static UINT32 bt_crc32(BYTE seed, const BYTE *data, size_t length)
++{
++    UINT32 crc = ~0u;
++    size_t i;
++    int bit;
++
++    crc ^= seed;
++    for (bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1));
++    for (i = 0; i < length; i++)
++    {
++        crc ^= data[i];
++        for (bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1));
++    }
++    return ~crc;
++}
++
++/* Fields a game sets with a valid flag: one report merged over another keeps
++ * an earlier field the later one did not set. Anything else is the later
++ * report's. Offsets count from the byte after the report ID. */
++static const struct { BYTE flag, mask, offset, length; } bt_fields[] =
++{
++    {0, 0x04, 10, 11},  /* right trigger effect */
++    {0, 0x08, 21, 11},  /* left trigger effect */
++    {1, 0x01,  8,  1},  /* microphone LED */
++    {1, 0x02,  9,  1},  /* power save control */
++    {1, 0x04, 44,  3},  /* lightbar colour */
++    {1, 0x08,  0,  0},  /* release LEDs */
++    {1, 0x10, 43,  1},  /* player LEDs */
++    {1, 0x40, 36,  1},  /* motor power */
++    {38, 0x02, 41, 1},  /* lightbar setup */
++};
++
++static mach_timebase_info_data_t bt_timebase;
++static pthread_once_t bt_timebase_once = PTHREAD_ONCE_INIT;
++
++static void bt_init_timebase(void)
++{
++    mach_timebase_info(&bt_timebase);
++}
++
++static UInt64 bt_ticks(double seconds)
++{
++    pthread_once(&bt_timebase_once, bt_init_timebase);
++    return (UInt64)(seconds * 1e9 * bt_timebase.denom / bt_timebase.numer);
++}
++
++/* Waits for new output or haptics, or until the deadline. */
++static void bt_wait_until(struct bt_pad *pad, UInt64 deadline)
++{
++    UInt64 now = mach_absolute_time(), nanos;
++
++    if (deadline <= now) return;
++    pthread_once(&bt_timebase_once, bt_init_timebase);
++    nanos = (deadline - now) * bt_timebase.numer / bt_timebase.denom;
++    semaphore_timedwait(pad->wake, (mach_timespec_t){(unsigned int)(nanos / 1000000000), (clock_res_t)(nanos % 1000000000)});
++}
++
++static BOOL bt_write(struct bt_pad *pad, BYTE *report, UINT size)
++{
++    UINT32 crc = bt_crc32(0xa2, report, size - 4);
++    int i;
++
++    for (i = 0; i < 4; i++) report[size - 4 + i] = crc >> (8 * i);
++    if (!IOHIDDeviceSetReport(pad->device, kIOHIDReportTypeOutput, report[0], report, size))
++    {
++        pad->write_failed = FALSE;
++        return TRUE;
++    }
++    /* The writer is a native pthread and cannot use Wine's logger. */
++    if (pad->debug && !pad->write_failed)
++        fprintf(stderr, "DualSense Bluetooth output 0x%02x failed\n", report[0]);
++    pad->write_failed = TRUE;
++    return FALSE;
++}
++
++/* Report 0x31. In audio mode the rumble bits are the writer's to clear, so that
++ * a game's rumble or reset command cannot stop the haptics; out of it the pad
++ * rumbles with the game's last motor values. */
++static void bt_control(struct bt_pad *pad, const BYTE *payload, BOOL audio)
++{
++    BYTE report[78] = {0x31};
++
++    report[1] = (pad->seq++ & 15) << 4;
++    report[2] = 0x10;
++    if (payload) memcpy(report + 3, payload, 47);
++    if (audio)
++    {
++        report[3] &= ~3;
++        report[5] = report[6] = 0;
++    }
++    else
++    {
++        report[3] |= 3;
++        pthread_mutex_lock(&pad->lock);
++        report[5] = pad->motors[0];
++        report[6] = pad->motors[1];
++        pthread_mutex_unlock(&pad->lock);
++    }
++    report[41] &= ~4;
++    bt_write(pad, report, sizeof(report));
++}
++
++/* Reports 0x33 (the first, which sets the pad's audio up) and 0x32: 64 frames
++ * of 3 kHz signed 8-bit stereo. */
++static void bt_pcm(struct bt_pad *pad, unsigned int index, const signed char samples[128])
++{
++    BYTE report[206] = {0};
++    UINT size, offset;
++
++    report[0] = index ? 0x32 : 0x33;
++    report[1] = (pad->seq++ & 15) << 4;
++    report[2] = 0x91;
++    if (!index)
++    {
++        report[3] = 7;
++        report[4] = 0xfe;
++        memset(report + 5, 48, 5);
++        report[10] = index * 2;
++        report[11] = 0xd2;
++        report[12] = 64;
++        offset = 13;
++        size = 206;
++    }
++    else
++    {
++        report[3] = 3;
++        report[4] = 0x62;
++        report[5] = 48;
++        report[6] = (BYTE)(index * 2);
++        report[7] = 0xd2;
++        report[8] = 64;
++        offset = 9;
++        size = 142;
++    }
++    memcpy(report + offset, samples, 128);
++    if (bt_write(pad, report, size) && !index && pad->debug)
++        fprintf(stderr, "DualSense Bluetooth PCM haptics sent format and first samples\n");
++}
++
++static void *bt_receiver(void *arg)
++{
++    struct bt_pad *pad = arg;
++    struct { char magic[4]; signed char samples[2 * 256]; } packet;
++    ssize_t got;
++    unsigned int i, n;
++    BOOL nonzero;
++
++    while (!pad->quit)
++    {
++        got = recv(pad->sock, &packet, sizeof(packet), 0);
++        if (got < 6 || (got - 4) % 2 || memcmp(packet.magic, "MGFH", 4)) continue;
++        n = (got - 4) / 2;
++        nonzero = FALSE;
++        pthread_mutex_lock(&pad->lock);
++        for (i = 0; i < n; i++)
++        {
++            if (pad->fifo_count == ARRAY_SIZE(pad->fifo))
++            {
++                pad->fifo_head = (pad->fifo_head + 1) % ARRAY_SIZE(pad->fifo);
++                pad->fifo_count--;
++            }
++            memcpy(pad->fifo[(pad->fifo_head + pad->fifo_count++) % ARRAY_SIZE(pad->fifo)], packet.samples + 2 * i, 2);
++            nonzero |= packet.samples[2 * i] || packet.samples[2 * i + 1];
++        }
++        pad->audio_at = mach_absolute_time();
++        if (nonzero) pad->nonzero_at = pad->audio_at;
++        pthread_mutex_unlock(&pad->lock);
++        semaphore_signal(pad->wake);
++    }
++    return NULL;
++}
++
++/* The pad's one writer. Haptics stream while the game plays something on
++ * channels 3 and 4, and for 150 ms after; the game's output goes out at most
++ * every 16 ms, or while haptics stream, in the link's remaining ~18 reports a
++ * second. It writes nothing while the pad sends no input: the link is gone. */
++static void *bt_writer(void *arg)
++{
++    struct bt_pad *pad = arg;
++    const double pcm_period = 64.0 / 3000, streaming_gap = 1.0 / (65 - 3000.0 / 64);
++    thread_time_constraint_policy_data_t policy;
++    BYTE payload[47];
++    signed char samples[128];
++    BOOL streaming = FALSE, audio, control;
++    unsigned int index = 0, i, n;
++    UInt64 now, next_pcm = 0, next_control = 0, wake_at;
++
++    policy.period = (uint32_t)bt_ticks(pcm_period);
++    policy.computation = (uint32_t)bt_ticks(0.001);
++    policy.constraint = (uint32_t)bt_ticks(0.005);
++    policy.preemptible = TRUE;
++    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
++                      (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
++
++    while (!pad->quit)
++    {
++        now = mach_absolute_time();
++        pthread_mutex_lock(&pad->lock);
++        if (now - pad->input_at > bt_ticks(0.5))
++        {
++            pthread_mutex_unlock(&pad->lock);
++            streaming = FALSE;
++            bt_wait_until(pad, now + bt_ticks(0.020));
++            continue;
++        }
++        audio = pad->nonzero_at && now - pad->nonzero_at < bt_ticks(0.15) &&
++                (pad->fifo_count || now - pad->audio_at < bt_ticks(0.15));
++        if (!audio && !streaming) pad->fifo_head = pad->fifo_count = 0;
++        if ((control = pad->dirty && now >= next_control))
++        {
++            memcpy(payload, pad->pending, sizeof(payload));
++            pad->dirty = FALSE;
++        }
++        pthread_mutex_unlock(&pad->lock);
++
++        if (control)
++        {
++            bt_control(pad, payload, audio || streaming);
++            next_control = mach_absolute_time() + bt_ticks(audio || streaming ? streaming_gap : 0.016);
++        }
++        if (audio && !streaming)
++        {
++            if (pad->debug) fprintf(stderr, "Starting DualSense Bluetooth PCM haptics\n");
++            bt_control(pad, NULL, TRUE);
++            streaming = TRUE;
++            index = 0;
++            next_pcm = mach_absolute_time() + bt_ticks(0.030);
++        }
++        if (streaming && mach_absolute_time() >= next_pcm)
++        {
++            /* After a stall, start the clock again rather than send a burst. */
++            if (mach_absolute_time() > next_pcm + bt_ticks(0.040)) next_pcm = mach_absolute_time();
++            memset(samples, 0, sizeof(samples));
++            pthread_mutex_lock(&pad->lock);
++            n = min(pad->fifo_count, 64);
++            for (i = 0; i < n; i++)
++            {
++                memcpy(samples + 2 * i, pad->fifo[pad->fifo_head], 2);
++                pad->fifo_head = (pad->fifo_head + 1) % ARRAY_SIZE(pad->fifo);
++                pad->fifo_count--;
++            }
++            pthread_mutex_unlock(&pad->lock);
++            bt_pcm(pad, index++, samples);
++            next_pcm += bt_ticks(pcm_period);
++            if (!audio)
++            {
++                /* Let the silent tail reach the actuators, then rumble again. */
++                mach_wait_until(mach_absolute_time() + bt_ticks(0.030));
++                bt_control(pad, NULL, FALSE);
++                if (pad->debug) fprintf(stderr, "Stopped DualSense Bluetooth PCM haptics\n");
++                streaming = FALSE;
++            }
++        }
++
++        now = mach_absolute_time();
++        wake_at = now + bt_ticks(0.050);
++        if (streaming && next_pcm < wake_at) wake_at = next_pcm;
++        pthread_mutex_lock(&pad->lock);
++        if (pad->dirty && next_control < wake_at) wake_at = next_control;
++        pthread_mutex_unlock(&pad->lock);
++        /* The haptics' deadline is kept to the tick; anything else may wake it early. */
++        if (streaming && wake_at == next_pcm) mach_wait_until(wake_at);
++        else bt_wait_until(pad, wake_at);
++    }
++    return NULL;
++}
++
++static void bt_queue_output(struct bt_pad *pad, const BYTE *usb)
++{
++    const BYTE *update = usb + 1;
++    BYTE merged[47];
++    unsigned int i;
++
++    pthread_mutex_lock(&pad->lock);
++    memcpy(merged, update, sizeof(merged));
++    if (pad->dirty)
++    {
++        for (i = 0; i < ARRAY_SIZE(bt_fields); i++)
++        {
++            BYTE flag = bt_fields[i].flag, mask = bt_fields[i].mask & pad->pending[flag] & ~update[flag];
++            if (!mask) continue;
++            merged[flag] |= mask;
++            memcpy(merged + bt_fields[i].offset, pad->pending + bt_fields[i].offset, bt_fields[i].length);
++        }
++    }
++    /* 0x02 on its own preserves the motor values. Games often use it
++     * while updating their lights and triggers. */
++    if ((update[0] & 1) || (update[38] & 4))
++    {
++        pad->motors[0] = update[2];
++        pad->motors[1] = update[3];
++    }
++    else if (!(update[0] & 2)) pad->motors[0] = pad->motors[1] = 0;
++    memcpy(pad->pending, merged, sizeof(merged));
++    pad->dirty = TRUE;
++    pthread_mutex_unlock(&pad->lock);
++    semaphore_signal(pad->wake);
++}
++
++/* A winedevice crash can leave its socket inode behind. Serialize reclaims by
++ * holding the pad's lock until the socket is closed and unlinked. A successful
++ * connect means another writer owns the socket, even without our lock. */
++static BOOL bt_clear_stale_socket(const struct sockaddr_un *addr)
++{
++    struct stat st;
++    int probe, result, error;
++
++    if (lstat(addr->sun_path, &st)) return errno == ENOENT;
++    if (!S_ISSOCK(st.st_mode) || st.st_uid != getuid()) return FALSE;
++
++    if ((probe = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) return FALSE;
++    result = connect(probe, (const struct sockaddr *)addr, sizeof(*addr));
++    error = errno;
++    close(probe);
++    if (!result || (error != ECONNREFUSED && error != ENOENT)) return FALSE;
++    return !unlink(addr->sun_path) || errno == ENOENT;
++}
++
++static struct bt_pad *bt_pad_create(IOHIDDeviceRef device, DWORD pid, DWORD location)
++{
++    const char *dir = getenv("MIPLAY_DUALSENSE_DIR");
++    struct sockaddr_un addr = {.sun_family = AF_UNIX};
++    struct timeval timeout = {0, 200000};
++    struct stat st;
++    struct bt_pad *pad;
++    char lock_path[sizeof(addr.sun_path) + sizeof(".lock")];
++    int len;
++
++    if (!dir || dir[0] != '/' || lstat(dir, &st) || !S_ISDIR(st.st_mode) ||
++        st.st_uid != getuid() || (st.st_mode & 0777) != 0700)
++        return NULL;
++
++    if (!(pad = calloc(1, sizeof(*pad)))) return NULL;
++    len = snprintf(pad->path, sizeof(pad->path), "%s/pad-%08x-%04x-%04x.sock",
++                   dir, (unsigned int)location, (unsigned int)pid, (unsigned int)pid);
++    if (len < 0 || len >= sizeof(pad->path)) goto free_pad;
++    memcpy(addr.sun_path, pad->path, len + 1);
++    snprintf(lock_path, sizeof(lock_path), "%s.lock", pad->path);
++    if ((pad->lock_fd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0)
++        goto free_pad;
++    if (fstat(pad->lock_fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
++        flock(pad->lock_fd, LOCK_EX | LOCK_NB) || !bt_clear_stale_socket(&addr))
++        goto close_lock;
++
++    if ((pad->sock = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) goto close_lock;
++    if (fcntl(pad->sock, F_SETFD, FD_CLOEXEC) ||
++        setsockopt(pad->sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
++        goto close_socket;
++    if (bind(pad->sock, (struct sockaddr *)&addr, sizeof(addr)))
++    {
++        WARN("cannot bind the DualSense haptics socket\n");
++        goto close_socket;
++    }
++    if (pthread_mutex_init(&pad->lock, NULL)) goto unlink_socket;
++    if (semaphore_create(mach_task_self(), &pad->wake, SYNC_POLICY_FIFO, 0))
++        goto destroy_mutex;
++
++    pad->device = (IOHIDDeviceRef)CFRetain(device);
++    pad->edge = pid == DS_EDGE_PID;
++    pad->debug = TRACE_ON(hid);
++    atomic_init(&pad->quit, FALSE);
++    return pad;
++
++destroy_mutex:
++    pthread_mutex_destroy(&pad->lock);
++unlink_socket:
++    unlink(pad->path);
++close_socket:
++    close(pad->sock);
++close_lock:
++    close(pad->lock_fd);
++free_pad:
++    free(pad);
++    return NULL;
++}
++
++static BOOL bt_pad_start(struct bt_pad *pad)
++{
++    BYTE calibration[64] = {0x05};
++    CFIndex length = 41;
++
++    if (pad->running) return TRUE;
++    pad->quit = FALSE;
++
++    /* Reading the calibration switches the pad from its short Bluetooth
++     * report to the full 0x31 one, as Linux's driver does. */
++    IOHIDDeviceGetReport(pad->device, kIOHIDReportTypeFeature, 0x05, calibration, &length);
++    pthread_mutex_lock(&pad->lock);
++    pad->input_at = mach_absolute_time();
++    pthread_mutex_unlock(&pad->lock);
++    if (pthread_create(&pad->writer, NULL, bt_writer, pad)) return FALSE;
++    if (pthread_create(&pad->receiver, NULL, bt_receiver, pad))
++    {
++        pad->quit = TRUE;
++        semaphore_signal(pad->wake);
++        pthread_join(pad->writer, NULL);
++        return FALSE;
++    }
++    pad->running = TRUE;
++    return TRUE;
++}
++
++static void bt_pad_stop(struct bt_pad *pad)
++{
++    if (!pad->running) return;
++    pad->quit = TRUE;
++    semaphore_signal(pad->wake);
++    pthread_join(pad->writer, NULL);
++    pthread_join(pad->receiver, NULL);
++    pad->running = FALSE;
++}
++
++static void bt_pad_destroy(struct bt_pad *pad)
++{
++    bt_pad_stop(pad);
++    close(pad->sock);
++    unlink(pad->path);
++    close(pad->lock_fd);
++    semaphore_destroy(mach_task_self(), pad->wake);
++    pthread_mutex_destroy(&pad->lock);
++    CFRelease(pad->device);
++    free(pad);
++}
++
+ static inline struct iohid_device *impl_from_unix_device(struct unix_device *iface)
+ {
+     return CONTAINING_RECORD(iface, struct iohid_device, unix_device);
+@@ -173,11 +728,35 @@ static void handle_IOHIDDeviceIOHIDReportCallback(void *context,
+         uint32_t reportID, uint8_t *report, CFIndex report_length)
+ {
+     struct unix_device *iface = (struct unix_device *)context;
++    struct iohid_device *impl = impl_from_unix_device(iface);
++
++    if (impl->bt)
++    {
++        BYTE usb[64];
++
++        if (result != kIOReturnSuccess) return;
++
++        /* The short report a pad sends before its calibration is read has
++         * no wired counterpart. */
++        if (reportID == 0x01) return;
++        if (reportID == 0x31 && report_length >= 66)
++        {
++            pthread_mutex_lock(&impl->bt->lock);
++            impl->bt->input_at = mach_absolute_time();
++            pthread_mutex_unlock(&impl->bt->lock);
++            usb[0] = 0x01;
++            memcpy(usb + 1, report + 2, 63);
++            bus_event_queue_input_report(&event_queue, iface, usb, sizeof(usb));
++        }
++        return;
++    }
+     bus_event_queue_input_report(&event_queue, iface, report, report_length);
+ }
+ 
+ static void iohid_device_destroy(struct unix_device *iface)
+ {
++    struct iohid_device *impl = impl_from_unix_device(iface);
++    if (impl->bt) bt_pad_destroy(impl->bt);
+ }
+ 
+ static NTSTATUS iohid_device_start(struct unix_device *iface)
+@@ -191,6 +770,7 @@ static NTSTATUS iohid_device_start(struct unix_device *iface)
+     impl->buffer = malloc(length);
+ 
+     IOHIDDeviceRegisterInputReportCallback(impl->device, impl->buffer, length, handle_IOHIDDeviceIOHIDReportCallback, iface);
++    if (impl->bt && !bt_pad_start(impl->bt)) return STATUS_UNSUCCESSFUL;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -199,6 +779,7 @@ static void iohid_device_stop(struct unix_device *iface)
+     struct iohid_device *impl = impl_from_unix_device(iface);
+ 
+     IOHIDDeviceRegisterInputReportCallback(impl->device, NULL, 0, NULL, NULL);
++    if (impl->bt) bt_pad_stop(impl->bt);
+ 
+     pthread_mutex_lock(&iohid_cs);
+     list_remove(&impl->unix_device.entry);
+@@ -213,6 +794,18 @@ static NTSTATUS iohid_device_get_report_descriptor(struct unix_device *iface, BY
+     int data_length = CFDataGetLength(data);
+     const UInt8 *ptr;
+ 
++    if (impl->bt)
++    {
++        BOOL edge = impl->bt->edge;
++        const BYTE *wired = edge ? ds_edge_usb_descriptor : ds_usb_descriptor;
++        UINT size = edge ? sizeof(ds_edge_usb_descriptor) : sizeof(ds_usb_descriptor);
++
++        *out_length = size;
++        if (length < size) return STATUS_BUFFER_TOO_SMALL;
++        memcpy(buffer, wired, size);
++        return STATUS_SUCCESS;
++    }
++
+     *out_length = data_length;
+     if (length < data_length)
+         return STATUS_BUFFER_TOO_SMALL;
+@@ -226,8 +819,18 @@ static void iohid_device_set_output_report(struct unix_device *iface, HID_XFER_P
+ {
+     IOReturn result;
+     struct iohid_device *impl = impl_from_unix_device(iface);
+-    result = IOHIDDeviceSetReport(impl->device, kIOHIDReportTypeOutput, packet->reportId,
+-                                  packet->reportBuffer, packet->reportBufferLen);
++
++    BYTE *report = packet->reportBuffer;
++    UINT length = packet->reportBufferLen;
++
++    if (impl->bt && packet->reportId == 0x02 && length >= 48 && report[0] == 0x02)
++    {
++        bt_queue_output(impl->bt, report);
++        io->Information = length;
++        io->Status = STATUS_SUCCESS;
++        return;
++    }
++    result = IOHIDDeviceSetReport(impl->device, kIOHIDReportTypeOutput, packet->reportId, report, length);
+     if (result == kIOReturnSuccess)
+     {
+         io->Information = packet->reportBufferLen;
+@@ -265,6 +868,20 @@ static void iohid_device_set_feature_report(struct unix_device *iface, HID_XFER_
+     IOReturn result;
+     struct iohid_device *impl = impl_from_unix_device(iface);
+ 
++    /* A wired client turns the pad's radio off once it has the pad on the
++     * cable (feature 0x08, subcommand 2). Here the radio is the cable. */
++    if (impl->bt && packet->reportId == 0x08 && packet->reportBufferLen == 48 &&
++        packet->reportBuffer[0] == 0x08 && packet->reportBuffer[1] == 0x02)
++    {
++        UINT i;
++        for (i = 2; i < 48 && !packet->reportBuffer[i]; i++);
++        if (i == 48)
++        {
++            io->Information = packet->reportBufferLen;
++            io->Status = STATUS_SUCCESS;
++            return;
++        }
++    }
+     result = IOHIDDeviceSetReport(impl->device, kIOHIDReportTypeFeature, packet->reportId,
+                                   packet->reportBuffer, packet->reportBufferLen);
+     if (result == kIOReturnSuccess)
+@@ -408,7 +1025,6 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
+         else if (!CFStringCompare(str, CFSTR(kIOHIDTransportUSBValue), 0))
+             desc.bus_type = BUS_TYPE_USB;
+     }
+-
+     if (usages.UsagePage != HID_USAGE_PAGE_GENERIC ||
+         !(usages.Usage == HID_USAGE_GENERIC_JOYSTICK || usages.Usage == HID_USAGE_GENERIC_GAMEPAD))
+     {
+@@ -443,12 +1059,18 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
+             desc.is_gamepad = TRUE;
+     }
+ 
+-    TRACE("dev %p, desc %s.\n", IOHIDDevice, debugstr_device_desc(&desc));
+-
+     if (!(impl = raw_device_create(&iohid_device_vtbl, sizeof(struct iohid_device)))) return;
+     list_add_tail(&device_list, &impl->unix_device.entry);
+     impl->device = IOHIDDevice;
+-    impl->buffer = NULL;
++
++    if (desc.bus_type == BUS_TYPE_BLUETOOTH && desc.vid == SONY_VID && desc.index &&
++        (desc.pid == DUALSENSE_PID || desc.pid == DS_EDGE_PID) &&
++        (impl->bt = bt_pad_create(IOHIDDevice, desc.pid, desc.index)))
++    {
++        desc.bus_type = BUS_TYPE_USB;
++        TRACE("presenting Bluetooth DualSense %04x:%04x as USB for native haptics\n", desc.vid, desc.pid);
++    }
++    TRACE("dev %p, desc %s.\n", IOHIDDevice, debugstr_device_desc(&desc));
+ 
+     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
+ }
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index 97ca271..1a354f6 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -762,12 +762,29 @@ static NTSTATUS handle_IRP_MN_QUERY_DEVICE_RELATIONS(IRP *irp)
+     return status;
+ }
+ 
+-static WCHAR *get_container_id(struct device_extension *ext)
++/* The macOS IOHID backend puts the location ID in desc.index. This includes
++ * a Bluetooth DualSense only once the bridge has assigned it USB transport. */
++static UINT get_iohid_dualsense_location(const struct device_desc *desc)
++{
++    if (desc->is_hidraw && desc->bus_type == BUS_TYPE_USB &&
++        is_dualsense_gamepad(desc->vid, desc->pid) && !wcscmp(desc->parent, L"/bus/iohid"))
++        return desc->index;
++    return 0;
++}
++
++static WCHAR *get_container_id(struct device_extension *ext, UINT dualsense_location)
+ {
+     WCHAR *dst;
+     GUID guid;
+ 
+-    memcpy(&guid, ext->parent_hash, sizeof(guid));
++    if (dualsense_location)
++    {
++        static const GUID usb_location_base = {0, 0x27f2, 0x4948, {0x96, 0x54, 0x15, 0x28, 0x04, 0xaf, 0x63, 0x78}};
++        guid = usb_location_base;
++        guid.Data1 = dualsense_location;
++    }
++    else
++        memcpy(&guid, ext->parent_hash, sizeof(guid));
+ 
+     if ((dst = ExAllocatePool(PagedPool, 39 * sizeof(WCHAR))))
+     {
+@@ -810,17 +827,20 @@ static NTSTATUS handle_IRP_MN_QUERY_ID(DEVICE_OBJECT *device, IRP *irp)
+         {
+             struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
+ 
++            UINT dualsense_location = get_iohid_dualsense_location(&ext->desc);
++
+             TRACE("BusQueryContainerID\n");
+ 
+             /*
+              * Each interface of a multi interface device is expected to have
+              * the same container ID. On native this comes from their parent
+              * device, but since we currently don't replicate the full device
+-             * hierachy we will create a matching container ID here ourselves.
++             * hierarchy we create the container ID here. The DualSense bridge
++             * also pairs single-interface devices with their audio endpoint.
+              */
+-            if (ext->desc.interface != -1)
++            if (ext->desc.interface != -1 || dualsense_location)
+             {
+-                irp->IoStatus.Information = (ULONG_PTR)get_container_id(ext);
++                irp->IoStatus.Information = (ULONG_PTR)get_container_id(ext, dualsense_location);
+                 break;
+             }
+             irp->IoStatus.Information = 0;
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index 3fd18e8..21aa9e7 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -42,6 +42,16 @@
+ #include <fcntl.h>
+ #include <fenv.h>
+ #include <unistd.h>
++#include <dirent.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdatomic.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <mach/thread_policy.h>
+ 
+ #include <CoreAudio/CoreAudio.h>
+ #include <AudioToolbox/AudioFormat.h>
+@@ -76,6 +86,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
+ 
++#include "dualsense_bt.h"
++
+ struct coreaudio_stream
+ {
+     os_unfair_lock lock;
+@@ -85,6 +97,9 @@ struct coreaudio_stream
+     AudioStreamBasicDescription dev_desc; /* audio unit format, not necessarily the same as fmt */
+     AudioDeviceID dev_id;
+     BOOL follows_default;
++    unsigned int dualsense_trace_id;
++    BOOL dualsense_logged_start, dualsense_logged_start_failure;
++    BOOL dualsense_logged_write, dualsense_logged_unflagged_write;
+ 
+     EDataFlow flow;
+     DWORD flags;
+@@ -1069,7 +1084,7 @@ static HRESULT ca_setup_audiounit(AudioDeviceID dev_id, EDataFlow dataflow, AUDC
+ 
+         /* HALOutput doesn't support downmixing, for example, from 5.1 to 2.0. So we need to add a
+          * mixer so that the audio sounds correctly */
+-        if(use_mixer(share, fmt, dev_channel_mask)){
++        if(!mgf_pad_of(dev_id) && use_mixer(share, fmt, dev_channel_mask)){
+             AudioComponentDescription comp_desc;
+             AudioComponent comp;
+             AudioStreamBasicDescription mixer_in_asbd, mixer_out_asbd;
+@@ -1301,6 +1316,8 @@ static NTSTATUS unix_create_stream(void *args)
+     struct create_stream_params *params = args;
+     unsigned int min_period_frames, max_period_frames;
+     struct coreaudio_stream *stream;
++    struct mgf_unit *dualsense_unit;
++    const char *stage = "audio_unit";
+     AURenderCallbackStruct input;
+     OSStatus sc;
+     SIZE_T size;
+@@ -1331,6 +1348,14 @@ static NTSTATUS unix_create_stream(void *args)
+     stream->flow = params->flow;
+     stream->flags = params->flags;
+     stream->share = params->share;
++    if (stream->flow == eRender && mgf_pad_of(stream->dev_id))
++    {
++        stream->dualsense_trace_id = atomic_fetch_add_explicit(&mgf_stream_sequence, 1, memory_order_relaxed) + 1;
++        fprintf(stderr, "MiPlay: DualSense host_pid=%d stream=%u event=initialize_requested mode=%s channels=%u rate=%lu bits=%u format=0x%x\n",
++                getpid(), stream->dualsense_trace_id, stream->share == AUDCLNT_SHAREMODE_SHARED ? "shared" : "exclusive",
++                stream->fmt->nChannels, (unsigned long)stream->fmt->nSamplesPerSec,
++                stream->fmt->wBitsPerSample, stream->fmt->wFormatTag);
++    }
+ 
+     /* The system owns the default route's buffer size. Don't change the
+      * hardware's frame size or bind stream creation to that setting. */
+@@ -1357,11 +1382,16 @@ static NTSTATUS unix_create_stream(void *args)
+         goto end;
+     }
+ 
++    if (stream->dualsense_trace_id && (dualsense_unit = mgf_unit_of(stream->unit)))
++        dualsense_unit->trace_id = stream->dualsense_trace_id;
++
++    stage = "stream_format";
+     params->result = ca_setup_audiounit(stream->dev_id, stream->flow, stream->share, stream->unit,
+                                         stream->fmt, &stream->dev_desc, &stream->mixer_unit,
+                                         &stream->converter);
+     if(FAILED(params->result)) goto end;
+ 
++    stage = "render_callback";
+     input.inputProcRefCon = stream;
+     if(stream->flow == eCapture){
+         input.inputProc = ca_capture_cb;
+@@ -1379,6 +1409,7 @@ static NTSTATUS unix_create_stream(void *args)
+         goto end;
+     }
+ 
++    stage = "unit_initialize";
+     sc = AudioUnitInitialize(stream->unit);
+     if(sc != noErr){
+         WARN("Couldn't initialize: %x\n", (int)sc);
+@@ -1388,6 +1419,7 @@ static NTSTATUS unix_create_stream(void *args)
+ 
+     /* we play audio continuously because AudioOutputUnitStart sometimes takes
+      * a while to return */
++    stage = "unit_start";
+     sc = AudioOutputUnitStart(stream->unit);
+     if(sc != noErr){
+         WARN("Unit failed to start: %x\n", (int)sc);
+@@ -1395,6 +1427,7 @@ static NTSTATUS unix_create_stream(void *args)
+         goto end;
+     }
+ 
++    stage = "buffer_allocation";
+     size = stream->bufsize_frames * stream->fmt->nBlockAlign;
+     if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
+                                &size, MEM_COMMIT, PAGE_READWRITE)){
+@@ -1410,6 +1443,10 @@ static NTSTATUS unix_create_stream(void *args)
+     params->result = S_OK;
+ 
+ end:
++    if (stream->dualsense_trace_id)
++        fprintf(stderr, "MiPlay: DualSense host_pid=%d stream=%u event=initialize_result stage=%s hr=0x%08lx\n",
++                getpid(), stream->dualsense_trace_id, SUCCEEDED(params->result) ? "ready" : stage,
++                (unsigned long)(UINT32)params->result);
+     if(FAILED(params->result)){
+         if(stream->converter) AudioConverterDispose(stream->converter);
+         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
+@@ -1800,6 +1837,7 @@ static NTSTATUS unix_start(void *args)
+     struct start_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+     static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
++    BOOL log_start;
+ 
+     os_unfair_lock_lock(&stream->lock);
+ 
+@@ -1812,8 +1850,18 @@ static NTSTATUS unix_start(void *args)
+         params->result = S_OK;
+     }
+ 
++    log_start = FALSE;
++    if (stream->dualsense_trace_id)
++    {
++        BOOL *logged = SUCCEEDED(params->result) ? &stream->dualsense_logged_start : &stream->dualsense_logged_start_failure;
++        log_start = !*logged;
++        *logged = TRUE;
++    }
+     os_unfair_lock_unlock(&stream->lock);
+     if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
++    if (log_start)
++        fprintf(stderr, "MiPlay: DualSense host_pid=%d stream=%u event=start hr=0x%08lx\n",
++                getpid(), stream->dualsense_trace_id, (unsigned long)(UINT32)params->result);
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -1927,6 +1975,8 @@ static NTSTATUS unix_release_render_buffer(void *args)
+     struct release_render_buffer_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+     BYTE *buffer;
++    BOOL log_write = FALSE;
++    BOOL silent = !!(params->flags & AUDCLNT_BUFFERFLAGS_SILENT);
+ 
+     os_unfair_lock_lock(&stream->lock);
+ 
+@@ -1943,7 +1993,7 @@ static NTSTATUS unix_release_render_buffer(void *args)
+         else
+             buffer = stream->tmp_buffer;
+ 
+-        if(params->flags & AUDCLNT_BUFFERFLAGS_SILENT)
++        if(silent)
+             silence_buffer(stream, buffer, params->written_frames);
+ 
+         if(stream->getbuf_last < 0)
+@@ -1957,11 +2007,21 @@ static NTSTATUS unix_release_render_buffer(void *args)
+         stream->held_frames += params->written_frames;
+         stream->written_frames += params->written_frames;
+         stream->getbuf_last = 0;
++        if (stream->dualsense_trace_id && (!stream->dualsense_logged_write ||
++                                         (!silent && !stream->dualsense_logged_unflagged_write)))
++        {
++            stream->dualsense_logged_write = TRUE;
++            if (!silent) stream->dualsense_logged_unflagged_write = TRUE;
++            log_write = TRUE;
++        }
+ 
+         params->result = S_OK;
+     }
+ 
+     os_unfair_lock_unlock(&stream->lock);
++    if (log_write)
++        fprintf(stderr, "MiPlay: DualSense host_pid=%d stream=%u event=buffer_submitted frames=%u silent_flag=%u\n",
++                getpid(), stream->dualsense_trace_id, params->written_frames, (unsigned int)silent);
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -2165,10 +2225,99 @@ static NTSTATUS get_device_vid_pid(const char *device, DWORD *vid, DWORD *pid)
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
++/* Apple's USB audio driver puts the device's location ID in the endpoint's UID:
++ * "AppleUSBAudioEngine:<manufacturer>:<product>:<location ID in hex>:<interface>".
++ * winebus.sys builds the same container for a DualSense's HID functions so that
++ * games can pair a controller with its audio output; keep the two in sync. */
++static BOOL get_usb_container_id(const char *device, GUID *guid)
++{
++    static const GUID usb_location_base = {0, 0x27f2, 0x4948, {0x96, 0x54, 0x15, 0x28, 0x04, 0xaf, 0x63, 0x78}};
++    static const char dualsense[] = "AppleUSBAudioEngine:Sony Interactive Entertainment:DualSense Wireless Controller:";
++    static const char edge[] = "AppleUSBAudioEngine:Sony Interactive Entertainment:DualSense Edge Wireless Controller:";
++    const char *start, *end;
++    unsigned long location;
++    char *parsed;
++
++    if((strncmp(device, dualsense, sizeof(dualsense) - 1) && strncmp(device, edge, sizeof(edge) - 1)) ||
++       !(end = strrchr(device, ':')))
++        return FALSE;
++    for(start = end; start > device && start[-1] != ':'; start--);
++    location = strtoul(start, &parsed, 16);
++    if(parsed != end || !location || location > 0xffffffff)
++        return FALSE;
++
++    *guid = usb_location_base;
++    guid->Data1 = location;
++    return TRUE;
++}
++
+ static NTSTATUS unix_get_prop_value(void *args)
+ {
++    static const PROPERTYKEY physical_speakers =
++        {{0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 3};
++    static const PROPERTYKEY full_range_speakers =
++        {{0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 6};
++    static const PROPERTYKEY devicepath_key =
++        {{0xb3f8fa53, 0x0004, 0x438e, {0x90, 0x03, 0x51, 0xa4, 0x6e, 0x13, 0x9b, 0xfc}}, 2};
+     struct get_prop_value_params *params = args;
+     const PROPERTYKEY *prop = params->prop;
++    BOOL wants_path = IsEqualPropertyKey(*params->prop, devicepath_key);
++    const struct mgf_pad *pad;
++    GUID container;
++
++    if (params->flow == eRender &&
++        (wants_path || IsEqualPropertyKey(*params->prop, physical_speakers) ||
++         IsEqualPropertyKey(*params->prop, full_range_speakers)) &&
++        get_usb_container_id(params->device, &container) && (pad = mgf_pad_of(dev_id_from_device(params->device))))
++    {
++        if (wants_path)
++        {
++            char path[48];
++            unsigned int len, size;
++
++            /* This property identifies the physical USB device. Keep the
++             * VID/PID text in the same form as Wine's other audio drivers. */
++            len = snprintf(path, sizeof(path), "{1}.USB\\VID_054C&PID_%04X\\%08lX",
++                           pad->pid, (unsigned long)container.Data1) + 1;
++            size = len * sizeof(WCHAR);
++            if (*params->buffer_size < size)
++            {
++                *params->buffer_size = size;
++                params->result = E_NOT_SUFFICIENT_BUFFER;
++                return STATUS_SUCCESS;
++            }
++
++            params->value->vt = VT_LPWSTR;
++            params->value->pwszVal = params->buffer;
++            ntdll_umbstowcs(path, len, params->value->pwszVal, len);
++            params->result = S_OK;
++            return STATUS_SUCCESS;
++        }
++
++        /* Match the four full-range channels selected for a wired DualSense
++         * in Windows. The rear pair carries haptics. */
++        params->value->vt = VT_UI4;
++        params->value->ulVal = KSAUDIO_SPEAKER_QUAD;
++        params->result = S_OK;
++        return STATUS_SUCCESS;
++    }
++
++    if(IsEqualPropertyKey(*params->prop, DEVPKEY_Device_ContainerId)
++            && get_usb_container_id(params->device, &container)){
++        PROPVARIANT *out = params->value;
++
++        if(*params->buffer_size < sizeof(container)){
++            params->result = E_NOT_SUFFICIENT_BUFFER;
++            *params->buffer_size = sizeof(container);
++            return STATUS_SUCCESS;
++        }
++
++        out->vt = VT_CLSID;
++        out->puuid = params->buffer;
++        *out->puuid = container;
++        params->result = S_OK;
++        return STATUS_SUCCESS;
++    }
+ 
+     if(IsEqualPropertyKey(*prop, DEVPKEY_Device_InstanceId)){
+         DWORD vid = 0, pid = 0;
+@@ -2696,6 +2845,7 @@ static NTSTATUS unix_wow64_get_prop_value(void *args)
+             value32->ulVal = value.ulVal;
+             break;
+         case VT_LPWSTR:
++        case VT_CLSID:
+             value32->ptr = params32->buffer;
+             break;
+         default:

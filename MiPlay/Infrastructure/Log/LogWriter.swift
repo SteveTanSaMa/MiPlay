@@ -40,13 +40,33 @@ public actor LogWriter {
     private let maxLogFileSize: UInt64
     private let backupCount = 3
 
+    private enum Destination: Hashable {
+        case app
+        case game(GameType, GameClientRegion)
+
+        init(_ event: LogEvent) {
+            if let type = event.gameType { self = .game(type, event.gameRegion ?? .unknown) }
+            else { self = .app }
+        }
+
+        func components(in root: URL) -> [URL] {
+            switch self {
+            case .app:
+                return [root.appendingPathComponent("App", isDirectory: true)]
+            case .game(let type, let region):
+                let game = root.appendingPathComponent(type.rawValue, isDirectory: true)
+                return [game, game.appendingPathComponent(region.rawValue, isDirectory: true)]
+            }
+        }
+    }
+
     private static let allowedModules: Set<String> = [
         "General", "App", "BackgroundMediaService", "FileIntegrityVerifier",
         "GameFileSystemRepository", "GameIconProvider", "GameRegistry", "LaunchOrchestrator",
         "LibraryViewModel", "LogWriter", "MediaTranscoder", "NetworkDownloadProvider",
         "PerformanceOptionManager", "PersistenceStore", "PreLaunchValidator", "ProcessManager", "SettingsViewModel",
         "SolutionEngine", "TaskScheduler", "VersionChecker", "WineRuntimeProvider",
-        "WineVersionDownloader", "WineVersionManager"
+        "WineVersionDownloader", "WineVersionManager", "WineExperimentalRuntimeManager"
     ]
 
     private static let allowedResults: Set<String> = [
@@ -67,9 +87,16 @@ public actor LogWriter {
     private static let allowedFieldKeys: Set<String> = [
         "statusCode", "retryAfter", "itemCount", "bytesReceived", "totalBytes", "exitCode",
         "signal", "timeoutSeconds", "attempt", "revision", "fileCount", "changed", "cleanupVerified",
+        "hashedFiles", "cachedFiles", "hashedBytes",
+        "graphicsBackend", "directX12Requested", "directX12ArgumentApplied",
+        "automaticReliefRequested", "mallocSpaceEfficient",
+        "runtimeVariant", "wineTag", "graphicsComponent", "graphicsVersion", "archiveKind", "baselineTag",
         "reasonCode", "sourceID", "policyRevision", "assetSize", "md5Present", "sizePresent",
-        "configPresent", "manifestRevision", "installedCount", "durationMs", "scope", "stale",
-        "responseKind", "persistence", "recordID", "flushedThroughSequence", "eventCount", "wineAudioDriverApplied"
+        "configPresent", "manifestRevision", "installedCount", "durationMs", "firstFrameDelayMs", "scope", "stale",
+        "responseKind", "persistence", "recordID", "flushedThroughSequence", "eventCount", "wineAudioDriverApplied",
+        "wineWindowDriverApplied", "wineWindowLoaderApplied", "wineWindowBundlePrepared", "wineExitModuleApplied",
+        "wineExitCleanupBuiltIn", "wineInputModuleApplied", "winePasswordFallbackApplied",
+        "nativeDualSenseApplied", "dualSenseDeviceLookupApplied"
     ]
 
     private static let sensitiveFieldKeys: Set<String> = [
@@ -107,7 +134,7 @@ public actor LogWriter {
     // MARK: - Structured events
 
     public func record(_ event: LogEvent) {
-        let sanitized = sanitize(event)
+        let sanitized = sanitize(event, scope: GameLogContext.current)
         nextSequence += 1
         let accepted = LogEvent(
             eventID: sanitized.eventID,
@@ -120,6 +147,8 @@ public actor LogWriter {
             parentOperationID: sanitized.parentOperationID,
             taskID: sanitized.taskID,
             gameID: sanitized.gameID,
+            gameType: sanitized.gameType,
+            gameRegion: sanitized.gameRegion,
             wineTag: sanitized.wineTag,
             phase: sanitized.phase,
             result: sanitized.result,
@@ -210,18 +239,29 @@ public actor LogWriter {
 
         let logDir = await fileSystemRepository.logDirectory()
         let batch = logEvents
-        let logURL = logDir.appendingPathComponent("miplay.log")
+        var writtenSequences = Set<UInt64>()
+        defer { logEvents.removeAll { writtenSequences.contains($0.sequence) } }
         do {
-            try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-            let data = try encode(batch)
-            try rotateIfNeeded(at: logURL, incomingBytes: UInt64(data.count), directory: logDir)
-            try appendAtomically(data, to: logURL)
-            let persisted = try Data(contentsOf: logURL)
-            guard let last = batch.last,
-                  persisted.range(of: Data(last.eventID.uuidString.utf8)) != nil else {
-                throw LogWriterError.flushFailed
+            try createLogDirectory(logDir, withIntermediateDirectories: true)
+            var writeFailed = false
+            for (destination, events) in Dictionary(grouping: batch, by: Destination.init) {
+                try Task.checkCancellation()
+                do {
+                    let path = destination.components(in: logDir)
+                    guard let directory = path.last else { throw LogWriterError.flushFailed }
+                    for component in path { try createLogDirectory(component, withIntermediateDirectories: false) }
+                    let logURL = directory.appendingPathComponent("miplay.log")
+                    let data = try encode(events)
+                    try rotateIfNeeded(at: logURL, incomingBytes: UInt64(data.count), directory: directory)
+                    try appendAtomically(data, to: logURL)
+                    // The atomic write is the commit point for this destination.
+                    // If another destination fails, retry only its pending events.
+                    writtenSequences.formUnion(events.map(\.sequence))
+                } catch {
+                    writeFailed = true
+                }
             }
-            logEvents.removeFirst(batch.count)
+            guard !writeFailed else { throw LogWriterError.flushFailed }
             lastMaintenanceFailure = nil
             os_log(
                 "log.flush.success reason=%{public}@ count=%{public}d through=%{public}llu",
@@ -273,6 +313,7 @@ public actor LogWriter {
     private func appendAtomically(_ data: Data, to url: URL) throws {
         var existing = Data()
         if FileManager.default.fileExists(atPath: url.path) {
+            guard try isRegularLogFile(url) else { throw LogWriterError.flushFailed }
             existing = try Data(contentsOf: url)
         }
         existing.append(data)
@@ -281,6 +322,7 @@ public actor LogWriter {
 
     private func rotateIfNeeded(at url: URL, incomingBytes: UInt64, directory: URL) throws {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
+        guard try isRegularLogFile(url) else { throw LogWriterError.flushFailed }
         let currentSize = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64 ?? 0
         guard currentSize + incomingBytes > maxLogFileSize else { return }
 
@@ -304,22 +346,66 @@ public actor LogWriter {
 
     // MARK: - Export
 
+    private func createLogDirectory(_ directory: URL, withIntermediateDirectories: Bool) throws {
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: withIntermediateDirectories,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        guard try isLogDirectory(directory) else { throw LogWriterError.flushFailed }
+    }
+
+    private func isLogDirectory(_ url: URL) throws -> Bool {
+        let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        return values.isDirectory == true && values.isSymbolicLink != true
+    }
+
+    private func isRegularLogFile(_ url: URL) throws -> Bool {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        return values.isRegularFile == true && values.isSymbolicLink != true
+    }
+
+    private func logDirectories(in root: URL) throws -> [URL] {
+        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
+        guard try isLogDirectory(root) else { throw LogWriterError.exportFailed }
+        // The original root files are retained as a read source for older installs.
+        let destinations = [Destination.app] + GameType.allCases.flatMap { type in
+            GameClientRegion.allCases.map { Destination.game(type, $0) }
+        }
+        return try [root] + destinations.compactMap { destination in
+            let path = destination.components(in: root)
+            for directory in path {
+                guard FileManager.default.fileExists(atPath: directory.path), try isLogDirectory(directory) else { return nil }
+            }
+            return path.last
+        }
+    }
+
     /// Flushes first, then returns only structured, redacted log data. It does
     /// not expose the App Support path or return an unfiltered fallback.
-    public func exportLogs() async throws -> String {
+    public func exportLogs(forGameID gameID: String? = nil, since: Date? = nil) async throws -> String {
         os_log("log.export.start", log: osLog, type: .debug)
         do {
             _ = try await flush(reason: "export")
             try Task.checkCancellation()
             let logDir = await fileSystemRepository.logDirectory()
             var events: [LogEvent] = []
-            for index in stride(from: backupCount, through: 1, by: -1) {
-                let url = logDir.appendingPathComponent("miplay.log.\(index)")
-                events.append(contentsOf: try readEvents(at: url))
+            for directory in try logDirectories(in: logDir) {
+                try Task.checkCancellation()
+                for index in stride(from: backupCount, through: 0, by: -1) {
+                    let name = index == 0 ? "miplay.log" : "miplay.log.\(index)"
+                    events.append(contentsOf: try readEvents(at: directory.appendingPathComponent(name)))
+                }
             }
-            events.append(contentsOf: try readEvents(at: logDir.appendingPathComponent("miplay.log")))
+            if let gameID { events = events.filter { $0.gameID == gameID } }
+            if let since {
+                // Persisted ISO 8601 timestamps have one-second precision.
+                let cutoff = Date(timeIntervalSince1970: since.timeIntervalSince1970.rounded(.down))
+                events = events.filter { $0.timestamp >= cutoff }
+            }
             let safeEvents = events.sorted { lhs, rhs in
-                lhs.sequence == rhs.sequence ? lhs.timestamp < rhs.timestamp : lhs.sequence < rhs.sequence
+                if lhs.timestamp != rhs.timestamp { return lhs.timestamp < rhs.timestamp }
+                if lhs.sequence != rhs.sequence { return lhs.sequence < rhs.sequence }
+                return lhs.eventID.uuidString < rhs.eventID.uuidString
             }.map { sanitize($0) }
             var result = Data()
             for event in safeEvents {
@@ -349,6 +435,7 @@ public actor LogWriter {
 
     private func readEvents(at url: URL) throws -> [LogEvent] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        guard try isRegularLogFile(url) else { throw LogWriterError.exportFailed }
         let data = try Data(contentsOf: url)
         guard !data.isEmpty else { return [] }
         var events: [LogEvent] = []
@@ -364,10 +451,13 @@ public actor LogWriter {
 
     public func clearLogs() async throws {
         let logDir = await fileSystemRepository.logDirectory()
-        for name in (0...backupCount).map({ $0 == 0 ? "miplay.log" : "miplay.log.\($0)" }) {
-            let url = logDir.appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.removeItem(at: url)
+        for directory in try logDirectories(in: logDir) {
+            for index in 0...backupCount {
+                let name = index == 0 ? "miplay.log" : "miplay.log.\(index)"
+                let url = directory.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: url.path), try isRegularLogFile(url) {
+                    try FileManager.default.removeItem(at: url)
+                }
             }
         }
         logEvents.removeAll()
@@ -377,7 +467,7 @@ public actor LogWriter {
 
     // MARK: - Sanitization
 
-    private func sanitize(_ event: LogEvent) -> LogEvent {
+    private func sanitize(_ event: LogEvent, scope: GameLogContext? = nil) -> LogEvent {
         var changed = event.sanitizationApplied
         let module = Self.allowedModules.contains(event.module) ? event.module : "General"
         changed = changed || module != event.module
@@ -395,7 +485,13 @@ public actor LogWriter {
         changed = changed || normalizedError != errorCategory
         let fields = sanitizeFields(event.fields, changed: &changed)
         let taskID = sanitizeIdentifierOptional(event.taskID, changed: &changed)
-        let gameID = sanitizeIdentifierOptional(event.gameID, changed: &changed)
+        let eventGameID = event.gameID ?? (event.taskID == nil ? scope?.gameID : nil)
+        let matchedScope = scope?.gameID == eventGameID ? scope : nil
+        let gameID = sanitizeIdentifierOptional(eventGameID, changed: &changed)
+        let gameType = event.gameType ?? matchedScope?.gameType ?? gameID.flatMap { identifier in
+            GameType.allCases.first { $0.rawValue.caseInsensitiveCompare(identifier) == .orderedSame }
+        }
+        let gameRegion = gameType == nil ? nil : event.gameRegion ?? matchedScope?.region ?? .unknown
         let wineTag = sanitizeWineTag(event.wineTag, changed: &changed)
         let messageCode = sanitizeIdentifier(event.messageCode, fallback: "unknown.message", changed: &changed)
         return LogEvent(
@@ -409,6 +505,8 @@ public actor LogWriter {
             parentOperationID: event.parentOperationID,
             taskID: taskID,
             gameID: gameID,
+            gameType: gameType,
+            gameRegion: gameRegion,
             wineTag: wineTag,
             phase: phase,
             result: result,
@@ -473,12 +571,11 @@ public actor LogWriter {
         return value
     }
 
-    private static let allowedWineTags: Set<String> = [
-        "wine-crossover-11.0-1-signed",
+    private static let allowedWineTags = Set(WineRuntimeVariant.allCases.map(\.runtimeTag)).union([
         "wine-crossover-11.0-1",
         "wine-11.0-signed",
         "wine-11.8-signed",
         "wine-devel-9.0",
         "wine-crossover-21.2.0"
-    ]
+    ])
 }

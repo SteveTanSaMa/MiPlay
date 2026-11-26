@@ -103,7 +103,7 @@ actor DXMTReleaseService {
             if let requestLoader { (data, response) = try await requestLoader(request) }
             else {
                 let result = try await session.data(for: request, delegate: DXMTHTTPDelegate())
-                guard let http = result.1 as? HTTPURLResponse else { throw DXMTReleaseFailure.invalid("未收到 HTTP 响应") }
+                guard let http = result.1 as? HTTPURLResponse else { throw DXMTReleaseFailure.invalid(L10n.text("未收到 HTTP 响应")) }
                 (data, response) = (result.0, http)
             }
         } catch {
@@ -112,10 +112,10 @@ actor DXMTReleaseService {
         }
         try Task.checkCancellation()
         guard let finalURL = response.url, DXMTReleaseCatalog.allowedResponseURL(finalURL),
-              !exactResponseURL || finalURL == url else { throw DXMTReleaseFailure.invalid("GitHub 返回了不受信任的重定向") }
+              !exactResponseURL || finalURL == url else { throw DXMTReleaseFailure.invalid(L10n.text("GitHub 返回了不受信任的重定向")) }
         if response.statusCode == 403 || response.statusCode == 429 { throw DXMTReleaseFailure.rateLimited }
         guard response.statusCode == 200 else { throw DXMTReleaseFailure.http(response.statusCode) }
-        guard data.count <= 4 * 1024 * 1024 else { throw DXMTReleaseFailure.invalid("版本列表过大") }
+        guard data.count <= 4 * 1024 * 1024 else { throw DXMTReleaseFailure.invalid(L10n.text("版本列表过大")) }
         return (data, response)
     }
 
@@ -141,12 +141,12 @@ actor DXMTReleaseService {
                 let result = try await session.download(for: request, delegate: delegate)
                 guard let http = result.1 as? HTTPURLResponse else {
                     try? fm.removeItem(at: result.0)
-                    throw DXMTReleaseFailure.invalid("未收到 HTTP 下载响应")
+                    throw DXMTReleaseFailure.invalid(L10n.text("未收到 HTTP 下载响应"))
                 }
                 (downloaded, response) = (result.0, http)
             }
         } catch {
-            if delegate.limitExceeded { throw DXMTReleaseFailure.integrity("下载体积超过发布包声明的大小") }
+            if delegate.limitExceeded { throw DXMTReleaseFailure.integrity(L10n.text("下载体积超过发布包声明的大小")) }
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             throw error
         }
@@ -154,12 +154,12 @@ actor DXMTReleaseService {
         try Task.checkCancellation()
         guard response.statusCode == 200 else { throw DXMTReleaseFailure.http(response.statusCode) }
         guard let finalURL = response.url, DXMTReleaseCatalog.allowedResponseURL(finalURL) else {
-            throw DXMTReleaseFailure.invalid("下载被重定向到非 GitHub 资源")
+            throw DXMTReleaseFailure.invalid(L10n.text("下载被重定向到非 GitHub 资源"))
         }
         let size = try downloaded.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) ?? 0
         let declaredSize = total ?? (response.expectedContentLength > 0 ? response.expectedContentLength : nil)
         guard size > 0, size <= DXMTReleaseCatalog.maximumAssetSize,
-              declaredSize == nil || size == declaredSize else { throw DXMTReleaseFailure.integrity("文件大小不符") }
+              declaredSize == nil || size == declaredSize else { throw DXMTReleaseFailure.integrity(L10n.text("文件大小不符")) }
         try fm.moveItem(at: downloaded, to: archive)
         progress(.init(phase: .verifying, bytesReceived: size, totalBytes: size))
         try verifyDigest(of: archive, expected: release.sha256)
@@ -183,7 +183,7 @@ actor DXMTReleaseService {
             digest.update(data: chunk)
         }
         let actual = digest.finalize().map { String(format: "%02x", $0) }.joined()
-        guard actual == expected else { throw DXMTReleaseFailure.integrity("SHA-256 与发布者记录不符") }
+        guard actual == expected else { throw DXMTReleaseFailure.integrity(L10n.text("SHA-256 与发布者记录不符")) }
     }
 }
 

@@ -22,6 +22,13 @@
 		F1000001000000000000000B /* GameNewsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000B /* GameNewsTests.swift */; };
 		F1000001000000000000000C /* BackgroundContrastPaletteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000C /* BackgroundContrastPaletteTests.swift */; };
 		F1000001000000000000000D /* DXMTReleaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000D /* DXMTReleaseTests.swift */; };
+		F1000001000000000000000E /* FPSUnlockRetirementTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000E /* FPSUnlockRetirementTests.swift */; };
+		F1000001000000000000000F /* WineLaunchPreparationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000F /* WineLaunchPreparationTests.swift */; };
+		F10000010000000000000010 /* SophonCDNRouterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000010 /* SophonCDNRouterTests.swift */; };
+		F10000010000000000000012 /* StarRailLaunchSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000012 /* StarRailLaunchSessionTests.swift */; };
+		F10000010000000000000013 /* WineRuntimeSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000013 /* WineRuntimeSelectionTests.swift */; };
+		F10000010000000000000014 /* WineExperimentalRuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000014 /* WineExperimentalRuntimeTests.swift */; };
+		F10000010000000000000015 /* WineCDCPatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000015 /* WineCDCPatchTests.swift */; };
 		F40000010000000000000001 /* RuntimeAssets in Resources */ = {isa = PBXBuildFile; fileRef = F30000010000000000000001 /* RuntimeAssets */; };
 /* End PBXBuildFile section */
 
@@ -53,6 +60,13 @@
 		F2000001000000000000000B /* GameNewsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameNewsTests.swift; sourceTree = "<group>"; };
 		F2000001000000000000000C /* BackgroundContrastPaletteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundContrastPaletteTests.swift; sourceTree = "<group>"; };
 		F2000001000000000000000D /* DXMTReleaseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DXMTReleaseTests.swift; sourceTree = "<group>"; };
+		F2000001000000000000000E /* FPSUnlockRetirementTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FPSUnlockRetirementTests.swift; sourceTree = "<group>"; };
+		F2000001000000000000000F /* WineLaunchPreparationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WineLaunchPreparationTests.swift; sourceTree = "<group>"; };
+		F20000010000000000000010 /* SophonCDNRouterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SophonCDNRouterTests.swift; sourceTree = "<group>"; };
+		F20000010000000000000012 /* StarRailLaunchSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StarRailLaunchSessionTests.swift; sourceTree = "<group>"; };
+		F20000010000000000000013 /* WineRuntimeSelectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WineRuntimeSelectionTests.swift; sourceTree = "<group>"; };
+		F20000010000000000000014 /* WineExperimentalRuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WineExperimentalRuntimeTests.swift; sourceTree = "<group>"; };
+		F20000010000000000000015 /* WineCDCPatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WineCDCPatchTests.swift; sourceTree = "<group>"; };
 		F30000010000000000000001 /* RuntimeAssets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = RuntimeAssets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -124,6 +138,13 @@
 				F2000001000000000000000B /* GameNewsTests.swift */,
 				F2000001000000000000000C /* BackgroundContrastPaletteTests.swift */,
 				F2000001000000000000000D /* DXMTReleaseTests.swift */,
+				F2000001000000000000000E /* FPSUnlockRetirementTests.swift */,
+				F2000001000000000000000F /* WineLaunchPreparationTests.swift */,
+				F20000010000000000000010 /* SophonCDNRouterTests.swift */,
+				F20000010000000000000012 /* StarRailLaunchSessionTests.swift */,
+				F20000010000000000000014 /* WineExperimentalRuntimeTests.swift */,
+				F20000010000000000000015 /* WineCDCPatchTests.swift */,
+				F20000010000000000000013 /* WineRuntimeSelectionTests.swift */,
 			);
 			path = MiPlayTests;
 			sourceTree = "<group>";
@@ -186,10 +207,14 @@
 				};
 			};
 			buildConfigurationList = E46D3B4E2FFD1E2A008D374D /* Build configuration list for PBXProject "MiPlay" */;
-			developmentRegion = en;
+			developmentRegion = "zh-Hans";
 			hasScannedForEncodings = 0;
 			knownRegions = (
+				"zh-Hans",
 				en,
+				ja,
+				ko,
+				fr,
 				Base,
 			);
 			mainGroup = E46D3B4A2FFD1E2A008D374D;
@@ -237,6 +262,13 @@
 				F1000001000000000000000B /* GameNewsTests.swift in Sources */,
 				F1000001000000000000000C /* BackgroundContrastPaletteTests.swift in Sources */,
 				F1000001000000000000000D /* DXMTReleaseTests.swift in Sources */,
+				F1000001000000000000000E /* FPSUnlockRetirementTests.swift in Sources */,
+				F1000001000000000000000F /* WineLaunchPreparationTests.swift in Sources */,
+				F10000010000000000000010 /* SophonCDNRouterTests.swift in Sources */,
+				F10000010000000000000012 /* StarRailLaunchSessionTests.swift in Sources */,
+				F10000010000000000000014 /* WineExperimentalRuntimeTests.swift in Sources */,
+				F10000010000000000000015 /* WineCDCPatchTests.swift in Sources */,
+				F10000010000000000000013 /* WineRuntimeSelectionTests.swift in Sources */,
 			);
 		};
 /* End PBXSourcesBuildPhase section */
@@ -254,8 +286,8 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
-				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
@@ -285,6 +317,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
+				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = UZNNCFPSMC;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -310,6 +343,7 @@
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
@@ -319,8 +353,8 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
-				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
@@ -350,6 +384,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
+				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = UZNNCFPSMC;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -368,6 +403,7 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
 			};
 			name = Release;
@@ -377,9 +413,11 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_EXPLICIT_MODULES = NO;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = UZNNCFPSMC;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -393,6 +431,7 @@
 				ENABLE_RESOURCE_ACCESS_PRINTING = NO;
 				ENABLE_RESOURCE_ACCESS_USB = NO;
 				ENABLE_USER_SELECTED_FILES = readwrite;
+				"EXCLUDED_ARCHS[sdk=macosx*]" = "$(inherited) x86_64";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -401,10 +440,13 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lcurl",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = SteveTan.MiPlay;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
-				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -418,9 +460,11 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_EXPLICIT_MODULES = NO;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = UZNNCFPSMC;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -435,6 +479,7 @@
 				ENABLE_RESOURCE_ACCESS_USB = NO;
 				ENABLE_TESTABILITY = YES;
 				ENABLE_USER_SELECTED_FILES = readwrite;
+				"EXCLUDED_ARCHS[sdk=macosx*]" = "$(inherited) x86_64";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -443,10 +488,13 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lcurl",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = SteveTan.MiPlay;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
-				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -461,8 +509,10 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = UZNNCFPSMC;
 				ENABLE_TESTABILITY = YES;
+				"EXCLUDED_ARCHS[sdk=macosx*]" = "$(inherited) x86_64";
 				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -485,8 +535,10 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = UZNNCFPSMC;
 				ENABLE_TESTABILITY = YES;
+				"EXCLUDED_ARCHS[sdk=macosx*]" = "$(inherited) x86_64";
 				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

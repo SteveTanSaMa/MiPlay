@@ -9,7 +9,8 @@ nonisolated public enum SophonProtocolError: Error, LocalizedError {
     case corrupt(String)
     public var errorDescription: String? {
         switch self {
-        case .invalidResponse(let value), .unsupported(let value), .corrupt(let value): return value
+        case .invalidResponse(let value), .unsupported(let value), .corrupt(let value):
+            return L10n.text(value)
         }
     }
 }

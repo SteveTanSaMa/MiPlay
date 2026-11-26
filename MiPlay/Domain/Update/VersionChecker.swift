@@ -58,13 +58,13 @@ public actor VersionChecker {
         verificationProgress: (@Sendable (Double) async throws -> Void)? = nil
     ) async throws -> VersionCheckResult {
         guard let location = game.location, location.bookmarkData != nil else {
-            throw VersionError.versionFileMissing("游戏目录尚未获得有效授权")
+            throw VersionError.versionFileMissing(L10n.text("游戏目录尚未获得有效授权"))
         }
         let access = try fileSystemRepository.acquireSecurityScopedAccess(location)
         defer { access.stop() }
         if access.resolvedLocation.requiresPersistenceUpdate(from: location) {
             guard let gameRegistry else {
-                throw VersionError.bookmarkRefreshRequired("缺少 GameRegistry 提交边界")
+                throw VersionError.bookmarkRefreshRequired(L10n.text("缺少 GameRegistry 提交边界"))
             }
             do {
                 try await gameRegistry.updateResolvedLocation(id: game.id, location: access.resolvedLocation)
@@ -83,7 +83,7 @@ public actor VersionChecker {
     }
 
     public func checkVersion(for gameType: GameType) async throws -> VersionCheckResult {
-        throw VersionError.versionFileMissing("未提供游戏安装目录")
+        throw VersionError.versionFileMissing(L10n.text("未提供游戏安装目录"))
     }
 
     // The path overload is retained only for tests and legacy migration. The
@@ -139,50 +139,50 @@ public actor VersionChecker {
             // not make a valid config.ini comparison impossible. Full file
             // integrity remains a separate capability.
             if evidence.pkgVersionMapping != .mapped, !evidence.pkgVersionEntries.isEmpty {
-                conflicts.append("pkg_version 条目没有已批准的 Game/渠道/版本映射")
+                conflicts.append(L10n.text("pkg_version 条目没有已批准的 Game/渠道/版本映射"))
             }
             if !evidence.pkgVersionValidationErrors.isEmpty {
                 conflicts.append(contentsOf: evidence.pkgVersionValidationErrors)
             }
             if manifest.gameID != gameType.rawValue {
-                conflicts.append("IntegrityManifest 与目标 Game 不匹配")
+                conflicts.append(L10n.text("IntegrityManifest 与目标 Game 不匹配"))
             }
             if let manifestVersion = manifest.version, manifestVersion != evidence.gameVersion {
-                conflicts.append("config.ini.game_version 与 IntegrityManifest 版本冲突")
+                conflicts.append(L10n.text("config.ini.game_version 与 IntegrityManifest 版本冲突"))
             }
             if let manifestChannel = manifest.channel {
                 if let localChannel = evidence.channel, manifestChannel != localChannel {
-                    conflicts.append("config.ini.channel 与 IntegrityManifest 渠道冲突")
+                    conflicts.append(L10n.text("config.ini.channel 与 IntegrityManifest 渠道冲突"))
                 } else if evidence.channel == nil {
-                    conflicts.append("config.ini.channel 缺失，无法与 IntegrityManifest 渠道关联")
+                    conflicts.append(L10n.text("config.ini.channel 缺失，无法与 IntegrityManifest 渠道关联"))
                 }
             }
             if let manifestSubChannel = manifest.subChannel {
                 if let localSubChannel = evidence.subChannel {
                     if manifestSubChannel != localSubChannel {
-                        conflicts.append("config.ini.sub_channel 与 IntegrityManifest 子渠道冲突")
+                        conflicts.append(L10n.text("config.ini.sub_channel 与 IntegrityManifest 子渠道冲突"))
                     }
                 } else {
-                    conflicts.append("config.ini.sub_channel 缺失，无法与 IntegrityManifest 子渠道关联")
+                    conflicts.append(L10n.text("config.ini.sub_channel 缺失，无法与 IntegrityManifest 子渠道关联"))
                 }
             }
             if let manifestVersion = manifest.version, manifestVersion != remote.version {
-                conflicts.append("IntegrityManifest 版本与官方远程版本冲突")
+                conflicts.append(L10n.text("IntegrityManifest 版本与官方远程版本冲突"))
             }
             if let manifestChannel = manifest.channel,
                let remoteChannel = remote.channel,
                manifestChannel != remoteChannel {
-                conflicts.append("IntegrityManifest 渠道与官方远程渠道冲突")
+                conflicts.append(L10n.text("IntegrityManifest 渠道与官方远程渠道冲突"))
             }
         }
 
         if let remoteChannel = remote.channel {
             if let localChannel = evidence.channel {
                 if remoteChannel != localChannel {
-                    conflicts.append("config.ini.channel 与官方远程渠道冲突")
+                    conflicts.append(L10n.text("config.ini.channel 与官方远程渠道冲突"))
                 }
             } else {
-                conflicts.append("config.ini.channel 缺失，无法与官方远程渠道关联")
+                conflicts.append(L10n.text("config.ini.channel 缺失，无法与官方远程渠道关联"))
             }
         }
 
@@ -262,7 +262,7 @@ public actor VersionChecker {
         }
 
         guard let text = String(data: data, encoding: .utf8) else {
-            throw VersionError.versionParseFailed("config.ini 不是有效 UTF-8")
+            throw VersionError.versionParseFailed(L10n.text("config.ini 不是有效 UTF-8"))
         }
 
         var general: [String: String] = [:]
@@ -286,14 +286,14 @@ public actor VersionChecker {
         }
 
         guard let current = general["game_version"], isVersion(current) else {
-            throw VersionError.versionParseFailed("未在 [General] 中找到有效 game_version")
+            throw VersionError.versionParseFailed(L10n.text("未在 [General] 中找到有效 game_version"))
         }
 
         let entries = try await parsePkgVersion(
             at: URL(fileURLWithPath: installPath, isDirectory: true)
         )
         if fileVerification && entries.isEmpty {
-            throw VersionError.versionFileMissing("缺少 pkg_version 文件清单，无法校验游戏文件")
+            throw VersionError.versionFileMissing(L10n.text("缺少 pkg_version 文件清单，无法校验游戏文件"))
         }
         // 逐文件 MD5 校验在两种情况下执行：显式请求（用户在设置里点"校验文件
         // 完整性"）或配置了校验清单。常规版本检查只比较声明版本，避免每次
@@ -367,27 +367,33 @@ public actor VersionChecker {
             throw VersionError.fileReadFailed("pkg_version: \(error.localizedDescription)")
         }
 
+        return try Self.parsePkgVersion(data)
+    }
+
+    nonisolated static func parsePkgVersion(_ data: Data) throws -> [PkgVersionEntry] {
+        let decoder = JSONDecoder()
         let lines = String(decoding: data, as: UTF8.self)
             .split(whereSeparator: \.isNewline)
         guard !lines.isEmpty else {
-            throw VersionError.versionParseFailed("pkg_version 为空")
+            throw VersionError.versionParseFailed(L10n.text("pkg_version 为空"))
         }
 
         var entries: [PkgVersionEntry] = []
         for line in lines {
+            try Task.checkCancellation()
             do {
-                let entry = try JSONDecoder().decode(PkgVersionEntry.self, from: Data(line.utf8))
+                let entry = try decoder.decode(PkgVersionEntry.self, from: Data(line.utf8))
                 guard isSafeRelativePath(entry.remoteName),
                       entry.fileSize >= 0,
                       entry.md5.count == 32,
                       entry.md5.allSatisfy(\.isHexDigit) else {
-                    throw VersionError.versionParseFailed("pkg_version 条目字段无效")
+                    throw VersionError.versionParseFailed(L10n.text("pkg_version 条目字段无效"))
                 }
                 entries.append(entry)
             } catch let error as VersionError {
                 throw error
             } catch {
-                throw VersionError.versionParseFailed("pkg_version JSON Lines 无效: \(error.localizedDescription)")
+                throw VersionError.versionParseFailed(L10n.text("pkg_version JSON Lines 无效: %@", String(describing: error.localizedDescription)))
             }
         }
         return entries
@@ -400,43 +406,50 @@ public actor VersionChecker {
         entries: [PkgVersionEntry],
         progress: (@Sendable (Double) async throws -> Void)?
     ) async throws -> [String] {
-        var errors: [String] = []
-        guard !entries.isEmpty else { return errors }
-        let reporter = VerificationProgressReporter(
-            total: entries.reduce(0.0) { $0 + max(1, Double($1.fileSize)) },
-            callback: progress
-        )
-        try await reporter.start()
-        for entry in entries {
-            try Task.checkCancellation()
-            await reporter.beginFile(weight: max(1, Double(entry.fileSize)))
-            let fileURL = installURL.appendingPathComponent(entry.remoteName).standardizedFileURL
-            if !fileURL.path.hasPrefix(installURL.standardizedFileURL.path + "/") {
-                errors.append("pkg_version 路径越界: \(entry.remoteName)")
-            } else {
+        guard !entries.isEmpty else { return [] }
+        var errors: [(Int, String)] = []
+        let reporter = progress.map { VerificationProgressReporter(
+            total: entries.reduce(0.0) { $0 + max(1, Double($1.fileSize)) }, callback: $0
+        ) }
+        let root = installURL.standardizedFileURL
+        let repository = fileSystemRepository
+        // Preserve manifest order in diagnostics even when large entries finish last.
+        do {
+            try await reporter?.start()
+            try await IntegrityWorkers.forEach(Array(entries.indices), at: root) { index -> String? in
+                let entry = entries[index]
+                let weight = max(1, Double(entry.fileSize))
+                let fileURL = root.appendingPathComponent(entry.remoteName).standardizedFileURL
+                guard fileURL.path.hasPrefix(root.path + "/") else {
+                    return L10n.text("pkg_version 路径越界: %@", String(describing: entry.remoteName))
+                }
                 do {
-                    let actualSize = try await fileSystemRepository.fileSize(at: fileURL.path)
-                    if actualSize != UInt64(entry.fileSize) {
-                        errors.append("pkg_version 大小不匹配: \(entry.remoteName)")
-                    } else {
-                        let actualMD5 = try await fileSystemRepository.calculateMD5Streaming(of: fileURL.path) { bytes in
-                            try await reporter.advance(bytes: bytes)
-                        }
-                        if actualMD5.caseInsensitiveCompare(entry.md5) != .orderedSame {
-                            errors.append("pkg_version MD5 不匹配: \(entry.remoteName)")
-                        }
+                    guard try await repository.fileSize(at: fileURL.path) == UInt64(entry.fileSize) else {
+                        return L10n.text("pkg_version 大小不匹配: %@", String(describing: entry.remoteName))
                     }
+                    let actualMD5 = try await repository.calculateMD5Streaming(of: fileURL.path) { bytes in
+                        try await reporter?.advance(file: index, weight: weight, bytes: bytes)
+                    }
+                    if actualMD5.caseInsensitiveCompare(entry.md5) != .orderedSame {
+                        return L10n.text("pkg_version MD5 不匹配: %@", String(describing: entry.remoteName))
+                    }
+                    return nil
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch let error as VerificationProgressError {
-                    throw error.underlying
+                    throw error
                 } catch {
-                    errors.append("pkg_version 文件无法验证: \(entry.remoteName): \(error.localizedDescription)")
+                    return L10n.text("pkg_version 文件无法验证: %@: %@", String(describing: entry.remoteName), String(describing: error.localizedDescription))
                 }
+            } consume: { index, error in
+                if let error { errors.append((index, error)) }
+                try await reporter?.finishFile(index, weight: max(1, Double(entries[index].fileSize)))
             }
-            try await reporter.finishFile()
+            try await reporter?.finish()
+        } catch let error as VerificationProgressError {
+            throw error.underlying
         }
-        return errors
+        return errors.sorted { $0.0 < $1.0 }.map(\.1)
     }
 
     private func fetchLatestVersion(for gameType: GameType) async throws -> RemoteVersionEvidence {
@@ -445,7 +458,7 @@ public actor VersionChecker {
             return RemoteVersionEvidence(version: injected, channel: injectedLatestChannels[gameType])
         }
         guard let remoteManifestURL else {
-            throw VersionError.apiUnavailable("未配置官方版本 manifest")
+            throw VersionError.apiUnavailable(L10n.text("未配置官方版本 manifest"))
         }
         do {
             let data = try await networkProvider.requestData(from: remoteManifestURL)
@@ -472,7 +485,7 @@ public actor VersionChecker {
             }
             let envelope = try JSONDecoder().decode(Envelope.self, from: data)
             guard let value = envelope.versions[gameType.rawValue], isVersion(value) else {
-                throw VersionError.apiUnavailable("manifest 中没有 \(gameType.rawValue)")
+                throw VersionError.apiUnavailable(L10n.text("manifest 中没有 %@", String(describing: gameType.rawValue)))
             }
             return RemoteVersionEvidence(
                 version: value,
@@ -496,7 +509,7 @@ public actor VersionChecker {
         }
     }
 
-    private func isSafeRelativePath(_ path: String) -> Bool {
+    private nonisolated static func isSafeRelativePath(_ path: String) -> Bool {
         guard !path.isEmpty, !path.hasPrefix("/") else { return false }
         let components = path.split(separator: "/")
         return !components.isEmpty && !components.contains("..") && !path.contains("\\")
@@ -529,43 +542,50 @@ private struct VerificationProgressError: Error {
 /// files after their error has been recorded. Empty files each receive one unit.
 private actor VerificationProgressReporter {
     let total: Double
-    let callback: (@Sendable (Double) async throws -> Void)?
+    let callback: @Sendable (Double) async throws -> Void
     var completed = 0.0
-    var fileRemaining = 0.0
+    var fileBytes: [Int: Double] = [:]
     var lastPercent = 0
+    var reporting = false
 
-    init(total: Double, callback: (@Sendable (Double) async throws -> Void)?) {
+    init(total: Double, callback: @escaping @Sendable (Double) async throws -> Void) {
         self.total = total
         self.callback = callback
     }
 
     func start() async throws { try await report(0) }
-    func beginFile(weight: Double) { fileRemaining = weight }
+    func finish() async throws { try await report(1) }
 
-    func advance(bytes: Int) async throws {
-        let amount = min(fileRemaining, Double(bytes))
+    func advance(file: Int, weight: Double, bytes: Int) async throws {
+        let previous = fileBytes[file] ?? 0
+        let amount = min(weight - previous, Double(bytes))
+        fileBytes[file] = previous + amount
         completed += amount
-        fileRemaining -= amount
         try await reportIfNeeded()
     }
 
-    func finishFile() async throws {
-        completed += fileRemaining
-        fileRemaining = 0
+    func finishFile(_ file: Int, weight: Double) async throws {
+        completed += weight - (fileBytes.removeValue(forKey: file) ?? 0)
         try await reportIfNeeded()
     }
 
     private func reportIfNeeded() async throws {
-        let fraction = min(1, completed / total)
-        let percent = Int(fraction * 100)
-        if percent > lastPercent {
-            try await report(fraction)
+        // The callback is async. Concurrent readers may update the total while
+        // it is suspended, but only one task delivers callbacks, in order.
+        guard !reporting else { return }
+        reporting = true
+        defer { reporting = false }
+        while true {
+            let fraction = completed / total
+            let percent = Int(fraction * 100)
+            guard percent > lastPercent, percent < 100 else { return }
             lastPercent = percent
+            try await report(fraction)
         }
     }
 
     private func report(_ fraction: Double) async throws {
-        do { try await callback?(fraction) }
+        do { try await callback(fraction) }
         catch { throw VerificationProgressError(underlying: error) }
     }
 }

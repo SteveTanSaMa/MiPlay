@@ -1,0 +1,71 @@
+diff --git a/loader/main.c b/loader/main.c
+index d3fcd20..cbde5a8 100644
+--- a/loader/main.c
++++ b/loader/main.c
+@@ -177,6 +177,47 @@ static void *try_dlopen( const char *argv0 )
+ }
+ 
+ #ifdef __APPLE__
++/*
++ * Mission Control resolves the native window owner's bundle. The pinned
++ * Wine loader initially starts the game through a guest-named hardlink.
++ * Exec the same Mach-O inode within the game's bundle before AppKit checks in.
++ */
++static void *apple_load_game_bundle( int argc, char *argv[] )
++{
++    const char *bundle_exe = getenv( "MIPLAY_GUI_GAME_BUNDLE_EXECUTABLE" );
++    const char *runtime_ntdll = getenv( "MIPLAY_GUI_GAME_RUNTIME_NTDLL" );
++    const char *expected = getenv( "MIPLAY_GUI_GAME_EXECUTABLE" );
++    const char *named_guest = getenv( "WINEPRELOADERAPPNAME" );
++    const char *app_name, *actual;
++    struct stat loader, bundled;
++    char current[PATH_MAX], *saved_arg;
++    uint32_t current_length = sizeof(current);
++
++    if (argc < 2 || !bundle_exe || bundle_exe[0] != '/' || !expected ||
++        !named_guest || !runtime_ntdll || runtime_ntdll[0] != '/' ||
++        !getenv( "WINESERVERSOCKET" )) return NULL;
++
++    app_name = strrchr( bundle_exe, '/' ) + 1;
++    if (!*app_name || strcasecmp( named_guest, app_name )) return NULL;
++    actual = argv[1];
++    /* NT and extended DOS path prefixes may survive the command-line split. */
++    if (!strncmp( actual, "\\??\\", 4 ) || !strncmp( actual, "\\\\?\\", 4 )) actual += 4;
++    if (strcasecmp( expected, actual )) return NULL;
++
++    if (_NSGetExecutablePath( current, &current_length ) ||
++        stat( current, &loader ) || stat( bundle_exe, &bundled ) ||
++        loader.st_dev != bundled.st_dev || loader.st_ino != bundled.st_ino) return NULL;
++
++    /* Bundle signatures cannot seal a symlink to ntdll outside the package. */
++    if (!strcmp( current, bundle_exe )) return dlopen( runtime_ntdll, RTLD_NOW );
++
++    saved_arg = argv[0];
++    argv[0] = (char *)bundle_exe;
++    execv( bundle_exe, argv );
++    argv[0] = saved_arg;
++    return NULL;
++}
++
+ #define min(a,b)   (((a) < (b)) ? (a) : (b))
+ /***********************************************************************
+  *           apple_override_bundle_name
+@@ -273,15 +314,15 @@ static void apple_override_bundle_name( int argc, char *argv[] )
+  */
+ int main( int argc, char *argv[] )
+ {
+-    void *handle;
++    void *handle = NULL;
+ 
+     init_reserved_areas();
+ 
+ #ifdef __APPLE__ /* CrossOver Hack 13438 */
+-    apple_override_bundle_name(argc, argv);
++    if (!(handle = apple_load_game_bundle(argc, argv))) apple_override_bundle_name(argc, argv);
+ #endif
+ 
+-    if ((handle = try_dlopen( get_self_exe() )) ||
++    if (handle || (handle = try_dlopen( get_self_exe() )) ||
+         (handle = try_dlopen( argv[0] )))
+     {
+         void (*init_func)(int, char **) = dlsym( handle, "__wine_main" );

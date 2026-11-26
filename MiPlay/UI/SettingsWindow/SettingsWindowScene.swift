@@ -7,6 +7,7 @@
 
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 // Source: ADR 020 — 设置独立窗口
 // Source: UI Design → Screen Inventory → 设置
@@ -15,12 +16,15 @@ import AppKit
 /// 设置窗口内容。由 UtilityWindow 承载，接收键盘焦点但不接管主窗口身份。
 struct SettingsWindowScene: View {
     let settingsViewModel: SettingsViewModel
+    let gameIconURLs: [GameType: URL]
     let registerWindow: (NSWindow) -> Void
     @State private var selectedSidebarItem: SettingsSidebarItem = .general
+    @State private var integrityAuthorization: SettingsViewModel.IntegrityRepairAuthorizationRequest?
+    @State private var selectingIntegrityDirectory = false
 
     var body: some View {
         HStack(spacing: 0) {
-            SettingsSidebar(selection: $selectedSidebarItem)
+            SettingsSidebar(selection: $selectedSidebarItem, gameIconURLs: gameIconURLs)
                 .frame(width: 240)
 
             SettingsDetailView(
@@ -39,14 +43,48 @@ struct SettingsWindowScene: View {
         .background(SettingsWindowPositioner())
         // 用户指令：点击主窗口时要能关闭设置窗口 —— 这里把本窗口注册给 AppDelegate。
         .background(WindowRegistrar(registerWindow: registerWindow))
-        .alert("无法完成操作", isPresented: .init(
+        .alert(L10n.text("无法完成操作"), isPresented: .init(
             get: { settingsViewModel.errorMessage != nil },
             set: { if !$0 { settingsViewModel.clearError() } }
         )) {
-            Button("好") { settingsViewModel.clearError() }
+            Button(L10n.text("好")) { settingsViewModel.clearError() }
         } message: {
             Text(settingsViewModel.errorMessage ?? "")
         }
+        .toastPresenter(settingsViewModel.toastCenter, alignment: .bottomTrailing,
+                        insets: EdgeInsets(top: 0, leading: 0, bottom: 18, trailing: 18))
+        .background { integrityAuthorizationPicker }
+        .environment(\.locale, L10n.locale)
+    }
+
+    private var integrityAuthorizationPicker: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .fileImporter(isPresented: $selectingIntegrityDirectory,
+                          allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+                finishIntegrityAuthorization(directory: try? result.get().first)
+            } onCancellation: {
+                finishIntegrityAuthorization(directory: nil)
+            }
+            .fileDialogDefaultDirectory(integrityAuthorization?.directory?.deletingLastPathComponent())
+            .fileDialogMessage(Text(verbatim: [
+                L10n.text("请选择当前游戏的安装目录"),
+                integrityAuthorization?.directory?.path,
+            ].compactMap { $0 }.joined(separator: "\n")))
+            .onChange(of: settingsViewModel.integrityRepairAuthorization?.id, initial: true) { _, _ in
+                guard integrityAuthorization == nil, let request = settingsViewModel.integrityRepairAuthorization else { return }
+                integrityAuthorization = request
+                selectingIntegrityDirectory = true
+            }
+            .onDisappear { finishIntegrityAuthorization(directory: nil) }
+    }
+
+    private func finishIntegrityAuthorization(directory: URL?) {
+        guard let request = integrityAuthorization else { return }
+        integrityAuthorization = nil
+        selectingIntegrityDirectory = false
+        Task { await settingsViewModel.completeIntegrityRepairAuthorization(request, directory: directory) }
     }
 }
 
@@ -56,6 +94,7 @@ struct SettingsWindowScene: View {
 /// and divider. The inset and corner radius follow the supplied macOS design.
 private struct SettingsSidebar: View {
     @Binding var selection: SettingsSidebarItem
+    let gameIconURLs: [GameType: URL]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -68,11 +107,12 @@ private struct SettingsSidebar: View {
                 .accessibilityHidden(true)
 
             List(selection: $selection) {
-                Section("应用") {
+                Section(L10n.text("应用")) {
                     sidebarRow(.general)
+                    sidebarRow(.graphicsComponents)
                     sidebarRow(.wineEnvironment)
                 }
-                Section("游戏") {
+                Section(L10n.text("游戏")) {
                     ForEach(SettingsSidebarItem.gameItems, id: \.self) { item in
                         sidebarRow(item)
                     }
@@ -85,7 +125,7 @@ private struct SettingsSidebar: View {
             .scrollContentBackground(.hidden)
             .contentMargins(.top, 0, for: .scrollContent)
             .focusEffectDisabled()
-            .accessibilityLabel("设置分类")
+            .accessibilityLabel(L10n.text("设置分类"))
         }
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
@@ -93,16 +133,28 @@ private struct SettingsSidebar: View {
     }
 
     private func sidebarRow(_ item: SettingsSidebarItem) -> some View {
-        Label(item.sidebarTitle, systemImage: item.icon)
-            .font(.system(size: 13))
-            .padding(.vertical, 3)
-            .listRowSeparator(.hidden)
-            .tag(item)
+        Label {
+            Text(item.sidebarTitle)
+        } icon: {
+            if let gameType = item.gameType {
+                GameIconImage(gameType: gameType, cachedURL: gameIconURLs[gameType])
+                    .scaledToFit()
+                    .frame(width: 16, height: 16)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            } else if let systemIcon = item.systemIcon {
+                Image(systemName: systemIcon)
+            }
+        }
+        .font(.system(size: 13))
+        .padding(.vertical, 3)
+        .listRowSeparator(.hidden)
+        .tag(item)
     }
 }
 
 enum SettingsSidebarItem: Hashable {
     case general
+    case graphicsComponents
     case game(GameType)
     case wineEnvironment
     case about
@@ -110,10 +162,11 @@ enum SettingsSidebarItem: Hashable {
     /// Only games explicitly included in the built-in catalog appear here.
     static var gameItems: [SettingsSidebarItem] { GameType.allCases.map(Self.game) }
 
-    var icon: String {
+    var systemIcon: String? {
         switch self {
         case .general: return "gearshape"
-        case .game(let game): return game.definition.symbolName
+        case .graphicsComponents: return "cpu"
+        case .game: return nil
         case .wineEnvironment: return "wineglass"
         case .about: return "info.circle"
         }
@@ -121,15 +174,16 @@ enum SettingsSidebarItem: Hashable {
 
     var title: String {
         switch self {
-        case .general: return "通用"
+        case .general: return L10n.text("通用")
+        case .graphicsComponents: return L10n.text("图形组件")
         case .game(let game): return game.displayName
-        case .wineEnvironment: return "Wine 环境"
-        case .about: return "关于"
+        case .wineEnvironment: return L10n.text("Wine 环境")
+        case .about: return L10n.text("关于")
         }
     }
 
     var sidebarTitle: String {
-        if case .game(let game) = self { return game.definition.settingsSidebarTitle }
+        if case .game(let game) = self { return L10n.text(game.definition.settingsSidebarTitle) }
         return title
     }
 
@@ -171,6 +225,8 @@ struct SettingsDetailView: View {
             switch selectedItem {
             case .general:
                 GeneralSettingsView(settingsViewModel: settingsViewModel)
+            case .graphicsComponents:
+                ComponentsSettingsView(settingsViewModel: settingsViewModel)
             case .game(let gameType):
                 GameSettingsView(
                     settingsViewModel: settingsViewModel,

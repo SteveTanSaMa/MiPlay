@@ -10,7 +10,7 @@ nonisolated struct DXMTRelease: Identifiable, Equatable, Sendable {
     let assetSize: Int64
     let sha256: String?
 
-    var displayName: String { "DXMT \(tag)\(isPrerelease ? "（预发布）" : "")" }
+    var displayName: String { isPrerelease ? L10n.text("DXMT %@（预发布）", tag) : "DXMT \(tag)" }
 }
 
 nonisolated struct DXMTDownloadProgress: Sendable {
@@ -33,11 +33,11 @@ nonisolated enum DXMTReleaseFailure: Error, LocalizedError, Sendable {
 
     var errorDescription: String? {
         switch self {
-        case .invalid(let message): return "DXMT 组件获取失败：\(message)"
-        case .http(let status): return "GitHub 暂时无法提供 DXMT 资源（HTTP \(status)），请稍后重试。"
-        case .rateLimited: return "GitHub 请求次数已达上限，公开发布页也暂时不可用。请稍后重试，或从官网下载安装包后导入。"
-        case .emptyCatalog: return "GitHub 暂无可下载的 DXMT 组件版本。"
-        case .integrity(let message): return "DXMT 下载文件校验失败：\(message)"
+        case .invalid(let message): return L10n.text("DXMT 组件获取失败：%@", String(describing: message))
+        case .http(let status): return L10n.text("GitHub 暂时无法提供 DXMT 资源（HTTP %@），请稍后重试。", String(describing: status))
+        case .rateLimited: return L10n.text("GitHub 请求次数已达上限，公开发布页也暂时不可用。请稍后重试，或从官网下载安装包后导入。")
+        case .emptyCatalog: return L10n.text("GitHub 暂无可下载的 DXMT 组件版本。")
+        case .integrity(let message): return L10n.text("DXMT 下载文件校验失败：%@", String(describing: message))
         }
     }
 }
@@ -92,7 +92,7 @@ nonisolated enum DXMTReleaseCatalog {
               release.assetURL.path(percentEncoded: true) == "/3Shain/dxmt/releases/download/\(release.tag)/\(release.assetName)",
               release.assetURL.query == nil, release.assetURL.fragment == nil,
               release.sha256 == nil || digest("sha256:" + release.sha256!) == release.sha256 else {
-            throw DXMTReleaseFailure.invalid("发布包不在官方 DXMT 来源范围内")
+            throw DXMTReleaseFailure.invalid(L10n.text("发布包不在官方 DXMT 来源范围内"))
         }
     }
 
@@ -133,7 +133,7 @@ nonisolated enum DXMTReleaseCatalog {
         let parser = XMLParser(data: data)
         parser.shouldResolveExternalEntities = false
         parser.delegate = delegate
-        guard parser.parse() else { throw DXMTReleaseFailure.invalid("无法读取 GitHub 发布订阅") }
+        guard parser.parse() else { throw DXMTReleaseFailure.invalid(L10n.text("无法读取 GitHub 发布订阅")) }
         return delegate.tags
     }
 

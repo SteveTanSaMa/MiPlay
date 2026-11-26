@@ -22,11 +22,11 @@ public actor FileIntegrityVerifier {
 
         public var errorDescription: String? {
             switch self {
-            case .pathNotAccessible(let path): return "路径不可达: \(path)"
-            case .readFailed(let detail): return "文件读取失败: \(detail)"
-            case .manifestMissing(let detail): return "校验清单缺失: \(detail)"
-            case .bookmarkRefreshRequired(let detail): return "授权凭据需要刷新并保存: \(detail)"
-            case .bookmarkRefreshPersistenceFailed(let detail): return "授权凭据刷新保存失败: \(detail)"
+            case .pathNotAccessible(let path): return L10n.text("路径不可达: %@", String(describing: path))
+            case .readFailed(let detail): return L10n.text("文件读取失败: %@", String(describing: detail))
+            case .manifestMissing(let detail): return L10n.text("校验清单缺失: %@", String(describing: detail))
+            case .bookmarkRefreshRequired(let detail): return L10n.text("授权凭据需要刷新并保存: %@", String(describing: detail))
+            case .bookmarkRefreshPersistenceFailed(let detail): return L10n.text("授权凭据刷新保存失败: %@", String(describing: detail))
             }
         }
     }
@@ -72,6 +72,9 @@ public actor FileIntegrityVerifier {
         public let corruptedFiles: [String]
         public let extraFiles: [String]
         public let errors: [String]
+        public let hashedFiles: Int
+        public let cachedFiles: Int
+        public let hashedBytes: Int64
 
         public init(
             status: VerificationStatus,
@@ -80,7 +83,10 @@ public actor FileIntegrityVerifier {
             missingFiles: [String] = [],
             corruptedFiles: [String] = [],
             extraFiles: [String] = [],
-            errors: [String] = []
+            errors: [String] = [],
+            hashedFiles: Int = 0,
+            cachedFiles: Int = 0,
+            hashedBytes: Int64 = 0
         ) {
             self.status = status
             self.passed = status == .passed
@@ -90,6 +96,9 @@ public actor FileIntegrityVerifier {
             self.corruptedFiles = corruptedFiles
             self.extraFiles = extraFiles
             self.errors = errors
+            self.hashedFiles = hashedFiles
+            self.cachedFiles = cachedFiles
+            self.hashedBytes = hashedBytes
         }
 
         public static let empty = VerificationResult(status: .unsupported, totalFiles: 0, verifiedFiles: 0)
@@ -113,18 +122,18 @@ public actor FileIntegrityVerifier {
     }
 
     public func verify(gameType: GameType) async throws -> VerificationResult {
-        throw VerificationError.pathNotAccessible("未设置安装路径")
+        throw VerificationError.pathNotAccessible(L10n.text("未设置安装路径"))
     }
 
     public func verify(game: Game) async throws -> VerificationResult {
         guard let location = game.location, location.bookmarkData != nil else {
-            throw VerificationError.pathNotAccessible("游戏目录尚未获得有效授权")
+            throw VerificationError.pathNotAccessible(L10n.text("游戏目录尚未获得有效授权"))
         }
         let access = try fileSystemRepository.acquireSecurityScopedAccess(location)
         defer { access.stop() }
         if access.resolvedLocation.requiresPersistenceUpdate(from: location) {
             guard let gameRegistry else {
-                throw VerificationError.bookmarkRefreshRequired("缺少 GameRegistry 提交边界")
+                throw VerificationError.bookmarkRefreshRequired(L10n.text("缺少 GameRegistry 提交边界"))
             }
             do {
                 try await gameRegistry.updateResolvedLocation(id: game.id, location: access.resolvedLocation)
@@ -145,7 +154,9 @@ public actor FileIntegrityVerifier {
     internal func verify(
         gameType: GameType,
         installPath: String?,
-        expectedVersion: String? = nil
+        expectedVersion: String? = nil,
+        forceFullScan: Bool = false,
+        progress: (@Sendable (Double?) async -> Void)? = nil
     ) async throws -> VerificationResult {
         await logWriter?.record(.init(
             level: .info,
@@ -167,25 +178,15 @@ public actor FileIntegrityVerifier {
                 errorCategory: "permissionDenied",
                 messageCode: "integrity.path_unavailable"
             ))
-            throw VerificationError.pathNotAccessible(installPath ?? "未设置安装路径")
+            throw VerificationError.pathNotAccessible(installPath ?? L10n.text("未设置安装路径"))
         }
         guard let manifest = try loadManifest(for: gameType) else {
-            await logWriter?.record(.init(
-                level: .warning,
-                module: "FileIntegrityVerifier",
-                eventName: "integrity.manifest",
-                gameID: gameType.rawValue,
-                phase: "manifest",
-                result: "unavailable",
-                errorCategory: "integrityUnsupported",
-                messageCode: "integrity.manifest_missing"
-            ))
-            return VerificationResult(
-                status: .unsupported,
-                totalFiles: 0,
-                verifiedFiles: 0,
-                errors: ["当前版本没有可用的完整性校验清单"]
+            let cache = await fileSystemRepository.appSupportDirectory().appendingPathComponent("IntegrityCache", isDirectory: true)
+            let result = try await InstalledPackageIntegrityVerifier.verify(
+                gameType: gameType, root: URL(fileURLWithPath: path, isDirectory: true),
+                expectedVersion: expectedVersion, cacheDirectory: cache, forceFullScan: forceFullScan, progress: progress
             )
+            return await report(result, for: gameType)
         }
         guard manifest.gameID == gameType.rawValue, !manifest.files.isEmpty else {
             await logWriter?.record(.init(
@@ -203,7 +204,7 @@ public actor FileIntegrityVerifier {
                 status: .unsupported,
                 totalFiles: manifest.files.count,
                 verifiedFiles: 0,
-                errors: ["校验清单与游戏或版本不匹配"]
+                errors: [L10n.text("校验清单与游戏或版本不匹配")]
             )
         }
         guard manifest.version == nil || manifest.version == expectedVersion else {
@@ -221,10 +222,14 @@ public actor FileIntegrityVerifier {
                 status: .unsupported,
                 totalFiles: manifest.files.count,
                 verifiedFiles: 0,
-                errors: ["校验清单版本与当前游戏版本不匹配或无法确认"]
+                errors: [L10n.text("校验清单版本与当前游戏版本不匹配或无法确认")]
             )
         }
-        let result = try await verifyFiles(at: path, manifest: manifest)
+        let result = try await verifyFiles(at: path, manifest: manifest, progress: progress)
+        return await report(result, for: gameType)
+    }
+
+    private func report(_ result: VerificationResult, for gameType: GameType) async -> VerificationResult {
         await logWriter?.record(.init(
             level: result.status == .passed ? .info : .warning,
             module: "FileIntegrityVerifier",
@@ -236,7 +241,10 @@ public actor FileIntegrityVerifier {
             messageCode: result.status == .passed ? "integrity.passed" : "integrity.failed",
             fields: [
                 "fileCount": String(result.totalFiles),
-                "changed": String(result.corruptedFiles.count)
+                "changed": String(result.corruptedFiles.count),
+                "hashedFiles": String(result.hashedFiles),
+                "cachedFiles": String(result.cachedFiles),
+                "hashedBytes": String(result.hashedBytes)
             ]
         ))
         return result
@@ -258,45 +266,80 @@ public actor FileIntegrityVerifier {
         do {
             return try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
         } catch {
-            throw VerificationError.manifestMissing("清单无法读取: \(error.localizedDescription)")
+            throw VerificationError.manifestMissing(L10n.text("清单无法读取: %@", String(describing: error.localizedDescription)))
         }
     }
 
-    private func verifyFiles(at path: String, manifest: Manifest) async throws -> VerificationResult {
+    private func verifyFiles(at path: String, manifest: Manifest, progress: (@Sendable (Double?) async -> Void)?) async throws -> VerificationResult {
         var missing: [String] = []
         var corrupted: [String] = []
         var verified = 0
+        var hashedFiles = 0
+        var hashedBytes: Int64 = 0
 
-        for (relativePath, expectedHash) in manifest.files.sorted(by: { $0.key < $1.key }) {
-            try Task.checkCancellation()
-            let fileURL = URL(fileURLWithPath: path, isDirectory: true)
-                .appendingPathComponent(relativePath)
-                .standardizedFileURL
-            guard fileURL.path.hasPrefix(URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path + "/"),
-                  fileSystemRepository.validatePath(fileURL.path) else {
-                missing.append(relativePath)
-                continue
-            }
+        var meter = IntegrityProgressMeter()
+        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        let repository = fileSystemRepository
+        let paths = manifest.files.keys.sorted()
+        var completed = 0
+        if let progress, let initial = meter.sample(0) { await progress(initial) }
+        enum Status: Sendable { case missing, corrupted, hashed(passed: Bool, bytes: Int64) }
+        try await IntegrityWorkers.forEach(paths, at: root) { relativePath -> Status in
+            let fileURL = root.appendingPathComponent(relativePath).standardizedFileURL
+            guard fileURL.path.hasPrefix(root.path + "/"), repository.validatePath(fileURL.path) else { return .missing }
             do {
-                if let expectedSize = manifest.fileSizes[relativePath],
-                   try await fileSystemRepository.fileSize(at: fileURL.path) != UInt64(expectedSize) {
-                    corrupted.append(relativePath)
-                    continue
+                let size = try await repository.fileSize(at: fileURL.path)
+                if let expectedSize = manifest.fileSizes[relativePath] {
+                    guard expectedSize >= 0, size == UInt64(expectedSize) else { return .corrupted }
                 }
-                let actual = try await fileSystemRepository.calculateSHA256(of: fileURL.path)
-                if actual.caseInsensitiveCompare(expectedHash) == .orderedSame { verified += 1 }
-                else { corrupted.append(relativePath) }
+                let actual = try await repository.calculateSHA256(of: fileURL.path)
+                return .hashed(passed: actual.caseInsensitiveCompare(manifest.files[relativePath]!) == .orderedSame,
+                               bytes: Int64(clamping: size))
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw VerificationError.readFailed("\(relativePath): \(error.localizedDescription)")
             }
+        } consume: { relativePath, status in
+            switch status {
+            case .missing: missing.append(relativePath)
+            case .corrupted: corrupted.append(relativePath)
+            case .hashed(let passed, let bytes):
+                hashedFiles += 1
+                hashedBytes += bytes
+                if passed { verified += 1 } else { corrupted.append(relativePath) }
+            }
+            completed += 1
+            if let progress, let fraction = meter.sample(Double(completed) / Double(paths.count)) { await progress(fraction) }
         }
+        missing.sort()
+        corrupted.sort()
 
+        if missing.isEmpty && corrupted.isEmpty { await progress?(1) }
         return VerificationResult(
             status: missing.isEmpty && corrupted.isEmpty ? .passed : .failed,
             totalFiles: manifest.files.count,
             verifiedFiles: verified,
             missingFiles: missing,
-            corruptedFiles: corrupted
+            corruptedFiles: corrupted,
+            hashedFiles: hashedFiles,
+            hashedBytes: hashedBytes
         )
+    }
+}
+
+// The scheduler persists progress. Emit at most once per percentage point and
+// once per second; reserve 100% for the final stamp and manifest checks.
+nonisolated struct IntegrityProgressMeter {
+    private var previousPercent = -1
+    private var previousTime: ContinuousClock.Instant?
+
+    mutating func sample(_ fraction: Double, at now: ContinuousClock.Instant = .now) -> Double? {
+        let percent = min(99, max(0, Int(fraction * 100)))
+        guard percent > previousPercent,
+              previousTime.map({ now - $0 >= .seconds(1) }) ?? true else { return nil }
+        previousPercent = percent
+        previousTime = now
+        return Double(percent) / 100
     }
 }

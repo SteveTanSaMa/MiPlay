@@ -1,4 +1,5 @@
 // Source: Implementation maintenance split -> Wine task lifecycle, cancellation, and readiness
+import CryptoKit
 import Darwin
 import XCTest
 @testable import MiPlay
@@ -168,12 +169,13 @@ import XCTest
                     XCTFail("Unfinished setup must block startup: \(readiness)")
                     continue
                 }
-                XCTAssertTrue(message.contains("未完成恢复事实"))
+                let blockedMessage = L10n.text("固定 Wine runtime/shared prefix 存在未完成恢复事实")
+                XCTAssertTrue(message.contains(blockedMessage))
                 do {
                     _ = try await session.manager.setupExistingManagedRuntimeIfPresent()
                     XCTFail("Direct setup must not bypass the recovery guard")
                 } catch WineVersionManager.VersionManagerError.recoveryRequired(let detail) {
-                    XCTAssertTrue(detail.contains("未完成恢复事实"))
+                    XCTAssertEqual(detail, blockedMessage)
                 }
                 XCTAssertEqual(try wineStartupCommands(fixture), [], "Recovery gate must run before any Wine process")
                 let after = try await fixture.persistence.readAppData()
@@ -255,7 +257,7 @@ import XCTest
         XCTAssertEqual(readiness, .ready(versionPath: runtimeRoot.path))
     }
 
-    func testPreLaunchValidatorAllowsLaunchWhenIntegrityManifestIsUnavailable() async throws {
+    func testPreLaunchValidatorRequiresIntegrityManifestBeforeLaunch() async throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         try Data("exe".utf8).write(to: directory.appendingPathComponent("YuanShen.exe"))
@@ -339,12 +341,23 @@ import XCTest
             return XCTFail("Expected registered game")
         }
         let result = await validator.validate(game: registeredGame)
-        XCTAssertTrue(result.isPassed)
-        XCTAssertTrue(result.errors.isEmpty)
-        XCTAssertTrue(result.warnings.contains {
+        XCTAssertFalse(result.isPassed)
+        XCTAssertTrue(result.errors.contains {
             if case .integrityUnsupported = $0 { return true }
             return false
         })
+
+        // The same incomplete installation on a genuinely full volume must
+        // fail on headroom before the verifier is asked to read any files.
+        let fullVolume = PreLaunchValidator(
+            fileSystemRepository: fileSystem, systemDetector: SystemEnvironmentDetector { _ in (free: 0, total: 100) },
+            wineRuntimeProvider: wine, wineVersionManager: manager,
+            integrityVerifier: FileIntegrityVerifier(fileSystemRepository: fileSystem), gameRegistry: registry
+        )
+        let full = await fullVolume.validate(game: registeredGame)
+        guard full.errors.count == 1, case .diskSpaceInsufficient(_, _, 0) = full.errors[0] else {
+            return XCTFail("Expected the launch space check to fail before integrity verification")
+        }
     }
 
     func testPreLaunchValidatorStaleWritebackFailureBlocksValidation() async throws {
@@ -592,7 +605,7 @@ import XCTest
         XCTAssertGreaterThanOrEqual(counts.0, 2)
     }
 
-    func testLaunchPreflightFailureCommitsLaunchFailedStateAndDiagnostic() async throws {
+    func testLaunchPreflightFailureRetainsRegisteredStateAndDiagnostic() async throws {
         let game = Game(
             id: GameType.genshinImpact.rawValue,
             type: .genshinImpact,
@@ -611,10 +624,12 @@ import XCTest
 
         XCTAssertEqual(task.state, .failed)
         let updatedGame = await fixture.registry.getGame(by: game.id)
-        XCTAssertEqual(updatedGame?.state, .launchFailed)
+        XCTAssertEqual(updatedGame?.state, .installed)
+        XCTAssertEqual(task.outcome, LaunchRecoveryKind.directoryAuthorization.rawValue)
+        XCTAssertEqual(updatedGame?.lastLaunchRecoveryKind, .directoryAuthorization)
         XCTAssertTrue(
             updatedGame?.lastLaunchFailure?
-                .contains("security-scoped bookmark") == true
+                .contains(L10n.text("没有有效 security-scoped bookmark")) == true
         )
     }
 
@@ -698,7 +713,7 @@ import XCTest
         let progressStream = await fixture.scheduler.makeProgressStream()
         let progressCollector = Task { () -> TaskProgress? in
             for await progress in progressStream {
-                guard progress.phase == "正在下载 Wine", progress.download != nil else { continue }
+                guard progress.phase == L10n.text("正在下载 Wine"), progress.download != nil else { continue }
                 return progress
             }
             return nil
@@ -726,7 +741,7 @@ import XCTest
         let progressStream = await fixture.scheduler.makeProgressStream()
         let progressCollector = Task { () -> TaskProgress? in
             for await progress in progressStream {
-                guard progress.phase == "正在解压 Wine" else { continue }
+                guard progress.phase == L10n.text("正在解压 Wine") else { continue }
                 return progress
             }
             return nil
@@ -910,6 +925,58 @@ import XCTest
         }
     }
 
+    func testRepairUsesConcreteCurrentEvidenceAndRequiresMatchingWriteAuthorization() async throws {
+        let root = try makeTemporaryDirectory()
+        let other = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: other) }
+        let id = GameType.zenlessZoneZero.rawValue
+        let bookmark = Data([1])
+        let location = GameLocation(gameID: id, bookmarkData: bookmark, lastKnownPath: root.path,
+                                    scope: .readOnly, resolutionState: .resolvable)
+        let game = Game(id: id, type: .zenlessZoneZero, location: location, state: .installed,
+                        version: "3.3.0", lastLaunchDate: nil, solutionApplications: [])
+        let name = "ZenlessZoneZero.exe"
+        let bytes = Data("official file".utf8)
+        try bytes.write(to: root.appendingPathComponent(name))
+        try Data("[General]\ngame_version=3.3.0\n".utf8).write(to: root.appendingPathComponent("config.ini"))
+        let lines = try [name, "bad.blk", "missing.blk"].map { path in
+            String(decoding: try JSONEncoder().encode(VersionChecker.PkgVersionEntry(
+                remoteName: path, fileSize: Int64(bytes.count), md5: SophonMetadataClient.md5(bytes))), as: UTF8.self)
+        }.joined(separator: "\n")
+        try Data(lines.utf8).write(to: root.appendingPathComponent("pkg_version"))
+        try Data(repeating: 0, count: bytes.count).write(to: root.appendingPathComponent("bad.blk"))
+        let resolver = BookmarkResolver(resolve: { data in .init(url: data == bookmark ? root : other, isStale: false) },
+                                        refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver)
+        do {
+            _ = try await fixture.scheduler.enqueue(type: .gameRepair, gameId: id, context: ["paths": "injected.blk"])
+            XCTFail("Caller-provided paths must not enable repair before a scan")
+        } catch let error as TaskScheduler.SchedulerError {
+            guard case .invalidRequest = error else { return XCTFail("Expected an evidence failure") }
+        }
+
+        let verify = try await fixture.scheduler.enqueue(type: .integrityVerification, gameId: id)
+        let done = try await waitForTask(verify, scheduler: fixture.scheduler)
+        XCTAssertEqual(done.state, .completed)
+        let scanned = await fixture.registry.getGame(by: id)
+        var checked = try XCTUnwrap(scanned)
+        let report = try XCTUnwrap(checked.lastIntegrity)
+        XCTAssertEqual(report.repairPaths(for: checked), ["bad.blk", "missing.blk"])
+        checked.version = "3.4.0"
+        XCTAssertTrue(report.repairPaths(for: checked).isEmpty)
+        checked.version = game.version
+        checked.location?.bookmarkData = Data([2])
+        XCTAssertTrue(report.repairPaths(for: checked).isEmpty)
+
+        for context in [[:], ["repairWriteBookmark": Data([2]).base64EncodedString()]] {
+            let repair = try await fixture.scheduler.enqueue(type: .gameRepair, gameId: id, context: context)
+            let terminal = try await waitForTask(repair, scheduler: fixture.scheduler)
+            XCTAssertEqual(terminal.state, .failed)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("missing.blk").path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: other.path), [])
+    }
+
     func testReadOnlyEvidenceTasksDoNotBlockMediaOrLaunchResources() async throws {
         let fixture = try await makeScheduler(games: [])
         let scheduler = fixture.scheduler
@@ -940,6 +1007,12 @@ import XCTest
         XCTAssertTrue(mediaKeys.isDisjoint(with: otherMediaKeys))
         XCTAssertFalse(mediaKeys.contains("game:g:lifecycle"))
         XCTAssertTrue(launchKeys.contains("game:g:lifecycle"))
+        let repair = ScheduledTask(type: .gameRepair, gameId: "g")
+        let repairKeys = await scheduler.resourceKeys(for: repair)
+        XCTAssertFalse(repairKeys.isDisjoint(with: launchKeys))
+        XCTAssertFalse(repairKeys.isDisjoint(with: integrityKeys))
+        XCTAssertTrue(repairKeys.isDisjoint(with: otherMediaKeys))
+
     }
 
     func testLaunchCompatibilityEnvironmentStagesAssetsAndRestoresGameFiles() throws {
@@ -953,6 +1026,8 @@ import XCTest
         try Data("driver".utf8).write(to: gameDirectory.appendingPathComponent("HoYoKProtect.sys"))
         let vulkanURL = pluginsDirectory.appendingPathComponent("vulkan-1.dll")
         try Data("bundled-vulkan".utf8).write(to: vulkanURL)
+        let personalBackup = vulkanURL.appendingPathExtension("bak")
+        try Data("unrelated backup".utf8).write(to: personalBackup)
 
         let prefix = root.appendingPathComponent("prefix", isDirectory: true)
         let system32 = prefix.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
@@ -1023,7 +1098,7 @@ import XCTest
             "protonextras-steam64.exe"
         )
         XCTAssertFalse(fileManager.fileExists(atPath: vulkanURL.path))
-        XCTAssertTrue(fileManager.fileExists(atPath: vulkanURL.path + ".bak"))
+        XCTAssertTrue(fileManager.fileExists(atPath: vulkanURL.path + ".miplay-launch-bak"))
 
         let invocation = LaunchCompatibilityEnvironment.launchInvocation(
             gameType: .genshinImpact,
@@ -1046,7 +1121,8 @@ import XCTest
             try String(contentsOfFile: vulkanURL.path, encoding: .utf8),
             "bundled-vulkan"
         )
-        XCTAssertFalse(fileManager.fileExists(atPath: vulkanURL.path + ".bak"))
+        XCTAssertFalse(fileManager.fileExists(atPath: vulkanURL.path + ".miplay-launch-bak"))
+        XCTAssertEqual(try String(contentsOf: personalBackup, encoding: .utf8), "unrelated backup")
     }
 
     func testLaunchAppBundleStagesNamedApplicationForManagedRuntime() throws {
@@ -1058,7 +1134,7 @@ import XCTest
         let launcherResource = root.appendingPathComponent("GameLauncher")
         try Data("launcher fixture".utf8).write(to: launcherResource)
 
-        let bundle = LaunchCompatibilityEnvironment.prepareAppBundle(
+        let bundle = GameAppRegistration.prepareAppBundle(
             gameType: .genshinImpact,
             assetRootURL: assetRoot,
             launcherResourceURL: launcherResource
@@ -1113,7 +1189,7 @@ import XCTest
         XCTAssertEqual(staging.missingAssetNames.count, 9)
         XCTAssertEqual(LaunchCompatibilityEnvironment.missingRequiredLaunchAssets(for: .zenlessZoneZero, staging: staging).count, 4)
         XCTAssertEqual(staging.stagedGameFiles.count, 1)
-        XCTAssertTrue(fileManager.fileExists(atPath: vulkanURL.path + ".bak"))
+        XCTAssertTrue(fileManager.fileExists(atPath: vulkanURL.path + ".miplay-launch-bak"))
 
         let invocation = LaunchCompatibilityEnvironment.launchInvocation(
             gameType: .zenlessZoneZero,
@@ -1191,7 +1267,7 @@ import XCTest
         let game = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/CrossOver/Bottles/Mihoyo/drive_c/Program Files/miHoYo Launcher/games/ZenlessZoneZero Game", isDirectory: true)
         let executable = try XCTUnwrap(GameType.zenlessZoneZero.firstExistingExecutable(at: game.path))
         let launcher = ApplicationLauncher()
-        let bundle = try XCTUnwrap(LaunchCompatibilityEnvironment.prepareAppBundle(gameType: .zenlessZoneZero, assetRootURL: support.appendingPathComponent("RuntimeAssets")))
+        let bundle = try XCTUnwrap(GameAppRegistration.prepareAppBundle(gameType: .zenlessZoneZero, assetRootURL: support.appendingPathComponent("RuntimeAssets")))
         for iteration in 1...5 {
             let lease = try await manager.acquireSharedPrefixLease()
             let prefix = try await provider.prepareSharedPrefix(runtime: runtime, lease: lease)
@@ -1252,7 +1328,7 @@ import XCTest
         let game = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/CrossOver/Bottles/Mihoyo/drive_c/Program Files/miHoYo Launcher/games/ZenlessZoneZero Game")
         let executable = try XCTUnwrap(GameType.zenlessZoneZero.firstExistingExecutable(at: game.path))
         let appLauncher = ApplicationLauncher()
-        let bundle = try XCTUnwrap(LaunchCompatibilityEnvironment.prepareAppBundle(gameType: .zenlessZoneZero, assetRootURL: root.appendingPathComponent("FreshSupport/RuntimeAssets")))
+        let bundle = try XCTUnwrap(GameAppRegistration.prepareAppBundle(gameType: .zenlessZoneZero, assetRootURL: root.appendingPathComponent("FreshSupport/RuntimeAssets")))
         let baseline = root.appendingPathComponent("BaselinePrefix")
         // NVEXT stays off. Only DLL pair and launch parent vary; each case gets
         // the same cold prefix snapshot. System/game caches remain shared.
@@ -1363,7 +1439,7 @@ import XCTest
         guard ready else { XCTFail("Isolated runtime not installed"); return }
         let registry = GameRegistry(persistenceStore: store, fileSystemRepository: fs, stateMachine: GameStateMachine(), systemDetector: SystemEnvironmentDetector(), logWriter: logs)
         await registry.initialize()
-        let validator = PreLaunchValidator(fileSystemRepository: fs, systemDetector: SystemEnvironmentDetector(), wineRuntimeProvider: wine, wineVersionManager: manager)
+        let validator = PreLaunchValidator(fileSystemRepository: fs, systemDetector: SystemEnvironmentDetector(), wineRuntimeProvider: wine, wineVersionManager: manager, integrityVerifier: FileIntegrityVerifier(fileSystemRepository: fs))
         let orchestrator = LaunchOrchestrator(preLaunchValidator: validator, wineRuntimeProvider: wine, wineVersionManager: manager, processManager: process, performanceOptionManager: PerformanceOptionManager(persistenceStore: store, logWriter: logs), gameRegistry: registry, fileSystemRepository: fs, logWriter: logs)
         for iteration in 1...5 {
             let directory = root.appendingPathComponent("round-\(iteration)", isDirectory: true)
@@ -1593,7 +1669,9 @@ extension MiPlayCoreTests {
         do {
             _ = try await f.provider.acquireGameEnvironment(gameID: "safe", runtime: f.source)
             XCTFail("Runtime links cannot share writable external files")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("共享可写符号链接")) }
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(L10n.text("Wine 迁移拒绝共享可写符号链接: %@", "lib/escape")))
+        }
         XCTAssertEqual(try Data(contentsOf: roots.game.appendingPathComponent("current.json")), pointer)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: roots.game.path).filter { $0.hasPrefix(".staging-") }, [])
         let existing = try await f.provider.acquireExistingGameEnvironment(gameID: "safe")
@@ -1604,7 +1682,9 @@ extension MiPlayCoreTests {
         do {
             _ = try await f.provider.acquireGameEnvironment(gameID: "new-game", runtime: f.source)
             XCTFail("A system directory outside the managed prefix cannot be copied")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("共享可写符号链接")) }
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(L10n.text("Wine 迁移拒绝共享可写符号链接: %@", "drive_c/windows/escaped")))
+        }
         let snapshot = try await f.provider.gameEnvironmentSnapshot(gameID: "new-game")
         XCTAssertNil(snapshot)
     }
@@ -1614,12 +1694,14 @@ extension MiPlayCoreTests {
         defer { try? FileManager.default.removeItem(at: f.support) }
         let server = f.source.rootURL.appendingPathComponent("bin/wineserver")
         let log = f.support.appendingPathComponent("server-calls")
-        let script = "#!/bin/sh\necho \"$1\" >> \(GameLaunchPreparation.shellQuote(log.path))\ncase \"$1\" in -w) exec /bin/sleep 5;; *) exit 42;; esac\n"
+        let script = "#!/bin/sh\necho \"$1\" >> \(shellQuote(log.path))\ncase \"$1\" in -w) exec /bin/sleep 5;; *) exit 42;; esac\n"
         try Data(script.utf8).write(to: server)
         do {
             _ = try await f.provider.acquireGameEnvironment(gameID: "waiting", runtime: f.source)
             XCTFail("An unconfirmed seed must not be cloned")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("旧 Wine 会话尚未确认结束")) }
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(L10n.text("旧 Wine 会话尚未确认结束，请先正常退出游戏后重试：%@", "")))
+        }
         XCTAssertEqual(try String(contentsOf: log, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init), ["-w"])
         let snapshot = try await f.provider.gameEnvironmentSnapshot(gameID: "waiting")
         XCTAssertNil(snapshot)
@@ -1636,7 +1718,9 @@ extension MiPlayCoreTests {
         do {
             _ = try await f.provider.acquireGameEnvironment(gameID: "journal", runtime: f.source)
             XCTFail("Legacy journals must be restored by verified shared recovery first")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("恢复旧 Wine 图形部署事务")) }
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(L10n.text("请先恢复旧 Wine 图形部署事务，再建立独立游戏环境")))
+        }
         XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
         try FileManager.default.removeItem(at: journal)
         let roots = try WineGameEnvironmentStorage.roots(support: f.support, gameID: "journal")
@@ -1662,7 +1746,9 @@ extension MiPlayCoreTests {
         do {
             _ = try await f.provider.gameEnvironmentSnapshot(gameID: id)
             XCTFail("An isolated runtime must verify its published launcher")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("binary 校验失败")) }
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(L10n.text("独立 Wine binary 校验失败")))
+        }
     }
 
     func testGameWineStorageAllowsMissingDirectoryHintsButRejectsManagedAliases() throws {

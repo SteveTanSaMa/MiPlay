@@ -5,13 +5,30 @@
 
 import SwiftUI
 
-// Source: Architecture Design -> ADR 037-042 -> fixed runtime/shared prefix
-// Source: 用户指令（2026-10-07）— 精简 Wine 设置页；下载/解压/配置由启动流程
-// 自动完成（带全屏进度），此页只保留状态与 Wine "Mac Driver" 开关。
-
-/// A shared Wine installation seeds independent per-game launch environments.
+/// Selects the shared Wine version. Each game keeps an independent environment.
 struct WineSettingsView: View {
     let settingsViewModel: SettingsViewModel
+
+    private var variant: WineRuntimeVariant { settingsViewModel.wineRuntimeVariant }
+    private var stableNeedsSetup: Bool {
+        guard !variant.isExperimental, settingsViewModel.activeWineDownloadTag == nil else { return false }
+        if settingsViewModel.wineRecoveryRequired != nil { return true }
+        switch settingsViewModel.wineStatus {
+        case .ready, .unknown: return false
+        default: return true
+        }
+    }
+    private var sourceURL: URL { variant.descriptor.source.repositoryURL }
+
+    private var runtimeHelp: String {
+        guard variant.isExperimental else {
+            return L10n.text("基础环境会在打开 MiPlay 时自动准备。每款游戏首次启动时创建独立环境，沿用已有游戏设置；之后分别保存")
+        }
+        if variant.descriptor.supportsColdStorage {
+            return L10n.text("切换到此版本时可从已有归档自动还原。闲置后可保留归档和游戏环境设置")
+        }
+        return L10n.text("首次启动游戏时自动准备此 Wine 版本")
+    }
 
     var body: some View {
         Form {
@@ -25,46 +42,72 @@ struct WineSettingsView: View {
     @ViewBuilder
     private var runtimeSection: some View {
         Section {
-            LabeledContent("版本", value: settingsViewModel.fixedRuntimeTag)
-                .settingsRowLayout()
-            // 用户指令：来源显示为 GitHub 上该仓库的地址（可点击打开）。
-            LabeledContent("来源") {
-                Link(destination: settingsViewModel.wineSourceRepositoryURL) {
-                    Text(settingsViewModel.wineSourceRepositoryURL.absoluteString)
+            LabeledContent(L10n.text("Wine 版本")) {
+                Picker(L10n.text("Wine 版本"), selection: Binding(
+                    get: { settingsViewModel.wineRuntimeVariant },
+                    set: { settingsViewModel.applyWineRuntimeVariant($0) }
+                )) {
+                    ForEach(WineRuntimeVariant.selectableCases, id: \.self) { choice in
+                        Text(choice.descriptor.displayName)
+                            .tag(choice)
+                            .disabled(!choice.isAvailable())
+                    }
+                }
+                .settingsValuePicker()
+            }
+            .settingsRowLayout()
+            .settingsHelp(L10n.text("所选 Wine 版本适用于所有游戏，下次启动游戏时生效。不同版本分别保存每款游戏的 Wine 环境"))
+
+            LabeledContent(L10n.text("来源")) {
+                Link(destination: sourceURL) {
+                    Text(sourceURL.absoluteString)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 .foregroundStyle(Color.accentColor)
-                .help("在浏览器中打开 Wine 运行时仓库")
+                .help(L10n.text("在浏览器中打开 Wine 运行时仓库"))
                 .focusEffectDisabled()
             }
             .settingsRowLayout()
-            LabeledContent("运行状态", value: settingsViewModel.wineStatus.label)
-                .settingsRowLayout()
-                .accessibilityRepresentation {
-                    Text("运行状态：\(settingsViewModel.wineStatus.label)")
+
+            LabeledContent(L10n.text("运行状态")) {
+                if !variant.isExperimental, let task = settingsViewModel.wineDownloadTask,
+                   task.state == .running || task.state == .pending {
+                    OperationProgressView(.init(task: task, transfer: settingsViewModel.downloadProgress?.transfer))
+                        .foregroundStyle(.primary)
+                } else {
+                    let status = settingsViewModel.wineStatus(for: variant)
+                    if case .preparing = status {
+                        OperationProgressView(title: status.label, fraction: nil)
+                            .foregroundStyle(.primary)
+                    } else {
+                        Text(status.label)
+                            .accessibilityLabel(L10n.text("运行状态：%@", status.label))
+                    }
                 }
-            if let recovery = settingsViewModel.wineRecoveryRequired {
+            }
+            .settingsRowLayout()
+            .settingsHelp(runtimeHelp)
+            if !variant.isExperimental, let recovery = settingsViewModel.wineRecoveryRequired {
                 Label(recovery, systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+            }
 
-                LabeledContent("环境准备") {
+            if stableNeedsSetup {
+                LabeledContent(L10n.text("环境准备")) {
                     Button {
                         Task { await settingsViewModel.setupWineRuntime() }
                     } label: {
-                        Text("重试")
+                        Text(L10n.text(settingsViewModel.wineRecoveryRequired == nil ? "准备环境" : "重试"))
                     }
                     .settingsActionButton()
-                    .disabled(settingsViewModel.activeWineDownloadTag != nil)
                 }
                 .settingsRowLayout()
             }
         } header: {
-            Text("Wine 运行时")
-        } footer: {
-            Text("基础环境会在打开 MiPlay 时自动准备。每款游戏首次启动时创建独立环境，沿用已有游戏设置；之后分别保存")
+            Text(L10n.text("Wine 运行时"))
         }
     }
 

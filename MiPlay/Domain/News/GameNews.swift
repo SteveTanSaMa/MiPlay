@@ -7,9 +7,9 @@ nonisolated enum GameNewsCategory: String, Codable, CaseIterable, Sendable {
 
     var title: String {
         switch self {
-        case .activity: "活动"
-        case .announcement: "公告"
-        case .info: "资讯"
+        case .activity: L10n.text("活动")
+        case .announcement: L10n.text("公告")
+        case .info: L10n.text("资讯")
         }
     }
 }

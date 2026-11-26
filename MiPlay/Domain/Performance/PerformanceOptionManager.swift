@@ -144,13 +144,13 @@ public final class PerformanceOptionManager {
         public var errorDescription: String? {
             switch self {
             case .optionNotApplicable(let gameId, let optionId):
-                return "选项 \(optionId) 不适用于游戏 \(gameId)"
+                return L10n.text("选项 %@ 不适用于游戏 %@", String(describing: optionId), String(describing: gameId))
             case .optionNotFound(let id):
-                return "选项未找到: \(id)"
+                return L10n.text("选项未找到: %@", String(describing: id))
             case .invalidValue(let optionId, let value):
-                return "选项 \(optionId) 的参数「\(value)」不可用：请输入 1.0–2.0 之间的数字"
+                return L10n.text("选项 %@ 的参数「%@」不可用：请输入 1.0–2.0 之间的数字", String(describing: optionId), String(describing: value))
             case .persistenceFailed(let detail):
-                return "持久化失败: \(detail)"
+                return L10n.text("持久化失败: %@", String(describing: detail))
             }
         }
     }
@@ -307,13 +307,9 @@ public final class PerformanceOptionManager {
 
     /// 默认选项定义。
     ///
-    /// 注意：影响游戏运行的三个开关（Metal HUD、解锁帧率、MetalFX 空间缩放）
-    /// 现已全部**搁置**：
-    /// - Metal HUD（`metal_hud`）与解锁帧率（`fps_unlock`）按用户指令移到
-    ///   「通用设置」统一管理（`GameEnvironmentSettings`，应用级、三款游戏共享），
-    ///   启动环境与注册表由 `LaunchOrchestrator` / `WineRuntimeProvider` 下发；
-    /// - MetalFX 空间缩放（`metalfx_spatial_upscale`）因实现搁置（见其定义处注释）。
-    /// 选项定义与装配代码保留，供将来恢复"每游戏独立选项"或在域层复用。
+    /// 这里保留的选项均已搁置：Metal HUD 由通用设置的
+    /// `GameEnvironmentSettings` 统一管理；MetalFX 空间缩放暂不参与启动。
+    /// 已移除的帧率解锁不再提供定义，历史 DTO 也无法恢复为可用选项。
     // These suspended options were reviewed for the existing games only.
     // New games must be added explicitly after their behavior is verified.
     private static let reviewedDefaultGames: [GameType] = [.genshinImpact, .honkaiStarRail, .zenlessZoneZero]
@@ -323,24 +319,13 @@ public final class PerformanceOptionManager {
             id: "metal_hud",
             type: .metalHUD,
             displayName: "Metal HUD",
-            optionDescription: "显示 Metal 性能面板（默认 Lite 布局）",
+            optionDescription: L10n.text("显示 Metal 性能面板（默认 Lite 布局）"),
             applicableGames: reviewedDefaultGames,
             isSuspended: true,
             launchArguments: nil,
             // 与 `GameEnvironmentSettings.environmentVariables` 保持一致：只开 HUD，
             // 使用系统默认面板（不再覆盖 ELEMENTS / SCALE）。
             environmentVariables: ["MTL_HUD_ENABLED": "1"]
-        ),
-        // 帧率解锁需要外部解锁工具接入后才能生效，当前仅保存每游戏开关。
-        PerformanceOption(
-            id: "fps_unlock",
-            type: .fpsUnlock,
-            displayName: "解锁帧率",
-            optionDescription: "解除帧率上限（等待解锁工具接入后生效）",
-            applicableGames: [.genshinImpact, .honkaiStarRail],
-            isSuspended: true,
-            launchArguments: nil,
-            environmentVariables: nil
         ),
         // MetalFX 空间放大（方案 B：自定义系数）——**已搁置，不参与启动**。
         //
@@ -359,8 +344,8 @@ public final class PerformanceOptionManager {
         PerformanceOption(
             id: "metalfx_spatial_upscale",
             type: .metalFXUpscale,
-            displayName: "MetalFX 空间缩放",
-            optionDescription: "游戏按较低分辨率渲染，再由 MetalFX 放大到屏幕",
+            displayName: L10n.text("MetalFX 空间缩放"),
+            optionDescription: L10n.text("游戏按较低分辨率渲染，再由 MetalFX 放大到屏幕"),
             applicableGames: reviewedDefaultGames,
             value: PerformanceOption.defaultValue,
             isSuspended: true,

@@ -18,7 +18,7 @@ extension WineVersionManager {
         }
 
         guard let source = BuiltInWineVersions.sourceDescriptor(for: BuiltInWineVersions.officialSource.sourceID) else {
-            throw VersionManagerError.sourceInvalid("缺少固定 Wine 来源")
+            throw VersionManagerError.sourceInvalid(L10n.text("缺少固定 Wine 来源"))
         }
         let operationID = UUID()
         await logWriter.record(.init(
@@ -39,9 +39,10 @@ extension WineVersionManager {
                 additionalHeaders: nil
             )
 
+            let descriptor = WineRuntimeDescriptor.stable
             let versionsDir = await wineVersionsDirectory()
             let versions = releases.compactMap { release -> WineVersionInfo? in
-                guard release.tagName == Self.fixedRuntimeTag else { return nil }
+                guard release.tagName == descriptor.source.releaseTag else { return nil }
                 guard let asset = release.assets.first(where: {
                     $0.name.hasSuffix(".tar.xz") && source.supportsAssetName($0.name)
                 }) else { return nil }
@@ -54,12 +55,12 @@ extension WineVersionManager {
                 let isoFormatter = ISO8601DateFormatter()
                 let publishedDate = isoFormatter.date(from: release.publishedAt) ?? Date()
 
-                let versionDir = versionsDir.appendingPathComponent(release.tagName)
+                let versionDir = versionsDir.appendingPathComponent(descriptor.tag)
                 let isDownloaded = FileManager.default.fileExists(atPath: versionDir.path)
 
                 return WineVersionInfo(
-                    id: release.tagName,
-                    tagName: release.tagName,
+                    id: descriptor.tag,
+                    tagName: descriptor.tag,
                     name: release.name.isEmpty ? release.tagName : release.name,
                     downloadURL: downloadURL,
                     fileSize: asset.size,
@@ -68,7 +69,7 @@ extension WineVersionManager {
                     policyRevision: source.policyRevision,
                     assetName: asset.name,
                     isDownloaded: isDownloaded,
-                    isSelected: runtimeRecord?.identity == release.tagName
+                    isSelected: runtimeRecord?.identity == descriptor.tag
                 )
             }
 
@@ -206,29 +207,27 @@ extension WineVersionManager {
             throw VersionManagerError.versionNotFound(tagName)
         }
         guard runtimeRecord != nil else {
-            throw VersionManagerError.versionNotFound("固定 Wine 尚未安装")
+            throw VersionManagerError.versionNotFound(L10n.text("固定 Wine 尚未安装"))
         }
         selectedVersionTag = tagName
     }
 
-    public func globalWineVersion() -> String? {
-        runtimeRecord?.identity
+    public func globalWineVersion() async -> String? {
+        let variant = await wineRuntimeVariant()
+        return variant == .stable ? runtimeRecord?.identity : variant.runtimeTag
     }
 
-    /// 获取当前选中的全局版本标识（无 Game 上下文语义）。
-    public func getSelectedVersionTag() -> String? {
-        runtimeRecord?.identity
+    public func getSelectedVersionTag() async -> String? {
+        await globalWineVersion()
     }
 
     public func wineVersionOverride(for gameID: String) -> String? {
         nil
     }
 
-    /// Resolves every game to the same fixed runtime. Legacy overrides are
-    /// intentionally ignored, including values decoded from older AppData.
-    public func effectiveVersion(for gameID: String) -> String? {
-        _ = gameID
-        return globalWineVersion()
+    /// Every game uses the current global runtime preference.
+    public func effectiveVersion(for gameID: String) async -> String? {
+        await globalWineVersion()
     }
 
     /// The per-game Wine product path was removed. Keep this compatibility seam
@@ -236,7 +235,7 @@ extension WineVersionManager {
     public func setWineVersionOverride(gameID: String, tagName: String) async throws {
         _ = gameID
         _ = tagName
-        throw VersionManagerError.sourceInvalid("按游戏选择 Wine 已移除")
+        throw VersionManagerError.sourceInvalid(L10n.text("按游戏选择 Wine 已移除"))
     }
 
     /// Removes only the target Game's override so it falls back to global.
@@ -260,7 +259,7 @@ extension WineVersionManager {
     /// accepted value and changing it is never persisted.
     public func selectSource(sourceID: String) async throws {
         guard sourceID == BuiltInWineVersions.officialSource.sourceID else {
-            throw VersionManagerError.sourceInvalid("Wine 来源选择已移除")
+            throw VersionManagerError.sourceInvalid(L10n.text("Wine 来源选择已移除"))
         }
     }
 

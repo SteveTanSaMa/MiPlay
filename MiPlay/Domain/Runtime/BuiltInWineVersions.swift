@@ -10,16 +10,13 @@ import Foundation
 // Source: Architecture Design → Domain Model → RuntimeEnvironment
 // Source: Architecture Design -> ADR 037 -> fixed runtime catalog
 
-/// The single Wine release approved by the current product boundary.
+/// Compatibility accessors for the managed base runtime and its release source.
 public struct BuiltInWineVersions {
-    nonisolated public static let fixedTag = "wine-crossover-11.0-1-signed"
-    // Upstream release asset identity and digest, published on the GitHub release page.
-    // Pinning these values permits recovery from GitHub API rate limiting without
-    // weakening archive integrity or allowing arbitrary fallback URLs.
-    nonisolated public static let fixedAssetName = "wine-crossover-11.0-1-osx64-signed.tar.xz"
-    nonisolated public static let fixedAssetSize: Int64 = 456_021_524
-    nonisolated public static let fixedAssetSHA256 = "89fa7e90fb626523a90d5867a03c6be785d017176739c6320a3b86c7838c3a35"
-    nonisolated public static let fixedAssetURL = URL(string: "https://github.com/yaagl/anime-game-wine/releases/download/\(fixedTag)/\(fixedAssetName)")!
+    nonisolated public static let fixedTag = WineRuntimeDescriptor.stable.tag
+    nonisolated public static let fixedAssetName = WineRuntimeDescriptor.stable.assetName
+    nonisolated public static let fixedAssetSize = WineRuntimeDescriptor.stable.assetSize
+    nonisolated public static let fixedAssetSHA256 = WineRuntimeDescriptor.stable.assetSHA256
+    nonisolated public static let fixedAssetURL = WineRuntimeDescriptor.stable.assetURL
     // Source: Architecture Design -> Revision 2026-08-03 -> WineSourceSelection
     public struct SourceDescriptor: Sendable, Equatable {
         public let sourceID: String
@@ -67,18 +64,18 @@ public struct BuiltInWineVersions {
         }
     }
 
-    nonisolated public static let officialSource = SourceDescriptor(
-        sourceID: "officialGitHub",
-        apiEndpoint: URL(string: "https://api.github.com/repos/yaagl/anime-game-wine/releases?per_page=100")!,
-        repositoryWebURL: URL(string: "https://github.com/yaagl/anime-game-wine")!,
-        allowedAssetHost: "github.com",
-        allowedAssetPathPrefix: "/yaagl/anime-game-wine/releases/download/",
-        allowedAssetRedirectHosts: [
-            "objects.githubusercontent.com",
-            "release-assets.githubusercontent.com"
-        ],
-        policyRevision: "2026-08-03"
-    )
+    nonisolated public static let officialSource: SourceDescriptor = {
+        let source = WineRuntimeDescriptor.stable.source
+        return SourceDescriptor(
+            sourceID: source.id,
+            apiEndpoint: source.releaseAPIURL.appending(queryItems: [URLQueryItem(name: "per_page", value: "100")]),
+            repositoryWebURL: source.repositoryURL,
+            allowedAssetHost: "github.com",
+            allowedAssetPathPrefix: "/\(source.repository)/releases/download/",
+            allowedAssetRedirectHosts: source.redirectHosts,
+            policyRevision: "2026-08-03"
+        )
+    }()
 
     /// Research has not approved a third-party mirror yet. An empty list is a
     /// deliberate allowlist, not an implicit arbitrary-URL fallback.
@@ -120,10 +117,10 @@ public struct BuiltInWineVersions {
         return [
             WineVersionSource(
                 tagName: fixedTag,
-                displayName: "MiPlay Wine 11.0-1 (Signed)",
-                githubReleaseURL: URL(string: "https://api.github.com/repos/yaagl/anime-game-wine/releases")!,
+                displayName: L10n.text("MiPlay Wine 11.0-1（已签名）"),
+                githubReleaseURL: WineRuntimeDescriptor.stable.source.releaseAPIURL,
                 assetNameFilter: "osx64",
-                description: "MiPlay 托管的签名 Wine 运行时；上游发布标识保留为 \(fixedTag)"
+                description: L10n.text("MiPlay 托管的签名 Wine 运行时；上游发布标识保留为 %@", String(describing: fixedTag))
             ),
         ]
     }

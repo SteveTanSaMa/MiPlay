@@ -232,7 +232,7 @@ extension SophonInstaller {
     }
 
     func runIncrementalUpdate(game: GameType, destination: URL, mode: SophonInstallMode,
-                              holding suppliedLock: SophonDirectoryLock?,
+                              holding suppliedLock: SophonDirectoryLock?, expectedVersion: String?,
                               progress: @escaping @Sendable (SophonProgress) async -> Void) async throws -> SophonInstallResult {
         let root = try canonicalDestination(destination)
         try validateRoot(root)
@@ -257,6 +257,9 @@ extension SophonInstaller {
         await progress(.init(fractionCompleted: nil, message: "正在获取官方续装清单", bytesCompleted: 0, bytesTotal: nil))
         let audio = try existing.map { Set($0.audioLanguages) } ?? installedAudioLanguages(game: game, root: root)
         let build = try await metadata.fetchBuild(for: game, audioLanguages: audio)
+        if let expectedVersion, build.version != expectedVersion {
+            throw SophonProtocolError.unsupported("官方更新版本已变化，请重新检查更新")
+        }
         let (files, byPath) = try await loadFiles(build: build, root: root)
         let sourceVersion = try existing?.sourceVersion ?? installedVersion(at: root)
         let identity = try resumeContextIdentity(game: game, mode: "update", sourceVersion: sourceVersion, build: build)
@@ -299,7 +302,7 @@ extension SophonInstaller {
             let index = journal.completedCount
             let operation = journal.operations[index]
             let fraction = Double(index) / Double(journal.operations.count)
-            await progress(.init(fractionCompleted: fraction, message: "正在分批安装游戏文件（\(index)/\(journal.operations.count)）", bytesCompleted: 0, bytesTotal: nil))
+            await progress(.init(fractionCompleted: fraction, message: L10n.text("正在分批安装游戏文件（%@/%@）", String(index), String(journal.operations.count)), bytesCompleted: 0, bytesTotal: nil))
             try validateIncrementalOriginal(operation, root: root)
             if operation.path.lowercased() == "config.ini" {
                 // A file that was already current during the original scan may
@@ -309,11 +312,11 @@ extension SophonInstaller {
                     try Task.checkCancellation()
                     let file = entry.0
                     guard try incrementalFileMatches(try safeURL(root: root, path: file.path), md5: file.md5, size: file.size) else {
-                        throw SophonProtocolError.corrupt("更新后文件校验失败，已保留续装记录：\(file.path)")
+                        throw SophonProtocolError.corrupt(L10n.text("更新后文件校验失败，已保留续装记录：%@", file.path))
                     }
                     if fileIndex % 50 == 0 || fileIndex + 1 == files.count {
                         await progress(.init(fractionCompleted: Double(fileIndex + 1) / Double(files.count),
-                            message: "正在验证更新后的游戏文件（\(fileIndex + 1)/\(files.count)）", bytesCompleted: 0, bytesTotal: nil))
+                            message: L10n.text("正在验证更新后的游戏文件（%@/%@）", String(fileIndex + 1), String(files.count)), bytesCompleted: 0, bytesTotal: nil))
                     }
                 }
             }
@@ -342,8 +345,15 @@ extension SophonInstaller {
                                 throw SophonProtocolError.corrupt("更新空间大小溢出")
                             }
                             try checkIncrementalSpace(root: root, required: operation.size + patch.length + remaining)
+                            let transferTotal = remaining > 0
+                                ? try await patchCache.selectedBytes(object, ranges: [range]) : 0
                             try await patchCache.download(object, ranges: [range], beforeWrite: { [self] required in
                                 try await checkIncrementalSpace(root: root, required: required)
+                            }, transferProgress: { bytes, isTransferring in
+                                guard transferTotal > 0 else { return }
+                                await progress(.init(fractionCompleted: nil, message: "正在下载差分补丁（阶段进度）",
+                                                     bytesCompleted: Int64(bytes), bytesTotal: Int64(transferTotal),
+                                                     isTransferring: isTransferring))
                             })
                             let slice = work.appendingPathComponent("patch-slice")
                             if fm.fileExists(atPath: slice.path) { try fm.removeItem(at: slice) }
@@ -383,7 +393,7 @@ extension SophonInstaller {
                     try syncIncrementalDirectory(staged.deletingLastPathComponent())
                 }
                 guard try incrementalFileMatches(staged, md5: operation.md5, size: operation.size) else {
-                    throw SophonProtocolError.corrupt("本批文件校验失败：\(operation.path)")
+                    throw SophonProtocolError.corrupt(L10n.text("本批文件校验失败：%@", operation.path))
                 }
             }
             if operation.path.lowercased() == "config.ini" {
@@ -406,7 +416,7 @@ extension SophonInstaller {
             try await cleanIncrementalCaches(journal, cache: cache, patchCategories: patchCategories)
             if journal.completedCount < journal.operations.count {
                 await progress(.init(fractionCompleted: Double(journal.completedCount) / Double(journal.operations.count),
-                    message: "已安装 \(journal.completedCount)/\(journal.operations.count) 个文件", bytesCompleted: 0, bytesTotal: nil))
+                    message: L10n.text("已安装 %@/%@ 个文件", String(journal.completedCount), String(journal.operations.count)), bytesCompleted: 0, bytesTotal: nil))
             }
         }
         journal.committed = true
@@ -517,7 +527,7 @@ extension SophonInstaller {
         let target = try safeURL(root: root, path: operation.path)
         if let original = operation.originalMD5 {
             guard try incrementalFileMatches(target, md5: original) else {
-                throw SophonProtocolError.corrupt("待更新文件在安装期间发生变化：\(operation.path)")
+                throw SophonProtocolError.corrupt(L10n.text("待更新文件在安装期间发生变化：%@", operation.path))
             }
         } else if fm.fileExists(atPath: target.path) {
             throw SophonProtocolError.corrupt("待更新路径被占用：\(operation.path)")

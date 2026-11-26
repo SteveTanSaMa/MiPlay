@@ -41,15 +41,15 @@ extension PersistenceStore {
 
         public var errorDescription: String? {
             switch self {
-            case .fileNotFound(let path): return "文件未找到: \(path)"
-            case .encodingFailed(let detail): return "数据编码失败: \(detail)"
-            case .decodingFailed(let detail): return "数据解码失败: \(detail)"
-            case .writeFailed(let detail): return "文件写入失败: \(detail)"
-            case .readFailed(let detail): return "文件读取失败: \(detail)"
-            case .dataCorrupted(let detail): return "数据损坏: \(detail)"
-            case .migrationFailed(let detail): return "数据迁移失败: \(detail)"
-            case .recoveryRequired(let detail): return "需要恢复应用数据: \(detail)"
-            case .unsupportedSchema(let version): return "不支持的应用数据版本: \(version)"
+            case .fileNotFound(let path): return L10n.text("文件未找到: %@", String(describing: path))
+            case .encodingFailed(let detail): return L10n.text("数据编码失败: %@", String(describing: detail))
+            case .decodingFailed(let detail): return L10n.text("数据解码失败: %@", String(describing: detail))
+            case .writeFailed(let detail): return L10n.text("文件写入失败: %@", String(describing: detail))
+            case .readFailed(let detail): return L10n.text("文件读取失败: %@", String(describing: detail))
+            case .dataCorrupted(let detail): return L10n.text("数据损坏: %@", String(describing: detail))
+            case .migrationFailed(let detail): return L10n.text("数据迁移失败: %@", String(describing: detail))
+            case .recoveryRequired(let detail): return L10n.text("需要恢复应用数据: %@", String(describing: detail))
+            case .unsupportedSchema(let version): return L10n.text("不支持的应用数据版本: %@", String(describing: version))
             }
         }
     }

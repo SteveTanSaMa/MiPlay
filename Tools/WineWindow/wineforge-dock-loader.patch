@@ -1,0 +1,79 @@
+--- a/loader/main.c
++++ b/loader/main.c
+@@ -164,16 +164,74 @@
+ }
+ 
+ 
++#if defined(__APPLE__) && defined(__x86_64__)
++/*
++ * Give just the selected Windows game the identity of its signed macOS
++ * window bundle. WineForge derives its loader from ntdll.so, so starting
++ * only the first Wine process in a bundle would lose the game's identity.
++ */
++static void *apple_load_game_bundle( int argc, char *argv[] )
++{
++    const char *bundle_exe = getenv( "MIPLAY_GUI_GAME_BUNDLE_EXECUTABLE" );
++    const char *runtime_ntdll = getenv( "MIPLAY_GUI_GAME_RUNTIME_NTDLL" );
++    const char *expected = getenv( "MIPLAY_GUI_GAME_EXECUTABLE" );
++    const char *actual, *separator;
++    struct stat current_loader, runtime_loader, bundled_loader;
++    char current[PATH_MAX], runtime_exe[PATH_MAX], *saved_arg;
++    uint32_t current_length = sizeof(current);
++    size_t runtime_directory_length;
++
++    /* Only a Wine-created game child may adopt the bundle. */
++    if (argc < 2 || !bundle_exe || bundle_exe[0] != '/' || !runtime_ntdll ||
++        runtime_ntdll[0] != '/' || !expected || !*expected ||
++        !getenv( "WINESERVERSOCKET" ) || !getenv( "WINELOADERNOEXEC" ))
++        return NULL;
++
++    actual = argv[1];
++    if (!strncmp( actual, "\\??\\", 4 ) || !strncmp( actual, "\\\\?\\", 4 )) actual += 4;
++    if (strcasecmp( expected, actual )) return NULL;
++
++    /* The bundle entry and the loader adjacent to ntdll must be hardlinks
++     * to this loader. This is also the launch supervisor's process identity. */
++    separator = strrchr( runtime_ntdll, '/' );
++    if (!separator || strcmp( separator + 1, "ntdll.so" )) return NULL;
++    runtime_directory_length = separator - runtime_ntdll;
++    if (runtime_directory_length > sizeof(runtime_exe) - sizeof("/wine")) return NULL;
++    memcpy( runtime_exe, runtime_ntdll, runtime_directory_length );
++    strcpy( runtime_exe + runtime_directory_length, "/wine" );
++
++    if (_NSGetExecutablePath( current, &current_length ) ||
++        stat( current, &current_loader ) || stat( runtime_exe, &runtime_loader ) ||
++        stat( bundle_exe, &bundled_loader ) ||
++        current_loader.st_dev != runtime_loader.st_dev || current_loader.st_ino != runtime_loader.st_ino ||
++        current_loader.st_dev != bundled_loader.st_dev || current_loader.st_ino != bundled_loader.st_ino)
++        return NULL;
++
++    if (!strcmp( current, bundle_exe )) return dlopen( runtime_ntdll, RTLD_NOW );
++
++    /* Re-exec before AppKit checks in while retaining Wine's server socket. */
++    saved_arg = argv[0];
++    argv[0] = (char *)bundle_exe;
++    execv( bundle_exe, argv );
++    argv[0] = saved_arg;
++    return NULL;
++}
++#endif
++
+ /**********************************************************************
+  *           main
+  */
+ int main( int argc, char *argv[] )
+ {
+-    void *handle;
++    void *handle = NULL;
+ 
+     init_reserved_areas();
+ 
+-    if ((handle = try_dlopen( get_self_exe() )) ||
++#if defined(__APPLE__) && defined(__x86_64__)
++    handle = apple_load_game_bundle( argc, argv );
++#endif
++
++    if (handle || (handle = try_dlopen( get_self_exe() )) ||
+         (handle = try_dlopen( argv[0] )))
+     {
+         void (*init_func)(int, char **) = dlsym( handle, "__wine_main" );

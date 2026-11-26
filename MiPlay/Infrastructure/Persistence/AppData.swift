@@ -29,6 +29,7 @@ public struct AppData: Codable, Sendable {
     /// Product-approved Wine source ID. This is a source identity, never a URL.
     public var selectedWineSource: String?
     public var installedWineVersions: [String]
+    nonisolated public var wineRuntimeVariant: WineRuntimeVariant
     public var perGameSettings: [String: PerGameSettings]
     public var lastCachedBackgroundIds: [String: String]
     public var taskHistory: [PersistedTaskRecord]
@@ -41,7 +42,7 @@ public struct AppData: Codable, Sendable {
     /// Launch ownership recorded with the launching state, so restart recovery
     /// distinguishes isolated sessions from older shared-prefix sessions.
     public var wineLaunchScopes: [String: String]
-    /// 影响游戏运行的应用级设置（Metal HUD、帧率解锁、Retina、左 Command）。
+    /// 影响游戏运行的应用级设置（Metal HUD、Retina、左 Command）。
     public var gameEnvironmentSettings: GameEnvironmentSettings
 
     nonisolated public init(
@@ -56,6 +57,7 @@ public struct AppData: Codable, Sendable {
         selectedWineVersion: String? = nil,
         selectedWineSource: String? = nil,
         installedWineVersions: [String] = [],
+        wineRuntimeVariant: WineRuntimeVariant = .stable,
         perGameSettings: [String: PerGameSettings] = [:],
         lastCachedBackgroundIds: [String: String] = [:],
         taskHistory: [PersistedTaskRecord] = [],
@@ -71,11 +73,12 @@ public struct AppData: Codable, Sendable {
         self.gameRailOrder = gameRailOrder
         self.backgroundModes = backgroundModes
         self.customImagePaths = customImagePaths
-        self.performanceOptions = performanceOptions
+        self.performanceOptions = Self.removingRetiredPerformanceOptions(performanceOptions)
         self.lastSelectedGame = lastSelectedGame
         self.selectedWineVersion = selectedWineVersion
         self.selectedWineSource = selectedWineSource
         self.installedWineVersions = installedWineVersions
+        self.wineRuntimeVariant = wineRuntimeVariant.isSelectable ? wineRuntimeVariant : .stable
         self.perGameSettings = perGameSettings
         self.lastCachedBackgroundIds = lastCachedBackgroundIds
         self.taskHistory = taskHistory
@@ -102,12 +105,31 @@ public struct AppData: Codable, Sendable {
         self.gameRailOrder = try container.decodeIfPresent([String].self, forKey: .gameRailOrder) ?? []
         self.backgroundModes = try container.decodeIfPresent([String: String].self, forKey: .backgroundModes) ?? [:]
         self.customImagePaths = try container.decodeIfPresent([String: String].self, forKey: .customImagePaths) ?? [:]
-        self.performanceOptions = try container.decodeIfPresent([String: [PerformanceOptionDTO]].self, forKey: .performanceOptions) ?? [:]
+        self.performanceOptions = Self.removingRetiredPerformanceOptions(
+            try container.decodeIfPresent([String: [PerformanceOptionDTO]].self, forKey: .performanceOptions) ?? [:]
+        )
         self.lastSelectedGame = try container.decodeIfPresent(String.self, forKey: .lastSelectedGame)
         self.selectedWineVersion = try container.decodeIfPresent(String.self, forKey: .selectedWineVersion)
         self.selectedWineSource = try container.decodeIfPresent(String.self, forKey: .selectedWineSource)
         self.installedWineVersions = try container.decodeIfPresent([String].self, forKey: .installedWineVersions) ?? []
-        self.perGameSettings = try container.decodeIfPresent([String: PerGameSettings].self, forKey: .perGameSettings) ?? [:]
+        let storedRuntime = try container.decodeIfPresent(String.self, forKey: .wineRuntimeVariant)
+            .flatMap(WineRuntimeVariant.init(rawValue:))
+        var settings = try container.decodeIfPresent([String: PerGameSettings].self, forKey: .perGameSettings) ?? [:]
+        if !container.contains(.wineRuntimeVariant) {
+            let zzzID = games.first(where: { $0.type == .zenlessZoneZero })?.id ?? GameType.zenlessZoneZero.rawValue
+            if settings[zzzID]?.legacyWineRuntimeVariant == .wine1122X86_64 {
+                // This path previously forced GPTK/DX12 for ZZZ. Carry that
+                // selection forward without changing any other game's renderer.
+                settings[zzzID]?.graphicsBackend = .gptk
+                settings[zzzID]?.useDirectX12 = true
+                self.wineRuntimeVariant = .wine1122X86_64
+            } else {
+                self.wineRuntimeVariant = .stable
+            }
+        } else {
+            self.wineRuntimeVariant = storedRuntime.flatMap { $0.isSelectable ? $0 : nil } ?? .stable
+        }
+        self.perGameSettings = settings
         self.lastCachedBackgroundIds = try container.decodeIfPresent([String: String].self, forKey: .lastCachedBackgroundIds) ?? [:]
         self.taskHistory = try container.decodeIfPresent([PersistedTaskRecord].self, forKey: .taskHistory) ?? []
         self.recoveryRecords = try container.decodeIfPresent([RecoveryRecord].self, forKey: .recoveryRecords) ?? []
@@ -125,8 +147,9 @@ public struct AppData: Codable, Sendable {
         try container.encode(gameRailOrder, forKey: .gameRailOrder)
         try container.encode(backgroundModes, forKey: .backgroundModes)
         try container.encode(customImagePaths, forKey: .customImagePaths)
-        try container.encode(performanceOptions, forKey: .performanceOptions)
+        try container.encode(Self.removingRetiredPerformanceOptions(performanceOptions), forKey: .performanceOptions)
         try container.encodeIfPresent(lastSelectedGame, forKey: .lastSelectedGame)
+        try container.encode(wineRuntimeVariant.isSelectable ? wineRuntimeVariant : .stable, forKey: .wineRuntimeVariant)
         try container.encode(perGameSettings, forKey: .perGameSettings)
         try container.encode(lastCachedBackgroundIds, forKey: .lastCachedBackgroundIds)
         try container.encode(taskHistory, forKey: .taskHistory)
@@ -135,6 +158,13 @@ public struct AppData: Codable, Sendable {
         try container.encodeIfPresent(sharedWinePrefix, forKey: .sharedWinePrefix)
         try container.encode(wineLaunchScopes, forKey: .wineLaunchScopes)
         try container.encode(gameEnvironmentSettings, forKey: .gameEnvironmentSettings)
+    }
+
+    /// Retire only the removed unlock option; retain all other saved options.
+    nonisolated private static func removingRetiredPerformanceOptions(
+        _ options: [String: [PerformanceOptionDTO]]
+    ) -> [String: [PerformanceOptionDTO]] {
+        options.mapValues { $0.filter { $0.id != "fps_unlock" } }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -149,7 +179,7 @@ public struct AppData: Codable, Sendable {
         case selectedWineVersion
         case selectedWineSource
         case installedWineVersions
-        case perGameSettings
+        case wineRuntimeVariant, perGameSettings
         case lastCachedBackgroundIds
         case taskHistory, recoveryRecords
         case managedWineRuntime, sharedWinePrefix, wineLaunchScopes
@@ -167,6 +197,9 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
     public var lastFailure: String?
     public var lsfg: LSFGSettings
     public var graphicsBackend: GraphicsBackend
+    public var useDirectX12: Bool
+    /// The old per-game choice is kept only until AppData migrates it.
+    var legacyWineRuntimeVariant: WineRuntimeVariant?
 
     public init(
         gameID: String,
@@ -175,7 +208,8 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         compatibilityCapabilityStatus: [String: String] = [:],
         lastFailure: String? = nil,
         lsfg: LSFGSettings = LSFGSettings(),
-        graphicsBackend: GraphicsBackend = .defaultBackend
+        graphicsBackend: GraphicsBackend = .defaultBackend,
+        useDirectX12: Bool = false
     ) {
         self.gameID = gameID
         self.metadataDisplayEnabled = metadataDisplayEnabled
@@ -184,6 +218,7 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         self.lastFailure = lastFailure
         self.lsfg = lsfg
         self.graphicsBackend = graphicsBackend
+        self.useDirectX12 = useDirectX12
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -194,6 +229,8 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         case lastFailure
         case lsfg
         case graphicsBackend
+        case useDirectX12
+        case wineRuntimeVariant
     }
 
     public init(from decoder: any Decoder) throws {
@@ -205,6 +242,9 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         self.lastFailure = try container.decodeIfPresent(String.self, forKey: .lastFailure)
         self.lsfg = try container.decodeIfPresent(LSFGSettings.self, forKey: .lsfg) ?? LSFGSettings()
         self.graphicsBackend = try container.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .defaultBackend
+        self.useDirectX12 = try container.decodeIfPresent(Bool.self, forKey: .useDirectX12) ?? false
+        self.legacyWineRuntimeVariant = try container.decodeIfPresent(String.self, forKey: .wineRuntimeVariant)
+            .flatMap(WineRuntimeVariant.init(rawValue:))
     }
 
     /// The old override remains decodable for schema migration, but never
@@ -217,6 +257,7 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         try container.encodeIfPresent(lastFailure, forKey: .lastFailure)
         try container.encode(lsfg, forKey: .lsfg)
         try container.encode(graphicsBackend, forKey: .graphicsBackend)
+        try container.encode(useDirectX12, forKey: .useDirectX12)
     }
 }
 
@@ -339,15 +380,13 @@ public struct PersistedTaskRecord: Codable, Sendable, Identifiable {
 
 /// 影响游戏运行的应用级设置（对照 YAAGL 的全局开关）。
 ///
-/// 用户指令（2026-10-07）：Metal HUD、Retina、超帧率、按键映射统一放到「通用设置」。
-/// - `metalHUD` / `fpsUnlock` 通过启动环境变量下发；
-/// - `retinaMode` / `leftCommandIsCtrl` 写入共享 prefix 的
+/// Metal HUD、Retina、按键映射统一放到「通用设置」。
+/// - `metalHUD` 通过启动环境变量下发；
+/// - `retinaMode` / `leftCommandIsCtrl` 写入各游戏 prefix 的
 ///   `HKCU\Software\Wine\Mac Driver`，在准备 prefix 与每次启动游戏前生效。
 nonisolated public struct GameEnvironmentSettings: Codable, Sendable, Equatable {
     /// 显示 Metal 性能面板（`MTL_HUD_ENABLED=1`，使用系统默认的 Lite 布局）。
     public var metalHUD: Bool
-    /// 解除帧率上限（等待解锁工具接入后生效）。
-    public var fpsUnlock: Bool
     /// `RetinaMode`：true（`y`）= Wine 按屏幕设备像素渲染，画面更锐利、界面偏小；
     /// false（`n`）= 按 macOS 逻辑分辨率渲染（YAAGL 的默认值）。
     public var retinaMode: Bool
@@ -358,26 +397,24 @@ nonisolated public struct GameEnvironmentSettings: Codable, Sendable, Equatable 
 
     public init(
         metalHUD: Bool = false,
-        fpsUnlock: Bool = false,
         retinaMode: Bool = true,
         leftCommandIsCtrl: Bool = false,
         dlssCompatibility: Bool = false
     ) {
         self.metalHUD = metalHUD
-        self.fpsUnlock = fpsUnlock
         self.retinaMode = retinaMode
         self.leftCommandIsCtrl = leftCommandIsCtrl
         self.dlssCompatibility = dlssCompatibility
     }
 
     private enum CodingKeys: String, CodingKey {
-        case metalHUD, fpsUnlock, retinaMode, leftCommandIsCtrl, dlssCompatibility
+        // Legacy fpsUnlock is intentionally ignored and omitted on save.
+        case metalHUD, retinaMode, leftCommandIsCtrl, dlssCompatibility
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         metalHUD = try values.decodeIfPresent(Bool.self, forKey: .metalHUD) ?? false
-        fpsUnlock = try values.decodeIfPresent(Bool.self, forKey: .fpsUnlock) ?? false
         retinaMode = try values.decodeIfPresent(Bool.self, forKey: .retinaMode) ?? true
         leftCommandIsCtrl = try values.decodeIfPresent(Bool.self, forKey: .leftCommandIsCtrl) ?? false
         dlssCompatibility = try values.decodeIfPresent(Bool.self, forKey: .dlssCompatibility) ?? false
@@ -393,6 +430,11 @@ nonisolated public struct GameEnvironmentSettings: Codable, Sendable, Equatable 
         [
             "RetinaMode": retinaMode ? "y" : "n",
             "LeftCommandIsCtrl": leftCommandIsCtrl ? "y" : "n",
+            // Keep windows movable in Mission Control, including maximized
+            // games and games using ClipCursor. Cursor confinement itself is
+            // still handled by Wine; only the native window movement lock is off.
+            "AllowImmovableWindows": "n",
+            "CursorClippingLocksWindows": "n",
         ]
     }
 

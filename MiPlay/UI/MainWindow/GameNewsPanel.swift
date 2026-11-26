@@ -38,7 +38,7 @@ struct GameNewsPanel: View {
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .modifier(DarkGlassSurface(interactive: false, samplingTopInset: hasVisibleBanner ? 160 : 0))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(game.displayName)游戏新闻")
+        .accessibilityLabel(L10n.text("%@游戏新闻", game.displayName))
         .task(id: game) {
             await model.load(for: game)
         }
@@ -48,7 +48,7 @@ struct GameNewsPanel: View {
         if model.news?.game == game, let news = model.news {
             let posts = news.posts(in: model.category)
             if posts.isEmpty {
-                statusRow("暂无\(model.category.title)", symbol: "newspaper")
+                statusRow(L10n.text("暂无%@", model.category.title), symbol: "newspaper")
             } else {
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
@@ -63,7 +63,7 @@ struct GameNewsPanel: View {
                                         .fixedSize(horizontal: true, vertical: false)
                                 }
                                 .font(.system(size: 14))
-                                .modifier(AdaptiveForegroundProtection())
+                                .modifier(AdaptiveForegroundProtection(isText: true))
                                 .frame(height: 32)
                                 .contentShape(Rectangle())
                             }
@@ -76,7 +76,7 @@ struct GameNewsPanel: View {
                             .foregroundStyle(.primary)
                             .accessibilityLabel(post.title)
                             .accessibilityValue(post.date)
-                            .accessibilityHint("在默认浏览器中打开")
+                            .accessibilityHint(L10n.text("在默认浏览器中打开"))
                         }
                     }
                 }
@@ -90,21 +90,21 @@ struct GameNewsPanel: View {
                 .id("\(game.rawValue)-\(model.category.rawValue)")
             }
         } else if model.state == .failed {
-            statusRow("暂时无法加载新闻", symbol: "wifi.exclamationmark")
+            statusRow(L10n.text("暂时无法加载新闻"), symbol: "wifi.exclamationmark")
         } else {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("正在加载新闻…").font(.system(size: 14)).foregroundStyle(.secondary)
-                    .modifier(AdaptiveForegroundProtection())
-            }.frame(minHeight: 56)
+            OperationProgressView(title: L10n.text("正在加载新闻…"), usesBackgroundPalette: true)
+                .frame(minHeight: 56)
         }
     }
 
     private func statusRow(_ text: String, symbol: String) -> some View {
-        Label(text, systemImage: symbol)
-            .font(.system(size: 14)).foregroundStyle(.secondary)
-            .modifier(AdaptiveForegroundProtection())
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+        Label {
+            Text(text).modifier(AdaptiveForegroundProtection(isText: true))
+        } icon: {
+            Image(systemName: symbol).modifier(AdaptiveForegroundProtection())
+        }
+        .font(.system(size: 14)).foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
     }
 }
 
@@ -142,14 +142,14 @@ private struct NewsBannerCarousel: View {
                     openURL(banner.link)
                     return .handled
                 }
-                .accessibilityLabel("\(game.displayName)官方活动，\(min(index + 1, banners.count))/\(banners.count)")
-                .accessibilityHint("在默认浏览器中打开")
+                .accessibilityLabel(L10n.text("%@官方活动，%@/%@", game.displayName, String(min(index + 1, banners.count)), String(banners.count)))
+                .accessibilityHint(L10n.text("在默认浏览器中打开"))
                 .onKeyPress(keys: [.leftArrow, .rightArrow], phases: .down) { press in
                     manuallyAdvance(press.key == .leftArrow ? -1 : 1)
                     return .handled
                 }
-                .accessibilityAction(named: Text("上一个活动")) { manuallyAdvance(-1) }
-                .accessibilityAction(named: Text("下一个活动")) { manuallyAdvance(1) }
+                .accessibilityAction(named: Text(L10n.text("上一个活动"))) { manuallyAdvance(-1) }
+                .accessibilityAction(named: Text(L10n.text("下一个活动"))) { manuallyAdvance(1) }
                 .focused($keyboardFocus, equals: .banner)
                 .accessibilityFocused($accessibilityFocus, equals: .banner)
             }
@@ -157,9 +157,9 @@ private struct NewsBannerCarousel: View {
         .overlay {
             if banners.count > 1 {
                 HStack {
-                    bannerArrow("上一个活动", symbol: "chevron.left", delta: -1)
+                    bannerArrow(L10n.text("上一个活动"), symbol: "chevron.left", delta: -1)
                     Spacer()
-                    bannerArrow("下一个活动", symbol: "chevron.right", delta: 1)
+                    bannerArrow(L10n.text("下一个活动"), symbol: "chevron.right", delta: 1)
                 }
                 .padding(.horizontal, 8)
                 .opacity(hovering ? 1 : 0)
@@ -233,11 +233,12 @@ private struct NewsBannerImageView: View {
                     .frame(maxWidth: .infinity, maxHeight: 160)
                     .transition(.opacity)
             } else if failed {
-                Label("查看官方活动", systemImage: "arrow.up.right")
+                Label(L10n.text("查看官方活动"), systemImage: "arrow.up.right")
                     .font(.system(size: 14))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ProgressView().controlSize(.small)
+                OperationProgressView(title: L10n.text("正在加载图片…"), usesBackgroundPalette: true)
+                    .fixedSize(horizontal: true, vertical: false)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }

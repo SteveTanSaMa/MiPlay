@@ -67,7 +67,7 @@ public actor PersistenceStore {
             let hasLegacyWineState = decoded.selectedWineVersion != nil
                 || decoded.selectedWineSource != nil
                 || !decoded.installedWineVersions.isEmpty
-                || decoded.perGameSettings.values.contains { $0.wineVersionOverride != nil }
+                || decoded.perGameSettings.values.contains { $0.wineVersionOverride != nil || $0.legacyWineRuntimeVariant != nil }
             guard decoded.schemaVersion < AppData.currentSchemaVersion || hasLegacyWineState else {
                 recordPersistenceEvent(
                     eventName: "persistence.read",
@@ -90,6 +90,7 @@ public actor PersistenceStore {
             migrated.perGameSettings = migrated.perGameSettings.mapValues { settings in
                 var normalized = settings
                 normalized.wineVersionOverride = nil
+                normalized.legacyWineRuntimeVariant = nil
                 return normalized
             }
             do {
@@ -114,7 +115,7 @@ public actor PersistenceStore {
                 do {
                     try restoreFileFromBackup(url)
                 } catch let restoreError {
-                    throw StoreError.migrationFailed("迁移失败: \(migrationError.localizedDescription); 原始数据恢复失败: \(restoreError.localizedDescription)")
+                    throw StoreError.migrationFailed(L10n.text("迁移失败: %@; 原始数据恢复失败: %@", String(describing: migrationError.localizedDescription), String(describing: restoreError.localizedDescription)))
                 }
                 throw StoreError.migrationFailed(migrationError.localizedDescription)
             }
@@ -188,10 +189,10 @@ public actor PersistenceStore {
                 do {
                     try restoreFileFromBackup(url)
                 } catch {
-                    throw StoreError.writeFailed("写入后验证失败，且恢复备份失败: \(error.localizedDescription)")
+                    throw StoreError.writeFailed(L10n.text("写入后验证失败，且恢复备份失败: %@", String(describing: error.localizedDescription)))
                 }
             }
-            throw StoreError.writeFailed("写入后重新读取验证失败: \(error.localizedDescription)")
+            throw StoreError.writeFailed(L10n.text("写入后重新读取验证失败: %@", String(describing: error.localizedDescription)))
         }
     }
 
@@ -249,12 +250,12 @@ public actor PersistenceStore {
                   verified.detail == record.detail,
                   verified.payload == record.payload,
                   verified.resolvedAt == record.resolvedAt else {
-                throw StoreError.writeFailed("恢复保护写入后重读不一致")
+                throw StoreError.writeFailed(L10n.text("恢复保护写入后重读不一致"))
             }
         } catch let error as StoreError {
             throw error
         } catch {
-            throw StoreError.writeFailed("恢复保护写入后重读失败: \(error.localizedDescription)")
+            throw StoreError.writeFailed(L10n.text("恢复保护写入后重读失败: %@", String(describing: error.localizedDescription)))
         }
     }
 
@@ -267,11 +268,11 @@ public actor PersistenceStore {
             urls = try fileManager.contentsOfDirectory(at: baseURL, includingPropertiesForKeys: nil)
                 .filter { $0.lastPathComponent.hasPrefix("RecoveryGuard.") && $0.pathExtension == "json" }
         } catch {
-            throw StoreError.readFailed("读取恢复保护目录失败: \(error.localizedDescription)")
+            throw StoreError.readFailed(L10n.text("读取恢复保护目录失败: %@", String(describing: error.localizedDescription)))
         }
         return try urls.map { url in
             do { return try decoder.decode(RecoveryRecord.self, from: Data(contentsOf: url)) }
-            catch { throw StoreError.recoveryRequired("恢复保护损坏: \(url.path): \(error.localizedDescription)") }
+            catch { throw StoreError.recoveryRequired(L10n.text("恢复保护损坏: %@: %@", String(describing: url.path), String(describing: error.localizedDescription))) }
         }
     }
 
@@ -281,7 +282,7 @@ public actor PersistenceStore {
         let url = try recoveryGuardURL(for: id)
         guard fileManager.fileExists(atPath: url.path) else { return }
         do { try fileManager.removeItem(at: url) }
-        catch { throw StoreError.writeFailed("清除恢复保护失败: \(error.localizedDescription)") }
+        catch { throw StoreError.writeFailed(L10n.text("清除恢复保护失败: %@", String(describing: error.localizedDescription))) }
     }
 
     public func resolveRecoveryRecord(id: String) throws {
@@ -296,7 +297,7 @@ public actor PersistenceStore {
         let backup = backupURL(for: url)
         guard fileManager.fileExists(atPath: backup.path) else { throw StoreError.fileNotFound(backup.path) }
         guard (try? decodeAppData(at: backup)) != nil else {
-            throw StoreError.dataCorrupted("AppData.bak 也无法验证")
+            throw StoreError.dataCorrupted(L10n.text("AppData.bak 也无法验证"))
         }
         try restoreFileFromBackup(url)
         return try decodeAppData(at: url)
@@ -349,7 +350,7 @@ public actor PersistenceStore {
             try fileManager.moveItem(at: temporary, to: backup)
         } catch {
             try? fileManager.removeItem(at: temporary)
-            throw StoreError.writeFailed("创建备份失败: \(error.localizedDescription)")
+            throw StoreError.writeFailed(L10n.text("创建备份失败: %@", String(describing: error.localizedDescription)))
         }
     }
 
@@ -359,7 +360,7 @@ public actor PersistenceStore {
 
     private func allowedURL(for filename: String) throws -> URL {
         guard filename == "AppData" else {
-            throw StoreError.writeFailed("不允许的持久化文件名: \(filename)")
+            throw StoreError.writeFailed(L10n.text("不允许的持久化文件名: %@", String(describing: filename)))
         }
         return baseURL.appendingPathComponent("AppData.json", isDirectory: false)
     }
@@ -367,7 +368,7 @@ public actor PersistenceStore {
     private func recoveryGuardURL(for id: String) throws -> URL {
         guard id.isEmpty == false,
               id.allSatisfy({ $0.isNumber || $0.isLetter || $0 == "-" || $0 == "_" }) else {
-            throw StoreError.writeFailed("恢复保护标识无效")
+            throw StoreError.writeFailed(L10n.text("恢复保护标识无效"))
         }
         return baseURL.appendingPathComponent("RecoveryGuard.\(id).json", isDirectory: false)
     }
@@ -404,7 +405,7 @@ public actor PersistenceStore {
         do {
             try data.write(to: temporary, options: [.atomic])
             guard JSONSerialization.isValidJSONObject(try JSONSerialization.jsonObject(with: data)) else {
-                throw StoreError.dataCorrupted("编码结果不是有效 JSON")
+                throw StoreError.dataCorrupted(L10n.text("编码结果不是有效 JSON"))
             }
             if preserveBackup, fileManager.fileExists(atPath: url.path) { try createBackup("AppData") }
             if fileManager.fileExists(atPath: url.path) { _ = try fileManager.replaceItemAt(url, withItemAt: temporary) }
@@ -443,7 +444,7 @@ public actor PersistenceStore {
             else { try fileManager.moveItem(at: temporary, to: url) }
         } catch {
             try? fileManager.removeItem(at: temporary)
-            throw StoreError.writeFailed("恢复备份失败: \(error.localizedDescription)")
+            throw StoreError.writeFailed(L10n.text("恢复备份失败: %@", String(describing: error.localizedDescription)))
         }
     }
 
@@ -460,7 +461,7 @@ public actor PersistenceStore {
             do { try fileManager.createDirectory(at: url, withIntermediateDirectories: true) }
             catch { throw StoreError.writeFailed(error.localizedDescription) }
         } else if !isDirectory.boolValue {
-            throw StoreError.writeFailed("存储路径不是目录: \(url.path)")
+            throw StoreError.writeFailed(L10n.text("存储路径不是目录: %@", String(describing: url.path)))
         }
     }
 

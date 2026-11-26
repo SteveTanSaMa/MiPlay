@@ -20,11 +20,11 @@ public actor MediaTranscoder {
         public var errorDescription: String? {
             switch self {
             case .ffmpegNotFound:
-                return "ffmpeg 未找到"
+                return L10n.text("ffmpeg 未找到")
             case .transcodeFailed(let detail):
-                return "转码失败: \(detail)"
+                return L10n.text("转码失败: %@", String(describing: detail))
             case .outputVerificationFailed:
-                return "输出验证失败"
+                return L10n.text("输出验证失败")
             }
         }
     }

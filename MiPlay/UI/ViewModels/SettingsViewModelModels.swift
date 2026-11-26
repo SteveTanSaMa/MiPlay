@@ -19,25 +19,39 @@ enum GameDownloadPresentation {
         task?.state == .pending || task?.state == .running
     }
 
+    static func isStopping(_ task: ScheduledTask) -> Bool {
+        task.phaseDescription == "正在暂停…" || task.phaseDescription == "正在清理"
+    }
+
+    static func canPause(_ task: ScheduledTask) -> Bool {
+        isActive(task) && task.cancellationPolicy != .notCancellable && !isStopping(task)
+    }
+
     static func pauseButtonLabel(for task: ScheduledTask) -> String {
-        task.type == .gameInstall || task.type == .gameUpdate ? "暂停" : "取消"
+        switch task.type {
+        case .gameInstall, .gameUpdate, .gamePredownload: return L10n.text("暂停")
+        default: return L10n.text("取消")
+        }
     }
 
     static func resumeButtonLabel(for task: ScheduledTask) -> String {
         switch task.type {
-        case .gameInstall: return "继续安装"
-        case .gameUpdate: return "继续更新"
-        case .gamePredownload: return "继续预下载"
-        default: return "继续"
+        case .gameInstall: return L10n.text("继续安装")
+        case .gameUpdate: return L10n.text("继续更新")
+        case .gamePredownload: return L10n.text("继续预下载")
+        default: return L10n.text("继续")
         }
     }
 
-    static func pausedMessage(for task: ScheduledTask) -> String {
+    static func pausedMessage(for task: ScheduledTask, game: Game? = nil) -> String {
         switch task.type {
-        case .gameInstall: return "安装已暂停，已下载的资源会在继续时重新校验。"
-        case .gameUpdate: return "更新已暂停，已完成的安装进度会在继续时重新校验。更新完成前无法启动游戏。"
-        case .gamePredownload: return "预下载已取消，继续时会重新校验缓存。"
-        default: return "任务已取消。"
+        case .gameInstall: return L10n.text("安装已暂停，已下载的资源会在继续时重新校验。")
+        case .gameUpdate:
+            return game?.state == .gameUpdating
+                ? L10n.text("更新已暂停，已完成的安装进度会在继续时重新校验。更新完成前无法启动游戏。")
+                : L10n.text("更新下载已暂停")
+        case .gamePredownload: return L10n.text("预下载已暂停")
+        default: return L10n.text("任务已取消。")
         }
     }
 
@@ -80,12 +94,24 @@ enum GameDownloadPresentation {
         game.type.definition.contentCapabilities.sophonUpdate && mainlandEligibility(for: game) != .unsupported
     }
 
+    static func hasAvailableUpdate(_ game: Game) -> Bool {
+        if game.state == .updateAvailable { return true }
+        guard [.installed, .launching, .running, .launchFailed].contains(game.state),
+              let metadata = game.lastMetadata, metadata.gameID == game.id,
+              metadata.outcome == .updateAvailable, game.metadataFailure == nil,
+              metadata.conflictDetails.isEmpty,
+              let current = game.version, current == metadata.localEvidence.gameVersion,
+              let latest = metadata.latestVersion else { return false }
+        if let revision = metadata.locationRevision, revision != game.location?.bookmarkVersion { return false }
+        return (try? SophonMetadataClient.compareVersions(latest, current)) == .orderedDescending
+    }
+
     static func canSubmitUpdate(for game: Game, task: ScheduledTask? = nil) -> Bool {
-        [.installed, .updateAvailable, .launchFailed, .gameUpdating].contains(game.state)
+        [.installed, .updateAvailable, .launchFailed, .gameUpdating, .launching, .running].contains(game.state)
             && !isActive(task) && supportsChinaUpdate(game)
     }
 
-    static func canResume(_ task: ScheduledTask?, for game: Game) -> Bool {
+    static func canResume(_ task: ScheduledTask?, for game: Game, using repository: GameFileSystemRepository? = nil) -> Bool {
         guard let task, task.context["recoveryOnly"] != "true", task.gameId == game.id,
               task.state == .failed || task.state == .cancelled else { return false }
         switch task.type {
@@ -95,7 +121,8 @@ enum GameDownloadPresentation {
                   let data = Data(base64Encoded: encoded), !data.isEmpty else { return false }
             return true
         case .gameUpdate:
-            return canSubmitUpdate(for: game, task: task)
+            guard let location = game.location, canSubmitUpdate(for: game, task: task) else { return false }
+            return GameFileSystemRepository.matchesUpdateDownloadTarget(task.context, location: location, using: repository)
         case .gamePredownload:
             return canPredownload(game, task: task) && task.context["predownloadVersion"]?.isEmpty == false
                 && task.context["predownloadLocationBookmark"] == game.location?.bookmarkData?.base64EncodedString()
@@ -105,8 +132,9 @@ enum GameDownloadPresentation {
     }
 
     static func canPredownload(_ game: Game, task: ScheduledTask? = nil) -> Bool {
-        [.installed, .updateAvailable, .launchFailed, .running].contains(game.state)
+        [.installed, .updateAvailable, .launchFailed, .launching, .running].contains(game.state)
             && !isActive(task) && game.type.definition.contentCapabilities.sophonPredownload
+            && game.location?.scope == .readWrite
             && mainlandEligibility(for: game) != .unsupported
     }
 
@@ -115,11 +143,38 @@ enum GameDownloadPresentation {
             && game.location?.lastKnownPath?.isEmpty == false
     }
 
+    static func updateDownloadContext(for game: Game, confirmedMainland: Bool, confirmationBookmark: Data?) throws -> [String: String] {
+        guard let bookmark = game.location?.bookmarkData, !bookmark.isEmpty else {
+            throw GameRegistry.RegistrationError.permissionRequired(L10n.text("游戏目录没有写入授权"))
+        }
+        var context = confirmedMainland ? try mainlandConfirmationContext(for: game, bookmark: confirmationBookmark) : [:]
+        context["updateLocationBookmark"] = bookmark.base64EncodedString()
+        return context
+    }
+
     static func mainlandConfirmationContext(for game: Game, bookmark: Data?) throws -> [String: String] {
         guard let bookmark, !bookmark.isEmpty, game.location?.bookmarkData == bookmark else {
-            throw GameRegistry.RegistrationError.permissionRequired("游戏目录已变化，请重新确认当前目录的国服身份。")
+            throw GameRegistry.RegistrationError.permissionRequired(L10n.text("游戏目录已变化，请重新确认当前目录的国服身份。"))
         }
         return ["confirmedMainland": "true", "confirmedLocationBookmark": bookmark.base64EncodedString()]
+    }
+
+    static func resumedUpdateContext(from task: ScheduledTask, game: Game, confirmedMainland: Bool,
+                                     confirmationBookmark: Data?, repository: GameFileSystemRepository) throws -> [String: String] {
+        var context = task.context
+        context.removeValue(forKey: "confirmedMainland")
+        context.removeValue(forKey: "confirmedLocationBookmark")
+        if confirmedMainland {
+            context.merge(try mainlandConfirmationContext(for: game, bookmark: confirmationBookmark)) { _, fresh in fresh }
+        }
+        guard canResume(task, for: game, using: repository) else {
+            throw GameRegistry.RegistrationError.permissionRequired(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+        }
+        // Upgrade legacy updates and refreshed grants when creating the new task.
+        if task.type == .gameUpdate, let bookmark = game.location?.bookmarkData {
+            context["updateLocationBookmark"] = bookmark.base64EncodedString()
+        }
+        return context
     }
 
     /// 历史路径只供显示；续传必须重新打开原授权书签并把刷新后的凭据写入新任务。
@@ -130,7 +185,7 @@ enum GameDownloadPresentation {
     ) throws -> [String: String] {
         guard task.type == .gameInstall, canResume(task, for: game),
               let encoded = task.context["installBookmark"], let bookmark = Data(base64Encoded: encoded) else {
-            throw GameRegistry.RegistrationError.permissionRequired("没有可继续的安装目录授权，请重新选择安装目录。")
+            throw GameRegistry.RegistrationError.permissionRequired(L10n.text("没有可继续的安装目录授权，请重新选择安装目录。"))
         }
         let location = GameLocation(gameID: game.id, bookmarkData: bookmark,
                                     lastKnownPath: task.context["installPath"], scope: .readWrite,
@@ -140,7 +195,7 @@ enum GameDownloadPresentation {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: access.url.path, isDirectory: &isDirectory), isDirectory.boolValue,
               let refreshed = access.resolvedLocation.bookmarkData else {
-            throw GameRegistry.RegistrationError.permissionRequired("原安装目录不可用，请重新选择安装目录。")
+            throw GameRegistry.RegistrationError.permissionRequired(L10n.text("原安装目录不可用，请重新选择安装目录。"))
         }
         var context = task.context
         context["installBookmark"] = refreshed.base64EncodedString()
@@ -174,11 +229,17 @@ enum GameDownloadPresentation {
 extension SettingsViewModel {
     /// Wine 下载进度
     public struct WineDownloadProgress: Sendable {
-        public let phase: String
+        private let phaseKey: String
+        public var phase: String { L10n.text(phaseKey) }
         public let progress: Double?
         public let bytesReceived: Int64?
         public let totalBytes: Int64?
         public let speed: Double?
+
+        var transfer: OperationProgressPresentation.Transfer? {
+            guard phaseKey == "正在下载 Wine" else { return nil }
+            return .init(.init(bytesReceived: bytesReceived ?? 0, totalBytes: totalBytes ?? 0, speed: speed ?? 0))
+        }
 
         public init(
             phase: String,
@@ -187,7 +248,7 @@ extension SettingsViewModel {
             totalBytes: Int64? = nil,
             speed: Double? = nil
         ) {
-            self.phase = phase
+            self.phaseKey = phase
             self.progress = progress
             self.bytesReceived = bytesReceived
             self.totalBytes = totalBytes
@@ -200,20 +261,22 @@ extension SettingsViewModel {
         case ready(version: String)
         case notSelected
         case notDownloaded
+        case preparing
         case prefixNotReady(gameID: String?)
         case error(String)
         case unknown
 
         public var label: String {
             switch self {
-            case .ready(let version): return "已就绪 (\(version))"
-            case .notSelected: return "未选择托管 Wine"
-            case .notDownloaded: return "未下载托管 Wine"
+            case .ready(let version): return L10n.text("已就绪 (%@)", version)
+            case .notSelected: return L10n.text("未选择托管 Wine")
+            case .notDownloaded: return L10n.text("未下载托管 Wine")
+            case .preparing: return L10n.text("正在准备 Wine 运行时…")
             case .prefixNotReady(let gameID):
-                if let gameID { return "游戏前缀未就绪 (\(gameID))" }
-                return "游戏前缀未就绪"
-            case .error(let detail): return "运行环境错误: \(detail)"
-            case .unknown: return "检测中…"
+                if let gameID { return L10n.text("游戏前缀未就绪 (%@)", gameID) }
+                return L10n.text("游戏前缀未就绪")
+            case .error(let detail): return L10n.text("运行环境错误: %@", detail)
+            case .unknown: return L10n.text("检测中…")
             }
         }
     }

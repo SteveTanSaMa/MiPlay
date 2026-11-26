@@ -48,33 +48,33 @@ public actor WineVersionManager {
         public var errorDescription: String? {
             switch self {
             case .apiUnavailable(let detail):
-                return "GitHub API 不可用: \(detail)"
+                return L10n.text("GitHub API 不可用: %@", String(describing: detail))
             case .apiForbidden(let sourceID, let detail):
-                return "Wine 来源 \(sourceID) 的 API 访问被拒绝: \(detail)"
+                return L10n.text("Wine 来源 %@ 的 API 访问被拒绝: %@", String(describing: sourceID), String(describing: detail))
             case .assetForbidden(let sourceID, let detail):
-                return "Wine 来源 \(sourceID) 的下载资源被拒绝: \(detail)"
+                return L10n.text("Wine 来源 %@ 的下载资源被拒绝: %@", String(describing: sourceID), String(describing: detail))
             case .resourceNotFound(let sourceID, let detail):
-                return "Wine 来源 \(sourceID) 的下载资源不存在: \(detail)"
+                return L10n.text("Wine 来源 %@ 的下载资源不存在: %@", String(describing: sourceID), String(describing: detail))
             case .sourceInvalid(let detail):
-                return "Wine 来源无效: \(detail)"
+                return L10n.text("Wine 来源无效: %@", String(describing: detail))
             case .noAvailableManagedVersion(let sourceID):
-                return "来源 \(sourceID) 没有可用的托管 Wine 版本"
+                return L10n.text("来源 %@ 没有可用的托管 Wine 版本", String(describing: sourceID))
             case .downloadFailed(let detail):
-                return "下载失败: \(detail)"
+                return L10n.text("下载失败: %@", String(describing: detail))
             case .extractionFailed(let detail):
-                return "解压失败: \(detail)"
+                return L10n.text("解压失败: %@", String(describing: detail))
             case .versionNotFound(let id):
-                return "版本未找到: \(id)"
+                return L10n.text("版本未找到: %@", String(describing: id))
             case .diskSpaceInsufficient(let detail):
-                return "磁盘空间不足: \(detail)"
+                return L10n.text("磁盘空间不足: %@", String(describing: detail))
             case .persistenceFailed(let detail):
-                return "持久化失败: \(detail)"
+                return L10n.text("持久化失败: %@", String(describing: detail))
             case .rateLimited(let retryAfter):
-                return "GitHub API 速率限制，请在 \(retryAfter) 秒后重试"
+                return L10n.text("GitHub API 速率限制，请在 %@ 秒后重试", String(describing: retryAfter))
             case .cancelled:
-                return "Wine 下载已取消"
+                return L10n.text("Wine 下载已取消")
             case .recoveryRequired(let detail):
-                return "Wine 状态需要恢复: \(detail)"
+                return L10n.text("Wine 状态需要恢复: %@", String(describing: detail))
             }
         }
     }
@@ -209,7 +209,7 @@ public actor WineVersionManager {
     public func setupExistingManagedRuntimeIfPresent() async throws -> Bool {
         try await validateSetupRecoveryState()
         guard let wineRuntimeProvider else {
-            throw VersionManagerError.recoveryRequired("缺少固定 Wine runtime provider")
+            throw VersionManagerError.recoveryRequired(L10n.text("缺少固定 Wine runtime provider"))
         }
         let versionsDir = await wineVersionsDirectory()
         let rootURL = versionsDir
@@ -225,7 +225,7 @@ public actor WineVersionManager {
               FileManager.default.isExecutableFile(
                 atPath: rootURL.appendingPathComponent("bin/wine").path
               ) else {
-            throw VersionManagerError.recoveryRequired("MiPlay 托管的 Wine 目录存在，但 binary 不完整")
+            throw VersionManagerError.recoveryRequired(L10n.text("MiPlay 托管的 Wine 目录存在，但 binary 不完整"))
         }
 
         let runtime = ManagedWineRuntime(tagName: Self.fixedRuntimeTag, rootURL: rootURL)

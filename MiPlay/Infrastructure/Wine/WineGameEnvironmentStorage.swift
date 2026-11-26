@@ -5,7 +5,36 @@ import Darwin
 /// Filesystem transactions for private Wine environments. Every regular file is
 /// cloned (APFS copy-on-write) or copied; no hard links are ever introduced.
 nonisolated enum WineGameEnvironmentStorage {
+    /// Game execution and the live-file installation phase share this kernel
+    /// lock. Download-only tasks neither prepare Wine nor acquire this lease.
+    final class GameLease: Sendable {
+        private let descriptor: Int32
+        private init(_ descriptor: Int32) { self.descriptor = descriptor }
+        deinit { close(descriptor) }
+
+        static func acquireIfAvailable(gameID: String, support: URL) throws -> GameLease? {
+            let roots = try WineGameEnvironmentStorage.roots(support: support, gameID: gameID)
+            try FileManager.default.createDirectory(at: roots.game, withIntermediateDirectories: true)
+            let fd = open(roots.lock.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw WineRuntimeProvider.WineError.environmentNotReady(L10n.text("无法打开游戏 Wine 环境锁")) }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                let error = errno
+                close(fd)
+                if error == EWOULDBLOCK { return nil }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(error))
+            }
+            return GameLease(fd)
+        }
+    }
+
     static let preparedMarkerName = ".miplay-game-runtime-ready"
+    static let experimentalMarkerName = ".miplay-experimental-prefix.json"
+    struct ExperimentalPrefixOwner: Codable {
+        let schema: Int
+        let tag: String
+        let gameID: String
+        let runtimePath: String
+    }
     struct Selection: Codable { let generation: String }
     struct Manifest: Codable {
         let schema: Int
@@ -16,10 +45,29 @@ nonisolated enum WineGameEnvironmentStorage {
         let sourceStamp: String?
         let wineSHA256: String
     }
+    private static let coldRuntimeMarker = ".cold-runtime.json"
+    private static let retiredRuntimeName = ".retired-runtime"
+
+    private struct ColdRuntime: Codable, Equatable {
+        let schema: Int
+        let wineSHA256: String
+        let fingerprint: String
+
+        init(_ manifest: Manifest) {
+            schema = 1
+            wineSHA256 = manifest.wineSHA256
+            fingerprint = manifest.sourceFingerprint
+        }
+    }
+
     struct Stored {
         let snapshot: ManagedGameWineEnvironmentSnapshot
         let manifest: Manifest
         let generationURL: URL
+        let runtimePresent: Bool
+        var hasRetainedRuntimeBytes: Bool {
+            runtimePresent || WineGameEnvironmentStorage.exists(generationURL.appendingPathComponent(WineGameEnvironmentStorage.retiredRuntimeName))
+        }
     }
     struct Roots {
         let support: URL
@@ -31,68 +79,194 @@ nonisolated enum WineGameEnvironmentStorage {
     static func key(_ gameID: String) -> String {
         SHA256.hash(data: Data(gameID.utf8)).map { String(format: "%02x", $0) }.joined()
     }
-    static func roots(support: URL, gameID: String) throws -> Roots {
-        guard !gameID.isEmpty, gameID.utf8.count <= 256 else { throw invalid("无效游戏标识") }
+    static func roots(support: URL, gameID: String, variant: WineRuntimeVariant = .stable) throws -> Roots {
+        guard !gameID.isEmpty, gameID.utf8.count <= 256 else { throw invalid(L10n.text("无效游戏标识")) }
         let support = support.resolvingSymlinksInPath().standardizedFileURL
-        let environments = support.appendingPathComponent("WineEnvironments", isDirectory: true)
-        let game = environments.appendingPathComponent(key(gameID), isDirectory: true)
+        let gameKey = key(gameID)
+        // The ARM64 loader lives inside an app bundle. Keep this experimental
+        // generation short enough for Wine's fixed-size bootstrap paths.
+        let environments = variant.isExperimental
+            ? variant.descriptor.experimentRoot(support: support).appendingPathComponent("e", isDirectory: true)
+            : support.appendingPathComponent("WineEnvironments", isDirectory: true)
+        let game = environments.appendingPathComponent(variant.isExperimental ? String(gameKey.prefix(16)) : gameKey, isDirectory: true)
         try requireUnaliased(environments, beneath: support)
         try requireUnaliased(game, beneath: support)
-        let generations = game.appendingPathComponent("generations", isDirectory: true)
+        let generations = game.appendingPathComponent(variant.isExperimental ? "g" : "generations", isDirectory: true)
         try requireUnaliased(generations, beneath: support)
-        return Roots(support: support, game: game, generations: generations,
-                     lock: game.appendingPathComponent(".environment.lock"))
+        // All variants share the original game lock, including scheduler updates.
+        let lock = support.appendingPathComponent("WineEnvironments/\(key(gameID))/.environment.lock")
+        return Roots(support: support, game: game, generations: generations, lock: lock)
     }
-    static func snapshot(support: URL, gameID: String) throws -> Stored? {
-        let roots = try roots(support: support, gameID: gameID)
+    static func snapshot(support: URL, gameID: String, variant: WineRuntimeVariant = .stable,
+                         includeCold: Bool = false) throws -> Stored? {
+        let roots = try roots(support: support, gameID: gameID, variant: variant)
         let selectionURL = roots.game.appendingPathComponent("current.json")
         guard exists(selectionURL) else {
             if exists(roots.generations), !(try FileManager.default.contentsOfDirectory(atPath: roots.generations.path)).isEmpty {
-                throw invalid("独立 Wine 环境选择记录缺失，请先恢复环境")
+                throw invalid(L10n.text("独立 Wine 环境选择记录缺失，请先恢复环境"))
             }
             return nil
         }
         try requireRegular(selectionURL)
         let selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: selectionURL))
-        guard selection.generation.count <= 120,
-              selection.generation.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == "-") }) else {
-            throw invalid("独立环境版本标识无效")
-        }
+        guard isGenerationID(selection.generation) else { throw invalid(L10n.text("独立环境版本标识无效")) }
         let generation = roots.generations.appendingPathComponent(selection.generation, isDirectory: true)
-        try requireUnaliased(generation, beneath: roots.support)
+        let stored = try readGeneration(generation, support: roots.support, gameID: gameID, variant: variant)
+        return stored.runtimePresent || includeCold ? stored : nil
+    }
+
+    private static func isGenerationID(_ name: String) -> Bool {
+        !name.isEmpty && name.count <= 120 && name.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-") }
+    }
+
+    private static func readManifest(_ generation: URL, support: URL) throws -> Manifest {
+        try requireDirectory(generation, beneath: support)
         let manifestURL = generation.appendingPathComponent("environment.json")
         try requireRegular(manifestURL)
-        let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL))
+        return try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL))
+    }
+
+    private static func readGeneration(_ generation: URL, support: URL, gameID: String,
+                                       variant: WineRuntimeVariant) throws -> Stored {
+        let manifest = try readManifest(generation, support: support)
         guard manifest.schema == 1, manifest.gameID == gameID,
-              manifest.tag == WineVersionManager.fixedRuntimeTag else { throw invalid("独立环境身份不匹配") }
+              manifest.tag == variant.runtimeTag else { throw invalid(L10n.text("独立环境身份不匹配")) }
         let runtime = generation.appendingPathComponent("runtime", isDirectory: true)
         let prefix = generation.appendingPathComponent("prefix", isDirectory: true)
-        for root in [runtime, prefix] {
-            try requireUnaliased(root, beneath: generation)
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-                throw invalid("独立 Wine 环境不完整")
+        try requireDirectory(prefix, beneath: generation)
+        try requireUnaliased(runtime, beneath: generation)
+        let runtimePresent = exists(runtime)
+        if runtimePresent {
+            try requireDirectory(runtime, beneath: generation)
+        } else {
+            let marker = generation.appendingPathComponent(coldRuntimeMarker)
+            guard variant.descriptor.supportsColdStorage, exists(marker) else {
+                throw invalid(L10n.text("独立 Wine 环境不完整"))
+            }
+            try requireRegular(marker)
+            guard try JSONDecoder().decode(ColdRuntime.self, from: Data(contentsOf: marker)) == ColdRuntime(manifest),
+                  !GraphicsRuntimeDeployment.hasPendingRecovery(prefixURL: prefix),
+                  !ExperimentalDXMTDeployment.hasPendingRecovery(prefixURL: prefix) else {
+                throw invalid(L10n.text("独立 Wine 环境不完整"))
             }
         }
-        let binary = runtime.appendingPathComponent("bin/wine")
-        try requireContained(binary.resolvingSymlinksInPath(), beneath: runtime)
-        guard FileManager.default.isExecutableFile(atPath: binary.path),
-              try digest(binary) == manifest.wineSHA256 else { throw invalid("独立 Wine binary 校验失败") }
+        if variant.isExperimental {
+            let marker = prefix.appendingPathComponent(experimentalMarkerName)
+            try requireRegular(marker)
+            let owner = try JSONDecoder().decode(ExperimentalPrefixOwner.self, from: Data(contentsOf: marker))
+            guard owner.schema == 1, owner.gameID == gameID, owner.tag == manifest.tag,
+                  owner.runtimePath == runtime.path else { throw invalid(L10n.text("实验 Wine prefix 身份不匹配")) }
+        }
+        if runtimePresent {
+            let binary = runtime.appendingPathComponent("bin/wine")
+            try requireContained(binary.resolvingSymlinksInPath(), beneath: runtime)
+            guard FileManager.default.isExecutableFile(atPath: binary.path),
+                  try digest(binary) == manifest.wineSHA256 else { throw invalid(L10n.text("独立 Wine binary 校验失败")) }
+        }
         return Stored(snapshot: .init(gameID: gameID,
             runtime: ManagedWineRuntime(tagName: manifest.tag, rootURL: runtime, gameID: gameID),
-            prefix: SharedWinePrefix(identity: "game:\(key(gameID))", url: prefix, runtimeIdentity: manifest.tag)),
-            manifest: manifest, generationURL: generation)
+            prefix: SharedWinePrefix(identity: variant.isExperimental ? "game:\(key(gameID)):\(manifest.tag)" : "game:\(key(gameID))",
+                                     url: prefix, runtimeIdentity: manifest.tag)),
+            manifest: manifest, generationURL: generation, runtimePresent: runtimePresent)
     }
+
+    /// Enumerate every generation, including superseded ones, because a crash
+    /// can leave a running process outside the currently selected generation.
+    static func coldStorageGenerations(for runtime: WineRuntimeDescriptor, support: URL) throws -> [Stored] {
+        guard runtime.supportsColdStorage else { throw invalid(L10n.text("独立环境身份不匹配")) }
+        let variant = runtime.variant
+        let support = support.resolvingSymlinksInPath().standardizedFileURL
+        let environments = runtime.experimentRoot(support: support).appendingPathComponent("e", isDirectory: true)
+        guard exists(environments) else { return [] }
+        try requireDirectory(environments, beneath: support)
+        var stored: [Stored] = []
+        for key in try FileManager.default.contentsOfDirectory(atPath: environments.path) {
+            guard key.count == 16, key.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { continue }
+            let keyDir = environments.appendingPathComponent(key, isDirectory: true)
+            try requireDirectory(keyDir, beneath: environments)
+            let generations = keyDir.appendingPathComponent("g", isDirectory: true)
+            guard exists(generations) else { continue }
+            try requireDirectory(generations, beneath: environments)
+            for id in try FileManager.default.contentsOfDirectory(atPath: generations.path) where isGenerationID(id) {
+                let generation = generations.appendingPathComponent(id, isDirectory: true)
+                let manifest = try readManifest(generation, support: support)
+                let expected = try roots(support: support, gameID: manifest.gameID, variant: variant)
+                guard expected.generations.path == generations.path else {
+                    throw invalid(L10n.text("独立环境身份不匹配"))
+                }
+                stored.append(try readGeneration(generation, support: support, gameID: manifest.gameID, variant: variant))
+            }
+        }
+        return stored
+    }
+
+    /// Caller owns the game's exclusive lease and has observed its Wine
+    /// session end. Renaming a runtime preserves the prefix and its exact path.
+    static func evictRuntime(_ stored: Stored, for runtimeDescriptor: WineRuntimeDescriptor) throws {
+        guard runtimeDescriptor.supportsColdStorage, stored.manifest.tag == runtimeDescriptor.tag else {
+            throw invalid(L10n.text("独立环境身份不匹配"))
+        }
+        let retired = stored.generationURL.appendingPathComponent(retiredRuntimeName, isDirectory: true)
+        try requireUnaliased(retired, beneath: stored.generationURL)
+        if exists(retired) { try FileManager.default.removeItem(at: retired) }
+        guard stored.runtimePresent else { return }
+        let runtime = stored.snapshot.runtime.rootURL
+        let prefix = stored.snapshot.prefix.url
+        guard !GraphicsRuntimeDeployment.hasPendingRecovery(prefixURL: prefix),
+              !ExperimentalDXMTDeployment.hasPendingRecovery(prefixURL: prefix),
+              try fingerprint(runtime: runtime) == stored.manifest.sourceFingerprint else {
+            throw invalid(L10n.text("独立 Wine 环境包含未恢复的改动"))
+        }
+        let marker = stored.generationURL.appendingPathComponent(coldRuntimeMarker)
+        try requireUnaliased(marker, beneath: stored.generationURL)
+        try JSONEncoder().encode(ColdRuntime(stored.manifest)).write(to: marker, options: .atomic)
+        try FileManager.default.moveItem(at: runtime, to: retired)
+        try FileManager.default.removeItem(at: retired)
+    }
+
+    /// The old path matters to prefix registry entries and symbolic links.
+    /// Publish a private runtime in its original generation without cloning or
+    /// rewriting the prefix. A crash before publication leaves it marked cold.
+    static func restoreColdRuntime(for runtime: WineRuntimeDescriptor, support: URL, gameID: String,
+                                   source: ManagedWineRuntime, sourceStamp: String) throws -> Stored? {
+        guard runtime.supportsColdStorage, source.tagName == runtime.tag,
+              let stored = try snapshot(support: support, gameID: gameID, variant: runtime.variant, includeCold: true),
+              !stored.runtimePresent else { return nil }
+        let roots = try roots(support: support, gameID: gameID, variant: runtime.variant)
+        let sourceRoot = try managedPath(source.rootURL, support: support)
+        let fingerprint = try fingerprint(runtime: sourceRoot)
+        let target = stored.snapshot.runtime.rootURL
+        let staging = roots.game.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
+        guard fingerprint == stored.manifest.sourceFingerprint,
+              try digest(sourceRoot.appendingPathComponent("bin/wine")) == stored.manifest.wineSHA256 else {
+            throw invalid(L10n.text("独立 Wine 环境与还原的运行时不一致"))
+        }
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try copyTree(sourceRoot, to: staging, finalRoot: target, sourcePrefix: nil,
+                     oldRuntime: sourceRoot, newRuntime: target, support: roots.support)
+        try requireSourceStamp(sourceStamp, runtime: sourceRoot)
+        try FileManager.default.moveItem(at: staging, to: target)
+        // The snapshot checks runtime presence first. A stale marker after a
+        // crash or interruption therefore cannot hide a published runtime.
+        try updateSourceIdentity(stored, sourceRuntime: source, stamp: sourceStamp, fingerprint: fingerprint)
+        try? FileManager.default.removeItem(at: stored.generationURL.appendingPathComponent(coldRuntimeMarker))
+        let retired = stored.generationURL.appendingPathComponent(retiredRuntimeName)
+        if exists(retired) { try? FileManager.default.removeItem(at: retired) }
+        return try snapshot(support: support, gameID: gameID, variant: runtime.variant)
+    }
+
     static func validate(runtime: ManagedWineRuntime, support: URL) throws {
         guard let gameID = runtime.gameID,
-              let stored = try snapshot(support: support, gameID: gameID),
-              stored.snapshot.runtime == runtime else { throw invalid("Wine runtime 不属于当前游戏环境") }
+              let variant = WineRuntimeDescriptor.approved(tag: runtime.tagName)?.variant,
+              let stored = try snapshot(support: support, gameID: gameID, variant: variant),
+              stored.snapshot.runtime == runtime else { throw invalid(L10n.text("Wine runtime 不属于当前游戏环境")) }
     }
 
     /// Caller owns this game's lock. Only our unpublished UUID staging entries
     /// are removed; selected/old generations and all user files are retained.
-    static func removeAbandonedStaging(support: URL, gameID: String) throws {
-        let roots = try roots(support: support, gameID: gameID)
+    static func removeAbandonedStaging(support: URL, gameID: String, variant: WineRuntimeVariant = .stable) throws {
+        let roots = try roots(support: support, gameID: gameID, variant: variant)
+        guard exists(roots.game) else { return }
         for name in try FileManager.default.contentsOfDirectory(atPath: roots.game.path) {
             guard name.hasPrefix(".staging-"), UUID(uuidString: String(name.dropFirst(9))) != nil else { continue }
             let url = roots.game.appendingPathComponent(name)
@@ -117,7 +291,7 @@ nonisolated enum WineGameEnvironmentStorage {
         func visit(_ url: URL, relative: String) throws {
             try Task.checkCancellation()
             var info = stat()
-            guard lstat(url.path, &info) == 0 else { throw invalid("无法读取 Wine 源文件: \(relative)") }
+            guard lstat(url.path, &info) == 0 else { throw invalid(L10n.text("无法读取 Wine 源文件: %@", String(describing: relative))) }
             let kind = info.st_mode & S_IFMT
             add(relative)
             add("\(kind)")
@@ -156,7 +330,7 @@ nonisolated enum WineGameEnvironmentStorage {
                     add("\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)")
                 }
             default:
-                throw invalid("Wine 源目录包含特殊文件: \(relative)")
+                throw invalid(L10n.text("Wine 源目录包含特殊文件: %@", String(describing: relative)))
             }
         }
         try visit(root, relative: "")
@@ -175,12 +349,16 @@ nonisolated enum WineGameEnvironmentStorage {
     }
 
     private static func requireSourceStamp(_ expected: String, runtime: URL) throws {
-        guard try stamp(runtime: runtime) == expected else { throw invalid("Wine 迁移源在读取期间发生变化，请重试") }
+        guard try stamp(runtime: runtime) == expected else { throw invalid(L10n.text("Wine 迁移源在读取期间发生变化，请重试")) }
     }
 
     static func publish(support: URL, gameID: String, sourceRuntime: ManagedWineRuntime,
                         fingerprint: String, sourceStamp: String, previous: Stored?, sharedPrefix: URL) throws -> Stored {
-        let roots = try roots(support: support, gameID: gameID)
+        guard let variant = WineRuntimeDescriptor.approved(tag: sourceRuntime.tagName)?.variant,
+              previous == nil || previous?.manifest.tag == sourceRuntime.tagName else {
+            throw invalid(L10n.text("未批准的游戏 Wine 环境身份"))
+        }
+        let roots = try roots(support: support, gameID: gameID, variant: variant)
         let selectionURL = roots.game.appendingPathComponent("current.json")
         if exists(selectionURL) { try requireRegular(selectionURL) }
         try FileManager.default.createDirectory(at: roots.generations, withIntermediateDirectories: true)
@@ -206,7 +384,7 @@ nonisolated enum WineGameEnvironmentStorage {
         try copyTree(sourceRuntimeRoot, to: staging.appendingPathComponent("runtime"),
                      finalRoot: newRuntime, sourcePrefix: nil, oldRuntime: sourceRuntimeRoot,
                      newRuntime: newRuntime, support: roots.support)
-        if exists(sourcePrefix) {
+        if (!variant.isExperimental || previous != nil), exists(sourcePrefix) {
             try copyTree(sourcePrefix, to: staging.appendingPathComponent("prefix"),
                          finalRoot: newPrefix, sourcePrefix: sourcePrefix, oldRuntime: oldRuntime,
                          newRuntime: newRuntime, support: roots.support)
@@ -245,6 +423,12 @@ nonisolated enum WineGameEnvironmentStorage {
         } else {
             try FileManager.default.createDirectory(at: staging.appendingPathComponent("prefix"), withIntermediateDirectories: false)
         }
+        if variant.isExperimental {
+            let owner = ExperimentalPrefixOwner(schema: 1, tag: sourceRuntime.tagName,
+                                                gameID: gameID, runtimePath: newRuntime.path)
+            try JSONEncoder().encode(owner).write(
+                to: staging.appendingPathComponent("prefix/\(experimentalMarkerName)"), options: .atomic)
+        }
         let manifest = Manifest(schema: 1, gameID: gameID, tag: sourceRuntime.tagName,
                                 sourceFingerprint: fingerprint, sourceStamp: sourceStamp,
                                 wineSHA256: try digest(staging.appendingPathComponent("runtime/bin/wine")))
@@ -256,7 +440,7 @@ nonisolated enum WineGameEnvironmentStorage {
         try JSONEncoder().encode(Selection(generation: generationID))
             .write(to: selectionURL, options: .atomic)
         published = true
-        guard let stored = try snapshot(support: support, gameID: gameID) else { throw invalid("独立 Wine 环境发布失败") }
+        guard let stored = try snapshot(support: support, gameID: gameID, variant: variant) else { throw invalid(L10n.text("独立 Wine 环境发布失败")) }
         return stored
     }
 
@@ -267,13 +451,15 @@ nonisolated enum WineGameEnvironmentStorage {
         func copy(_ from: URL, _ to: URL, _ relative: String) throws {
             try Task.checkCancellation()
             var info = stat()
-            guard lstat(from.path, &info) == 0 else { throw invalid("Wine 迁移源文件消失: \(relative)") }
+            guard lstat(from.path, &info) == 0 else { throw invalid(L10n.text("Wine 迁移源文件消失: %@", String(describing: relative))) }
             switch info.st_mode & S_IFMT {
             case S_IFDIR:
                 try FileManager.default.createDirectory(at: to, withIntermediateDirectories: false)
                 for name in try FileManager.default.contentsOfDirectory(atPath: from.path).sorted() {
                     if sourcePrefix == nil, name == ".DS_Store" { continue }
-                    guard name != ".miplay-graphics-deployment" else { throw invalid("请先恢复旧图形部署事务") }
+                    guard name != ".miplay-graphics-deployment", name != ".miplay-arm64-dxmt-deployment" else {
+                        throw invalid(L10n.text("请先恢复旧图形部署事务"))
+                    }
                     if name.hasPrefix(".miplay-graphics-deployment.retired-") { continue }
                     if sourcePrefix != nil, relative.isEmpty, name == preparedMarkerName { continue }
                     try copy(from.appendingPathComponent(name), to.appendingPathComponent(name), relative.isEmpty ? name : "\(relative)/\(name)")
@@ -307,13 +493,21 @@ nonisolated enum WineGameEnvironmentStorage {
                 } else if sourcePrefix == nil,
                           (resolved.path.hasPrefix("/System/Library/") || resolved.path.hasPrefix("/usr/lib/")) {
                     target = resolved.path
-                } else { throw invalid("Wine 迁移拒绝共享可写符号链接: \(relative)") }
+                } else { throw invalid(L10n.text("Wine 迁移拒绝共享可写符号链接: %@", String(describing: relative))) }
                 try FileManager.default.createSymbolicLink(atPath: to.path, withDestinationPath: target)
-            default: throw invalid("Wine 迁移不支持特殊文件: \(relative)")
+            default: throw invalid(L10n.text("Wine 迁移不支持特殊文件: %@", String(describing: relative)))
             }
         }
         try copy(source, destination, "")
     }
+    private static func requireDirectory(_ url: URL, beneath root: URL) throws {
+        try requireUnaliased(url, beneath: root)
+        var metadata = stat()
+        guard lstat(url.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFDIR else {
+            throw invalid(L10n.text("独立 Wine 环境不完整"))
+        }
+    }
+
     static func requireUnaliased(_ url: URL, beneath root: URL) throws {
         let normalized = url.standardizedFileURL
         try requireContained(normalized, beneath: root)
@@ -321,7 +515,7 @@ nonisolated enum WineGameEnvironmentStorage {
         // resolver can drop that hint for a not-yet-created directory; compare
         // canonical filesystem paths, while still rejecting real aliases.
         guard normalized.resolvingSymlinksInPath().standardizedFileURL.path == normalized.path else {
-            throw invalid("Wine 管理路径不能使用符号链接: \(url.lastPathComponent)")
+            throw invalid(L10n.text("Wine 管理路径不能使用符号链接: %@", String(describing: url.lastPathComponent)))
         }
     }
     private static func managedPath(_ url: URL, support: URL) throws -> URL {
@@ -335,7 +529,7 @@ nonisolated enum WineGameEnvironmentStorage {
         return normalized
     }
     static func requireContained(_ url: URL, beneath root: URL) throws {
-        guard contained(url.standardizedFileURL, in: root.standardizedFileURL) else { throw invalid("Wine 路径越过管理目录") }
+        guard contained(url.standardizedFileURL, in: root.standardizedFileURL) else { throw invalid(L10n.text("Wine 路径越过管理目录")) }
     }
     private static func contained(_ url: URL, in root: URL) -> Bool {
         url.path == root.path || url.path.hasPrefix(root.path + "/")
@@ -346,9 +540,9 @@ nonisolated enum WineGameEnvironmentStorage {
     static func exists(_ url: URL) -> Bool { var value = stat(); return lstat(url.path, &value) == 0 }
     private static func requireRegular(_ url: URL) throws {
         var value = stat()
-        guard lstat(url.path, &value) == 0, value.st_mode & S_IFMT == S_IFREG else { throw invalid("Wine 环境元数据不是普通文件") }
+        guard lstat(url.path, &value) == 0, value.st_mode & S_IFMT == S_IFREG else { throw invalid(L10n.text("Wine 环境元数据不是普通文件")) }
     }
-    private static func digest(_ url: URL) throws -> String {
+    static func digest(_ url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hash = SHA256()

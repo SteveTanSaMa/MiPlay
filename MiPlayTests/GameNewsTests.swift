@@ -30,7 +30,7 @@ import XCTest
     func testIconIdentityCandidatesAllowMainlandOnlyGames() {
         func definition(globalBiz: String?) -> BuiltInGameDefinition {
             BuiltInGameDefinition(
-                displayName: "test", englishName: "test", settingsSidebarTitle: "test", symbolName: "gamecontroller",
+                displayName: "test", englishName: "test", settingsSidebarTitle: "test",
                 mainlandGameID: "test-cn", mainlandBiz: "test_cn", globalBiz: globalBiz,
                 requiresMainlandIdentityConfirmation: false,
                 contentCapabilities: .init(sophonInstall: false, sophonUpdate: false, sophonPredownload: false),

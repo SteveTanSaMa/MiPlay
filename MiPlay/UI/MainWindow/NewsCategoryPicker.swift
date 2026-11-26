@@ -20,7 +20,7 @@ struct NewsCategoryPicker: View {
         .frame(maxWidth: .infinity)
         .frame(height: 34)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("新闻分类")
+        .accessibilityLabel(L10n.text("新闻分类"))
         .onDisappear { hovered = nil }
     }
 
@@ -34,7 +34,7 @@ struct NewsCategoryPicker: View {
                     .font(.system(size: 16, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? palette.foreground.color : inactiveColor(hovered == category))
                     .lineLimit(1)
-                    .modifier(AdaptiveForegroundProtection())
+                    .modifier(AdaptiveForegroundProtection(isText: true))
                 Capsule()
                     .fill(palette.foreground.color)
                     .frame(width: 20, height: 3)
@@ -78,9 +78,9 @@ struct NewsCategoryPicker: View {
             return .handled
         }
         .accessibilityLabel(category.title)
-        .accessibilityValue(selected ? "已选中" : "未选中")
+        .accessibilityValue(selected ? L10n.text("已选中") : L10n.text("未选中"))
         .accessibilityAddTraits(selected ? [.isSelected] : [])
-        .accessibilityHint("显示\(category.title)新闻")
+        .accessibilityHint(L10n.text("显示%@新闻", category.title))
     }
 
     private func inactiveColor(_ isHovered: Bool) -> Color {

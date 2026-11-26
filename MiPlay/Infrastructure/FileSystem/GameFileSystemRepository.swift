@@ -6,6 +6,7 @@
 //
 
 import CryptoKit
+import Darwin
 import Foundation
 
 // Source: Architecture Design → Service Contract → GameFileSystemRepository
@@ -122,27 +123,27 @@ public actor GameFileSystemRepository {
         public var errorDescription: String? {
             switch self {
             case .fileNotFound(let path):
-                return "文件未找到: \(path)"
+                return L10n.text("文件未找到: %@", String(describing: path))
             case .directoryNotFound(let path):
-                return "目录未找到: \(path)"
+                return L10n.text("目录未找到: %@", String(describing: path))
             case .permissionDenied(let path):
-                return "权限不足: \(path)"
+                return L10n.text("权限不足: %@", String(describing: path))
             case .readFailed(let detail):
-                return "文件读取失败: \(detail)"
+                return L10n.text("文件读取失败: %@", String(describing: detail))
             case .writeFailed(let detail):
-                return "文件写入失败: \(detail)"
+                return L10n.text("文件写入失败: %@", String(describing: detail))
             case .deleteFailed(let detail):
-                return "文件删除失败: \(detail)"
+                return L10n.text("文件删除失败: %@", String(describing: detail))
             case .hashCalculationFailed(let detail):
-                return "哈希计算失败: \(detail)"
+                return L10n.text("哈希计算失败: %@", String(describing: detail))
             case .pathNotAccessible(let path):
-                return "路径不可达: \(path)"
+                return L10n.text("路径不可达: %@", String(describing: path))
             case .bookmarkMissing(let id):
-                return "未找到游戏授权凭据: \(id)"
+                return L10n.text("未找到游戏授权凭据: %@", String(describing: id))
             case .bookmarkResolutionFailed(let detail):
-                return "游戏授权凭据解析失败: \(detail)"
+                return L10n.text("游戏授权凭据解析失败: %@", String(describing: detail))
             case .securityScopeDenied(let path):
-                return "无法取得安全访问作用域: \(path)"
+                return L10n.text("无法取得安全访问作用域: %@", String(describing: path))
             }
         }
     }
@@ -222,7 +223,7 @@ public actor GameFileSystemRepository {
                 resolvedLocation.resolutionState = .resolvable
             } catch {
                 bookmarkResolver.stopAccessing(resolvedURL)
-                throw FileError.bookmarkResolutionFailed("stale bookmark 更新失败: \(error.localizedDescription)")
+                throw FileError.bookmarkResolutionFailed(L10n.text("stale bookmark 更新失败: %@", String(describing: error.localizedDescription)))
             }
         } else {
             resolvedLocation.resolutionState = .resolvable
@@ -233,6 +234,28 @@ public actor GameFileSystemRepository {
             resolvedLocation: resolvedLocation,
             stopAccessing: bookmarkResolver.stopAccessing
         )
+    }
+
+    /// Accept refreshed grants only when both bookmarks open the same physical directory.
+    /// An old update may contain only the mainland confirmation bookmark, or no binding.
+    nonisolated static func matchesUpdateDownloadTarget(_ context: [String: String], location: GameLocation,
+                                                        using repository: GameFileSystemRepository? = nil) -> Bool {
+        guard let current = location.bookmarkData, !current.isEmpty else { return false }
+        guard let encoded = context["updateLocationBookmark"] ?? context["confirmedLocationBookmark"] else { return true }
+        guard let original = Data(base64Encoded: encoded), !original.isEmpty else { return false }
+        if original == current { return true }
+        guard let repository else { return false }
+
+        var oldLocation = location
+        oldLocation.bookmarkData = original
+        guard let oldAccess = try? repository.acquireSecurityScopedAccess(oldLocation) else { return false }
+        defer { oldAccess.stop() }
+        guard let newAccess = try? repository.acquireSecurityScopedAccess(location) else { return false }
+        defer { newAccess.stop() }
+        var oldInfo = stat(), newInfo = stat()
+        return stat(oldAccess.url.path, &oldInfo) == 0 && stat(newAccess.url.path, &newInfo) == 0
+            && oldInfo.st_mode & S_IFMT == S_IFDIR && newInfo.st_mode & S_IFMT == S_IFDIR
+            && oldInfo.st_dev == newInfo.st_dev && oldInfo.st_ino == newInfo.st_ino
     }
 
     // MARK: - Path Validation
@@ -266,7 +289,7 @@ public actor GameFileSystemRepository {
             throw FileError.directoryNotFound(directory)
         }
         guard let enumerator = fileManager.enumerator(atPath: directory) else {
-            throw FileError.readFailed("无法枚举目录: \(directory)")
+            throw FileError.readFailed(L10n.text("无法枚举目录: %@", String(describing: directory)))
         }
         return enumerator.compactMap { $0 as? String }
     }
@@ -351,7 +374,7 @@ public actor GameFileSystemRepository {
     // MARK: - File Integrity
 
     /// 计算文件 SHA-256 哈希值
-    internal func calculateSHA256(of filePath: String) throws -> String {
+    @concurrent internal func calculateSHA256(of filePath: String) async throws -> String {
         guard validatePath(filePath) else {
             throw FileError.fileNotFound(filePath)
         }
@@ -382,7 +405,7 @@ public actor GameFileSystemRepository {
     }
 
     /// Stream large game files so verification does not hold a whole file in memory.
-    internal func calculateMD5Streaming(
+    @concurrent internal func calculateMD5Streaming(
         of filePath: String,
         progress: @Sendable (Int) async throws -> Void
     ) async throws -> String {

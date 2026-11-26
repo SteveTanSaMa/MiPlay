@@ -1,0 +1,763 @@
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -348,10 +348,27 @@
+              device->index, device->desc.input, device->desc.pid, device->desc.vid);
+ }
+ 
++/* On macOS a USB device's uid is its location ID, which names the port it is plugged
++ * into and is shared by all of its functions. winecoreaudio derives the same container
++ * from it for the device's audio endpoints, so that games can pair a controller with
++ * its audio output through DEVPKEY_Device_ContainerId, as they do on Windows. */
++static BOOL get_usb_container_id(const struct device_desc *desc, GUID *guid)
++{
++    static const GUID usb_location_base = {0, 0x27f2, 0x4948, {0x96, 0x54, 0x15, 0x28, 0x04, 0xaf, 0x63, 0x78}};
++
++    if (!desc->is_hidraw || desc->bus_type != BUS_TYPE_USB || !desc->uid ||
++        !is_dualsense_gamepad(desc->vid, desc->pid)) return FALSE;
++    *guid = usb_location_base;
++    guid->Data1 = desc->uid;
++    return TRUE;
++}
++
+ static void make_unique_container_id(struct device_extension *device)
+ {
+     struct device_extension *ext;
+     LARGE_INTEGER ticks;
++
++    if (get_usb_container_id(&device->desc, &device->container_id)) return;
+ 
+     LIST_FOR_EACH_ENTRY(ext, &device_list, struct device_extension, entry)
+         if (IsEqualGUID(&device->container_id, &ext->container_id)) break;
+@@ -1199,7 +1216,8 @@
+ {
+     options.disable_sdl = !check_bus_option(L"Enable SDL", 1);
+     if (options.disable_sdl) TRACE("SDL devices disabled in registry\n");
+-    options.disable_hidraw = check_bus_option(L"DisableHidraw", 1);
++    /* The managed CrossOver build enables the macOS raw HID bus by default. */
++    options.disable_hidraw = check_bus_option(L"DisableHidraw", 0);
+     if (options.disable_hidraw) TRACE("UDEV hidraw devices disabled in registry\n");
+     options.disable_input = check_bus_option(L"DisableInput", 0);
+     if (options.disable_input) TRACE("UDEV input devices disabled in registry\n");
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -23,7 +23,15 @@
+ 
+ #include "config.h"
+ 
++#include <errno.h>
++#include <fcntl.h>
+ #include <stdarg.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/file.h>
+ #include <sys/types.h>
+ 
+ #ifdef __APPLE__
+@@ -55,6 +63,12 @@
+ #define PAGE_SHIFT __carbon_PAGE_SHIFT
+ #include <IOKit/IOKitLib.h>
+ #include <IOKit/hid/IOHIDLib.h>
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <mach/thread_policy.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
+ #undef ULONG
+ #undef E_INVALIDARG
+ #undef E_OUTOFMEMORY
+@@ -113,7 +127,548 @@
+     struct unix_device unix_device;
+     IOHIDDeviceRef device;
+     uint8_t *buffer;
++    struct bt_pad *bt;
+ };
++
++/* Bluetooth DualSense haptics adapted from MacGameFix's Wine 11.17 series
++ * (0004-winebus-bluetooth.patch, commit 2b7f350f858677c83e18b74f925c53dfaa323434),
++ * which ports NotProton's controller bridge into Wine.
++ *
++ * Games that drive the pad themselves (Sony's PC library) speak the wired
++ * protocol, and give a Bluetooth pad less, or nothing: on a cable they find
++ * the haptics output by its container, which patch 0001 builds from the USB
++ * location. So the Bluetooth pad gets the wired pad's report descriptor and
++ * bus type, keeps its own location ID (macOS gives a Bluetooth pad one, the
++ * low four bytes of its address), and its reports are translated: input 0x31
++ * becomes USB 0x01, and the game's USB output 0x02 becomes Bluetooth 0x31 with
++ * its sequence and CRC.
++ *
++ * One thread per pad is the only writer to it, as a Bluetooth link drains
++ * only about 65 reports a second: the game's output, merged, at most every
++ * 16 ms; and the haptics. Those arrive on a socket from winecoreaudio.so, which
++ * shows the wired pad's 4-channel output for this pad and sends its channels 3
++ * and 4 at the pad's 3 kHz (see dualsense_bt.h there). While they play, the
++ * writer sends them 64 frames at a time in reports 0x32 (0x33 first), every
++ * 21.3 ms, and the game's output takes what is left of the link.
++ *
++ * The launcher supplies a private short-lived directory for communicating
++ * between the Wine HID and CoreAudio drivers. Without it the controller is
++ * exposed with its original Bluetooth descriptor.
++ */
++
++#define SONY_VID       0x054c
++#define DUALSENSE_PID  0x0ce6
++#define DS_EDGE_PID    0x0df2
++
++/* The standard pad's, as published at github.com/nondebug/dualsense. */
++static const BYTE ds_usb_descriptor[] =
++{
++    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0x09, 0x30, 0x09, 0x31,
++    0x09, 0x32, 0x09, 0x35, 0x09, 0x33, 0x09, 0x34, 0x15, 0x00, 0x26, 0xff,
++    0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x20,
++    0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07,
++    0x35, 0x00, 0x46, 0x3b, 0x01, 0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81,
++    0x42, 0x65, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x0f, 0x15, 0x00, 0x25,
++    0x01, 0x75, 0x01, 0x95, 0x0f, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x21,
++    0x95, 0x0d, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x22, 0x15, 0x00, 0x26,
++    0xff, 0x00, 0x75, 0x08, 0x95, 0x34, 0x81, 0x02, 0x85, 0x02, 0x09, 0x23,
++    0x95, 0x2f, 0x91, 0x02, 0x85, 0x05, 0x09, 0x33, 0x95, 0x28, 0xb1, 0x02,
++    0x85, 0x08, 0x09, 0x34, 0x95, 0x2f, 0xb1, 0x02, 0x85, 0x09, 0x09, 0x24,
++    0x95, 0x13, 0xb1, 0x02, 0x85, 0x0a, 0x09, 0x25, 0x95, 0x1a, 0xb1, 0x02,
++    0x85, 0x20, 0x09, 0x26, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x21, 0x09, 0x27,
++    0x95, 0x04, 0xb1, 0x02, 0x85, 0x22, 0x09, 0x40, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x80, 0x09, 0x28, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x81, 0x09, 0x29,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0x82, 0x09, 0x2a, 0x95, 0x09, 0xb1, 0x02,
++    0x85, 0x83, 0x09, 0x2b, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x84, 0x09, 0x2c,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0x85, 0x09, 0x2d, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0xa0, 0x09, 0x2e, 0x95, 0x01, 0xb1, 0x02, 0x85, 0xe0, 0x09, 0x2f,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf0, 0x09, 0x30, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf1, 0x09, 0x31, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf2, 0x09, 0x32,
++    0x95, 0x0f, 0xb1, 0x02, 0x85, 0xf4, 0x09, 0x35, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf5, 0x09, 0x36, 0x95, 0x03, 0xb1, 0x02, 0xc0,
++};
++
++/* The Edge's, read from a pad on a cable. */
++static const BYTE ds_edge_usb_descriptor[] =
++{
++    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0x09, 0x30, 0x09, 0x31,
++    0x09, 0x32, 0x09, 0x35, 0x09, 0x33, 0x09, 0x34, 0x15, 0x00, 0x26, 0xff,
++    0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x20,
++    0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07,
++    0x35, 0x00, 0x46, 0x3b, 0x01, 0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81,
++    0x42, 0x65, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x0f, 0x15, 0x00, 0x25,
++    0x01, 0x75, 0x01, 0x95, 0x0f, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x21,
++    0x95, 0x0d, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x22, 0x15, 0x00, 0x26,
++    0xff, 0x00, 0x75, 0x08, 0x95, 0x34, 0x81, 0x02, 0x85, 0x02, 0x09, 0x23,
++    0x95, 0x3f, 0x91, 0x02, 0x85, 0x05, 0x09, 0x33, 0x95, 0x28, 0xb1, 0x02,
++    0x85, 0x08, 0x09, 0x34, 0x95, 0x2f, 0xb1, 0x02, 0x85, 0x09, 0x09, 0x24,
++    0x95, 0x13, 0xb1, 0x02, 0x85, 0x0a, 0x09, 0x25, 0x95, 0x1a, 0xb1, 0x02,
++    0x85, 0x0b, 0x09, 0x41, 0x95, 0x29, 0xb1, 0x02, 0x85, 0x0c, 0x09, 0x42,
++    0x95, 0x29, 0xb1, 0x02, 0x85, 0x20, 0x09, 0x26, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x21, 0x09, 0x27, 0x95, 0x04, 0xb1, 0x02, 0x85, 0x22, 0x09, 0x40,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0x80, 0x09, 0x28, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x81, 0x09, 0x29, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x82, 0x09, 0x2a,
++    0x95, 0x09, 0xb1, 0x02, 0x85, 0x83, 0x09, 0x2b, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x84, 0x09, 0x2c, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x85, 0x09, 0x2d,
++    0x95, 0x02, 0xb1, 0x02, 0x85, 0xa0, 0x09, 0x2e, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xe0, 0x09, 0x2f, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf0, 0x09, 0x30,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf1, 0x09, 0x31, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf2, 0x09, 0x32, 0x95, 0x34, 0xb1, 0x02, 0x85, 0xf4, 0x09, 0x35,
++    0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf5, 0x09, 0x36, 0x95, 0x03, 0xb1, 0x02,
++    0x85, 0x60, 0x09, 0x41, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x61, 0x09, 0x42,
++    0xb1, 0x02, 0x85, 0x62, 0x09, 0x43, 0xb1, 0x02, 0x85, 0x63, 0x09, 0x44,
++    0xb1, 0x02, 0x85, 0x64, 0x09, 0x45, 0xb1, 0x02, 0x85, 0x65, 0x09, 0x46,
++    0xb1, 0x02, 0x85, 0x68, 0x09, 0x47, 0xb1, 0x02, 0x85, 0x70, 0x09, 0x48,
++    0xb1, 0x02, 0x85, 0x71, 0x09, 0x49, 0xb1, 0x02, 0x85, 0x72, 0x09, 0x4a,
++    0xb1, 0x02, 0x85, 0x73, 0x09, 0x4b, 0xb1, 0x02, 0x85, 0x74, 0x09, 0x4c,
++    0xb1, 0x02, 0x85, 0x75, 0x09, 0x4d, 0xb1, 0x02, 0x85, 0x76, 0x09, 0x4e,
++    0xb1, 0x02, 0x85, 0x77, 0x09, 0x4f, 0xb1, 0x02, 0x85, 0x78, 0x09, 0x50,
++    0xb1, 0x02, 0x85, 0x79, 0x09, 0x51, 0xb1, 0x02, 0x85, 0x7a, 0x09, 0x52,
++    0xb1, 0x02, 0x85, 0x7b, 0x09, 0x53, 0xb1, 0x02, 0xc0,
++};
++
++struct bt_pad
++{
++    IOHIDDeviceRef device;
++    BOOL edge;
++    pthread_t writer, receiver;
++    pthread_mutex_t lock;
++    semaphore_t wake;
++    BOOL running, dirty, debug, write_failed;
++    _Atomic BOOL quit;
++    BYTE pending[47];  /* bytes 1-47 of the game's USB output report 0x02, merged */
++    BYTE motors[2];    /* the game's last rumble values, right and left */
++    BYTE seq;
++    int sock, lock_fd;
++    char path[104];
++    signed char fifo[512][2];  /* haptics at 3 kHz, channels 3 and 4 */
++    unsigned int fifo_head, fifo_count;
++    UInt64 input_at, audio_at, nonzero_at;
++};
++
++static UINT32 bt_crc32(BYTE seed, const BYTE *data, size_t length)
++{
++    UINT32 crc = ~0u;
++    size_t i;
++    int bit;
++
++    crc ^= seed;
++    for (bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1));
++    for (i = 0; i < length; i++)
++    {
++        crc ^= data[i];
++        for (bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1));
++    }
++    return ~crc;
++}
++
++/* Fields a game sets with a valid flag: one report merged over another keeps
++ * an earlier field the later one did not set. Anything else is the later
++ * report's. Offsets count from the byte after the report ID. */
++static const struct { BYTE flag, mask, offset, length; } bt_fields[] =
++{
++    {0, 0x04, 10, 11},  /* right trigger effect */
++    {0, 0x08, 21, 11},  /* left trigger effect */
++    {1, 0x01,  8,  1},  /* microphone LED */
++    {1, 0x02,  9,  1},  /* power save control */
++    {1, 0x04, 44,  3},  /* lightbar colour */
++    {1, 0x08,  0,  0},  /* release LEDs */
++    {1, 0x10, 43,  1},  /* player LEDs */
++    {1, 0x40, 36,  1},  /* motor power */
++    {38, 0x02, 41, 1},  /* lightbar setup */
++};
++
++static mach_timebase_info_data_t bt_timebase;
++static pthread_once_t bt_timebase_once = PTHREAD_ONCE_INIT;
++
++static void bt_init_timebase(void)
++{
++    mach_timebase_info(&bt_timebase);
++}
++
++static UInt64 bt_ticks(double seconds)
++{
++    pthread_once(&bt_timebase_once, bt_init_timebase);
++    return (UInt64)(seconds * 1e9 * bt_timebase.denom / bt_timebase.numer);
++}
++
++/* Waits for new output or haptics, or until the deadline. */
++static void bt_wait_until(struct bt_pad *pad, UInt64 deadline)
++{
++    UInt64 now = mach_absolute_time(), nanos;
++
++    if (deadline <= now) return;
++    pthread_once(&bt_timebase_once, bt_init_timebase);
++    nanos = (deadline - now) * bt_timebase.numer / bt_timebase.denom;
++    semaphore_timedwait(pad->wake, (mach_timespec_t){(unsigned int)(nanos / 1000000000), (clock_res_t)(nanos % 1000000000)});
++}
++
++static BOOL bt_write(struct bt_pad *pad, BYTE *report, UINT size)
++{
++    UINT32 crc = bt_crc32(0xa2, report, size - 4);
++    int i;
++
++    for (i = 0; i < 4; i++) report[size - 4 + i] = crc >> (8 * i);
++    if (!IOHIDDeviceSetReport(pad->device, kIOHIDReportTypeOutput, report[0], report, size))
++    {
++        pad->write_failed = FALSE;
++        return TRUE;
++    }
++    /* The writer is a native pthread and cannot use Wine's logger. */
++    if (pad->debug && !pad->write_failed)
++        fprintf(stderr, "DualSense Bluetooth output 0x%02x failed\n", report[0]);
++    pad->write_failed = TRUE;
++    return FALSE;
++}
++
++/* Report 0x31. In audio mode the rumble bits are the writer's to clear, so that
++ * a game's rumble or reset command cannot stop the haptics; out of it the pad
++ * rumbles with the game's last motor values. */
++static void bt_control(struct bt_pad *pad, const BYTE *payload, BOOL audio)
++{
++    BYTE report[78] = {0x31};
++
++    report[1] = (pad->seq++ & 15) << 4;
++    report[2] = 0x10;
++    if (payload) memcpy(report + 3, payload, 47);
++    if (audio)
++    {
++        report[3] &= ~3;
++        report[5] = report[6] = 0;
++    }
++    else
++    {
++        report[3] |= 3;
++        pthread_mutex_lock(&pad->lock);
++        report[5] = pad->motors[0];
++        report[6] = pad->motors[1];
++        pthread_mutex_unlock(&pad->lock);
++    }
++    report[41] &= ~4;
++    bt_write(pad, report, sizeof(report));
++}
++
++/* Reports 0x33 (the first, which sets the pad's audio up) and 0x32: 64 frames
++ * of 3 kHz signed 8-bit stereo. */
++static void bt_pcm(struct bt_pad *pad, unsigned int index, const signed char samples[128])
++{
++    BYTE report[206] = {0};
++    UINT size, offset;
++
++    report[0] = index ? 0x32 : 0x33;
++    report[1] = (pad->seq++ & 15) << 4;
++    report[2] = 0x91;
++    if (!index)
++    {
++        report[3] = 7;
++        report[4] = 0xfe;
++        memset(report + 5, 48, 5);
++        report[10] = index * 2;
++        report[11] = 0xd2;
++        report[12] = 64;
++        offset = 13;
++        size = 206;
++    }
++    else
++    {
++        report[3] = 3;
++        report[4] = 0x62;
++        report[5] = 48;
++        report[6] = (BYTE)(index * 2);
++        report[7] = 0xd2;
++        report[8] = 64;
++        offset = 9;
++        size = 142;
++    }
++    memcpy(report + offset, samples, 128);
++    if (bt_write(pad, report, size) && !index && pad->debug)
++        fprintf(stderr, "DualSense Bluetooth PCM haptics sent format and first samples\n");
++}
++
++static void *bt_receiver(void *arg)
++{
++    struct bt_pad *pad = arg;
++    struct { char magic[4]; signed char samples[2 * 256]; } packet;
++    ssize_t got;
++    unsigned int i, n;
++    BOOL nonzero;
++
++    while (!pad->quit)
++    {
++        got = recv(pad->sock, &packet, sizeof(packet), 0);
++        if (got < 6 || (got - 4) % 2 || memcmp(packet.magic, "MGFH", 4)) continue;
++        n = (got - 4) / 2;
++        nonzero = FALSE;
++        pthread_mutex_lock(&pad->lock);
++        for (i = 0; i < n; i++)
++        {
++            if (pad->fifo_count == ARRAY_SIZE(pad->fifo))
++            {
++                pad->fifo_head = (pad->fifo_head + 1) % ARRAY_SIZE(pad->fifo);
++                pad->fifo_count--;
++            }
++            memcpy(pad->fifo[(pad->fifo_head + pad->fifo_count++) % ARRAY_SIZE(pad->fifo)], packet.samples + 2 * i, 2);
++            nonzero |= packet.samples[2 * i] || packet.samples[2 * i + 1];
++        }
++        pad->audio_at = mach_absolute_time();
++        if (nonzero) pad->nonzero_at = pad->audio_at;
++        pthread_mutex_unlock(&pad->lock);
++        semaphore_signal(pad->wake);
++    }
++    return NULL;
++}
++
++/* The pad's one writer. Haptics stream while the game plays something on
++ * channels 3 and 4, and for 150 ms after; the game's output goes out at most
++ * every 16 ms, or while haptics stream, in the link's remaining ~18 reports a
++ * second. It writes nothing while the pad sends no input: the link is gone. */
++static void *bt_writer(void *arg)
++{
++    struct bt_pad *pad = arg;
++    const double pcm_period = 64.0 / 3000, streaming_gap = 1.0 / (65 - 3000.0 / 64);
++    thread_time_constraint_policy_data_t policy;
++    BYTE payload[47];
++    signed char samples[128];
++    BOOL streaming = FALSE, audio, control;
++    unsigned int index = 0, i, n;
++    UInt64 now, next_pcm = 0, next_control = 0, wake_at;
++
++    policy.period = (uint32_t)bt_ticks(pcm_period);
++    policy.computation = (uint32_t)bt_ticks(0.001);
++    policy.constraint = (uint32_t)bt_ticks(0.005);
++    policy.preemptible = TRUE;
++    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
++                      (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
++
++    while (!pad->quit)
++    {
++        now = mach_absolute_time();
++        pthread_mutex_lock(&pad->lock);
++        if (now - pad->input_at > bt_ticks(0.5))
++        {
++            pthread_mutex_unlock(&pad->lock);
++            streaming = FALSE;
++            bt_wait_until(pad, now + bt_ticks(0.020));
++            continue;
++        }
++        audio = pad->nonzero_at && now - pad->nonzero_at < bt_ticks(0.15) &&
++                (pad->fifo_count || now - pad->audio_at < bt_ticks(0.15));
++        if (!audio && !streaming) pad->fifo_head = pad->fifo_count = 0;
++        if ((control = pad->dirty && now >= next_control))
++        {
++            memcpy(payload, pad->pending, sizeof(payload));
++            pad->dirty = FALSE;
++        }
++        pthread_mutex_unlock(&pad->lock);
++
++        if (control)
++        {
++            bt_control(pad, payload, audio || streaming);
++            next_control = mach_absolute_time() + bt_ticks(audio || streaming ? streaming_gap : 0.016);
++        }
++        if (audio && !streaming)
++        {
++            if (pad->debug) fprintf(stderr, "Starting DualSense Bluetooth PCM haptics\n");
++            bt_control(pad, NULL, TRUE);
++            streaming = TRUE;
++            index = 0;
++            next_pcm = mach_absolute_time() + bt_ticks(0.030);
++        }
++        if (streaming && mach_absolute_time() >= next_pcm)
++        {
++            /* After a stall, start the clock again rather than send a burst. */
++            if (mach_absolute_time() > next_pcm + bt_ticks(0.040)) next_pcm = mach_absolute_time();
++            memset(samples, 0, sizeof(samples));
++            pthread_mutex_lock(&pad->lock);
++            n = min(pad->fifo_count, 64);
++            for (i = 0; i < n; i++)
++            {
++                memcpy(samples + 2 * i, pad->fifo[pad->fifo_head], 2);
++                pad->fifo_head = (pad->fifo_head + 1) % ARRAY_SIZE(pad->fifo);
++                pad->fifo_count--;
++            }
++            pthread_mutex_unlock(&pad->lock);
++            bt_pcm(pad, index++, samples);
++            next_pcm += bt_ticks(pcm_period);
++            if (!audio)
++            {
++                /* Let the silent tail reach the actuators, then rumble again. */
++                mach_wait_until(mach_absolute_time() + bt_ticks(0.030));
++                bt_control(pad, NULL, FALSE);
++                if (pad->debug) fprintf(stderr, "Stopped DualSense Bluetooth PCM haptics\n");
++                streaming = FALSE;
++            }
++        }
++
++        now = mach_absolute_time();
++        wake_at = now + bt_ticks(0.050);
++        if (streaming && next_pcm < wake_at) wake_at = next_pcm;
++        pthread_mutex_lock(&pad->lock);
++        if (pad->dirty && next_control < wake_at) wake_at = next_control;
++        pthread_mutex_unlock(&pad->lock);
++        /* The haptics' deadline is kept to the tick; anything else may wake it early. */
++        if (streaming && wake_at == next_pcm) mach_wait_until(wake_at);
++        else bt_wait_until(pad, wake_at);
++    }
++    return NULL;
++}
++
++static void bt_queue_output(struct bt_pad *pad, const BYTE *usb)
++{
++    const BYTE *update = usb + 1;
++    BYTE merged[47];
++    unsigned int i;
++
++    pthread_mutex_lock(&pad->lock);
++    memcpy(merged, update, sizeof(merged));
++    if (pad->dirty)
++    {
++        for (i = 0; i < ARRAY_SIZE(bt_fields); i++)
++        {
++            BYTE flag = bt_fields[i].flag, mask = bt_fields[i].mask & pad->pending[flag] & ~update[flag];
++            if (!mask) continue;
++            merged[flag] |= mask;
++            memcpy(merged + bt_fields[i].offset, pad->pending + bt_fields[i].offset, bt_fields[i].length);
++        }
++    }
++    /* 0x02 on its own preserves the motor values. Games often use it
++     * while updating their lights and triggers. */
++    if ((update[0] & 1) || (update[38] & 4))
++    {
++        pad->motors[0] = update[2];
++        pad->motors[1] = update[3];
++    }
++    else if (!(update[0] & 2)) pad->motors[0] = pad->motors[1] = 0;
++    memcpy(pad->pending, merged, sizeof(merged));
++    pad->dirty = TRUE;
++    pthread_mutex_unlock(&pad->lock);
++    semaphore_signal(pad->wake);
++}
++
++/* A winedevice crash can leave its socket inode behind. Serialize reclaims by
++ * holding the pad's lock until the socket is closed and unlinked. A successful
++ * connect means another writer owns the socket, even without our lock. */
++static BOOL bt_clear_stale_socket(const struct sockaddr_un *addr)
++{
++    struct stat st;
++    int probe, result, error;
++
++    if (lstat(addr->sun_path, &st)) return errno == ENOENT;
++    if (!S_ISSOCK(st.st_mode) || st.st_uid != getuid()) return FALSE;
++
++    if ((probe = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) return FALSE;
++    result = connect(probe, (const struct sockaddr *)addr, sizeof(*addr));
++    error = errno;
++    close(probe);
++    if (!result || (error != ECONNREFUSED && error != ENOENT)) return FALSE;
++    return !unlink(addr->sun_path) || errno == ENOENT;
++}
++
++static struct bt_pad *bt_pad_create(IOHIDDeviceRef device, DWORD pid, DWORD location)
++{
++    const char *dir = getenv("MIPLAY_DUALSENSE_DIR");
++    struct sockaddr_un addr = {.sun_family = AF_UNIX};
++    struct timeval timeout = {0, 200000};
++    struct stat st;
++    struct bt_pad *pad;
++    char lock_path[sizeof(addr.sun_path) + sizeof(".lock")];
++    int len;
++
++    if (!dir || dir[0] != '/' || lstat(dir, &st) || !S_ISDIR(st.st_mode) ||
++        st.st_uid != getuid() || (st.st_mode & 0777) != 0700)
++        return NULL;
++
++    if (!(pad = calloc(1, sizeof(*pad)))) return NULL;
++    len = snprintf(pad->path, sizeof(pad->path), "%s/pad-%08x-%04x-%04x.sock",
++                   dir, (unsigned int)location, (unsigned int)pid, (unsigned int)pid);
++    if (len < 0 || len >= sizeof(pad->path)) goto free_pad;
++    memcpy(addr.sun_path, pad->path, len + 1);
++    snprintf(lock_path, sizeof(lock_path), "%s.lock", pad->path);
++    if ((pad->lock_fd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0)
++        goto free_pad;
++    if (fstat(pad->lock_fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
++        flock(pad->lock_fd, LOCK_EX | LOCK_NB) || !bt_clear_stale_socket(&addr))
++        goto close_lock;
++
++    if ((pad->sock = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) goto close_lock;
++    if (fcntl(pad->sock, F_SETFD, FD_CLOEXEC) ||
++        setsockopt(pad->sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
++        goto close_socket;
++    if (bind(pad->sock, (struct sockaddr *)&addr, sizeof(addr)))
++    {
++        WARN("cannot bind the DualSense haptics socket\n");
++        goto close_socket;
++    }
++    if (pthread_mutex_init(&pad->lock, NULL)) goto unlink_socket;
++    if (semaphore_create(mach_task_self(), &pad->wake, SYNC_POLICY_FIFO, 0))
++        goto destroy_mutex;
++
++    pad->device = (IOHIDDeviceRef)CFRetain(device);
++    pad->edge = pid == DS_EDGE_PID;
++    pad->debug = TRACE_ON(hid);
++    atomic_init(&pad->quit, FALSE);
++    return pad;
++
++destroy_mutex:
++    pthread_mutex_destroy(&pad->lock);
++unlink_socket:
++    unlink(pad->path);
++close_socket:
++    close(pad->sock);
++close_lock:
++    close(pad->lock_fd);
++free_pad:
++    free(pad);
++    return NULL;
++}
++
++static BOOL bt_pad_start(struct bt_pad *pad)
++{
++    BYTE calibration[64] = {0x05};
++    CFIndex length = 41;
++
++    if (pad->running) return TRUE;
++    pad->quit = FALSE;
++
++    /* Reading the calibration switches the pad from its short Bluetooth
++     * report to the full 0x31 one, as Linux's driver does. */
++    IOHIDDeviceGetReport(pad->device, kIOHIDReportTypeFeature, 0x05, calibration, &length);
++    pthread_mutex_lock(&pad->lock);
++    pad->input_at = mach_absolute_time();
++    pthread_mutex_unlock(&pad->lock);
++    if (pthread_create(&pad->writer, NULL, bt_writer, pad)) return FALSE;
++    if (pthread_create(&pad->receiver, NULL, bt_receiver, pad))
++    {
++        pad->quit = TRUE;
++        semaphore_signal(pad->wake);
++        pthread_join(pad->writer, NULL);
++        return FALSE;
++    }
++    pad->running = TRUE;
++    return TRUE;
++}
++
++static void bt_pad_stop(struct bt_pad *pad)
++{
++    if (!pad->running) return;
++    pad->quit = TRUE;
++    semaphore_signal(pad->wake);
++    pthread_join(pad->writer, NULL);
++    pthread_join(pad->receiver, NULL);
++    pad->running = FALSE;
++}
++
++static void bt_pad_destroy(struct bt_pad *pad)
++{
++    bt_pad_stop(pad);
++    close(pad->sock);
++    unlink(pad->path);
++    close(pad->lock_fd);
++    semaphore_destroy(mach_task_self(), pad->wake);
++    pthread_mutex_destroy(&pad->lock);
++    CFRelease(pad->device);
++    free(pad);
++}
+ 
+ static inline struct iohid_device *impl_from_unix_device(struct unix_device *iface)
+ {
+@@ -150,11 +705,35 @@
+         uint32_t reportID, uint8_t *report, CFIndex report_length)
+ {
+     struct unix_device *iface = (struct unix_device *)context;
++    struct iohid_device *impl = impl_from_unix_device(iface);
++
++    if (impl->bt)
++    {
++        BYTE usb[64];
++
++        if (result != kIOReturnSuccess) return;
++
++        /* The short report a pad sends before its calibration is read has
++         * no wired counterpart. */
++        if (reportID == 0x01) return;
++        if (reportID == 0x31 && report_length >= 66)
++        {
++            pthread_mutex_lock(&impl->bt->lock);
++            impl->bt->input_at = mach_absolute_time();
++            pthread_mutex_unlock(&impl->bt->lock);
++            usb[0] = 0x01;
++            memcpy(usb + 1, report + 2, 63);
++            bus_event_queue_input_report(&event_queue, iface, usb, sizeof(usb));
++        }
++        return;
++    }
+     bus_event_queue_input_report(&event_queue, iface, report, report_length);
+ }
+ 
+ static void iohid_device_destroy(struct unix_device *iface)
+ {
++    struct iohid_device *impl = impl_from_unix_device(iface);
++    if (impl->bt) bt_pad_destroy(impl->bt);
+ }
+ 
+ static NTSTATUS iohid_device_start(struct unix_device *iface)
+@@ -168,6 +747,7 @@
+     impl->buffer = malloc(length);
+ 
+     IOHIDDeviceRegisterInputReportCallback(impl->device, impl->buffer, length, handle_IOHIDDeviceIOHIDReportCallback, iface);
++    if (impl->bt && !bt_pad_start(impl->bt)) return STATUS_UNSUCCESSFUL;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -176,6 +756,7 @@
+     struct iohid_device *impl = impl_from_unix_device(iface);
+ 
+     IOHIDDeviceRegisterInputReportCallback(impl->device, NULL, 0, NULL, NULL);
++    if (impl->bt) bt_pad_stop(impl->bt);
+ 
+     pthread_mutex_lock(&iohid_cs);
+     list_remove(&impl->unix_device.entry);
+@@ -190,6 +771,18 @@
+     int data_length = CFDataGetLength(data);
+     const UInt8 *ptr;
+ 
++    if (impl->bt)
++    {
++        BOOL edge = impl->bt->edge;
++        const BYTE *wired = edge ? ds_edge_usb_descriptor : ds_usb_descriptor;
++        UINT size = edge ? sizeof(ds_edge_usb_descriptor) : sizeof(ds_usb_descriptor);
++
++        *out_length = size;
++        if (length < size) return STATUS_BUFFER_TOO_SMALL;
++        memcpy(buffer, wired, size);
++        return STATUS_SUCCESS;
++    }
++
+     *out_length = data_length;
+     if (length < data_length)
+         return STATUS_BUFFER_TOO_SMALL;
+@@ -203,8 +796,18 @@
+ {
+     IOReturn result;
+     struct iohid_device *impl = impl_from_unix_device(iface);
+-    result = IOHIDDeviceSetReport(impl->device, kIOHIDReportTypeOutput, packet->reportId,
+-                                  packet->reportBuffer, packet->reportBufferLen);
++
++    BYTE *report = packet->reportBuffer;
++    UINT length = packet->reportBufferLen;
++
++    if (impl->bt && packet->reportId == 0x02 && length >= 48 && report[0] == 0x02)
++    {
++        bt_queue_output(impl->bt, report);
++        io->Information = length;
++        io->Status = STATUS_SUCCESS;
++        return;
++    }
++    result = IOHIDDeviceSetReport(impl->device, kIOHIDReportTypeOutput, packet->reportId, report, length);
+     if (result == kIOReturnSuccess)
+     {
+         io->Information = packet->reportBufferLen;
+@@ -242,6 +845,20 @@
+     IOReturn result;
+     struct iohid_device *impl = impl_from_unix_device(iface);
+ 
++    /* A wired client turns the pad's radio off once it has the pad on the
++     * cable (feature 0x08, subcommand 2). Here the radio is the cable. */
++    if (impl->bt && packet->reportId == 0x08 && packet->reportBufferLen == 48 &&
++        packet->reportBuffer[0] == 0x08 && packet->reportBuffer[1] == 0x02)
++    {
++        UINT i;
++        for (i = 2; i < 48 && !packet->reportBuffer[i]; i++);
++        if (i == 48)
++        {
++            io->Information = packet->reportBufferLen;
++            io->Status = STATUS_SUCCESS;
++            return;
++        }
++    }
+     result = IOHIDDeviceSetReport(impl->device, kIOHIDReportTypeFeature, packet->reportId,
+                                   packet->reportBuffer, packet->reportBufferLen);
+     if (result == kIOReturnSuccess)
+@@ -294,7 +911,6 @@
+         else if (!CFStringCompare(str, CFSTR(kIOHIDTransportUSBValue), 0))
+             desc.bus_type = BUS_TYPE_USB;
+     }
+-
+     if (usages.UsagePage != HID_USAGE_PAGE_GENERIC ||
+         !(usages.Usage == HID_USAGE_GENERIC_JOYSTICK || usages.Usage == HID_USAGE_GENERIC_GAMEPAD))
+     {
+@@ -327,12 +943,18 @@
+             desc.is_gamepad = TRUE;
+     }
+ 
+-    TRACE("dev %p, desc %s.\n", IOHIDDevice, debugstr_device_desc(&desc));
+-
+     if (!(impl = raw_device_create(&iohid_device_vtbl, sizeof(struct iohid_device)))) return;
+     list_add_tail(&device_list, &impl->unix_device.entry);
+     impl->device = IOHIDDevice;
+-    impl->buffer = NULL;
++
++    if (desc.bus_type == BUS_TYPE_BLUETOOTH && desc.vid == SONY_VID && desc.uid &&
++        (desc.pid == DUALSENSE_PID || desc.pid == DS_EDGE_PID) &&
++        (impl->bt = bt_pad_create(IOHIDDevice, desc.pid, desc.uid)))
++    {
++        desc.bus_type = BUS_TYPE_USB;
++        TRACE("presenting Bluetooth DualSense %04x:%04x as USB for native haptics\n", desc.vid, desc.pid);
++    }
++    TRACE("dev %p, desc %s.\n", IOHIDDevice, debugstr_device_desc(&desc));
+ 
+     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
+ }

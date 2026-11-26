@@ -8,14 +8,17 @@ nonisolated public struct SophonProgress: Sendable {
     public let message: String
     public let bytesCompleted: Int64
     public let bytesTotal: Int64?
+    public let isTransferring: Bool
+
+    init(fractionCompleted: Double?, message: String, bytesCompleted: Int64, bytesTotal: Int64?, isTransferring: Bool = false) {
+        self.fractionCompleted = fractionCompleted
+        self.message = message
+        self.bytesCompleted = bytesCompleted
+        self.bytesTotal = bytesTotal
+        self.isTransferring = isTransferring
+    }
 }
 nonisolated public struct SophonInstallResult: Sendable { public let version: String }
-
-private actor SophonPatchProgressCounter {
-    private var completed: UInt64 = 0
-    func record(_ value: UInt64) { completed = max(completed, value) }
-    func value() -> UInt64 { completed }
-}
 
 /// Installs current mainland game resources into an authorized directory.
 /// Fresh installs retain the original all-or-nothing transaction. Updates use
@@ -25,6 +28,7 @@ public actor SophonInstaller {
     nonisolated public static let resumeDirectoryName = SophonResumeCache.directoryName
     nonisolated static let preDownloadSpaceReserve: UInt64 = 2 * 1024 * 1024 * 1024
     let metadata: SophonMetadataClient
+    let chunkTransport: SophonChunkTransport
     let patchClient: SophonPatchClient
     let session: URLSession
     let preDownloadAvailableBytes: @Sendable (URL) throws -> UInt64
@@ -41,12 +45,13 @@ public actor SophonInstaller {
 
     public init(session: URLSession = .shared, preDownloadAvailableBytes: (@Sendable (URL) throws -> UInt64)? = nil) {
         self.metadata = SophonMetadataClient(session: session)
+        self.chunkTransport = SophonChunkTransport(configuration: session.configuration)
         self.patchClient = SophonPatchClient(session: session)
         self.session = session
         self.preDownloadAvailableBytes = preDownloadAvailableBytes ?? { url in
             let attrs = try FileManager.default.attributesOfFileSystem(forPath: url.path)
             guard let free = (attrs[.systemFreeSize] as? NSNumber)?.uint64Value else {
-                throw SophonProtocolError.unsupported("无法读取预下载目标磁盘的可用空间")
+                throw SophonProtocolError.unsupported("无法读取目标磁盘空间")
             }
             return free
         }
@@ -67,12 +72,20 @@ public actor SophonInstaller {
         return try SophonDirectoryLock.acquire(at: root)
     }
 
+    private struct CacheRepairNeeded: Error {
+        let paths: Set<String>
+    }
+
     private struct Operation: Codable {
         let path: String
         let hadExisting: Bool
         let installedMD5: String
         let deletion: Bool?
         let originalMD5: String?
+
+        var isGameAsset: Bool {
+            path != "config.ini" && path != ".miplay-sophon-install.json"
+        }
     }
     private struct Journal: Codable {
         let version: Int
@@ -83,6 +96,9 @@ public actor SophonInstaller {
         var createdDirectories: [String]
         let installMode: String?
         let targetVersion: String?
+        // Earlier transactions stored every source in staged/. A new install
+        // promotes the manifest assets from this verified cache instead.
+        var installCacheIdentity: String?
     }
     private struct ResumeIdentity: Encodable {
         let game: GameType
@@ -154,13 +170,49 @@ public actor SophonInstaller {
             }
             try verifyCommittedInstall(journal, root: root, game: game, version: version)
             try publishCommittedInstallReceipt(journal, root: root, game: game)
+            if let identity = journal.installCacheIdentity {
+                let paths = journal.operations.filter(\.isGameAsset).map(\.path)
+                let context = root.appendingPathComponent(Self.resumeDirectoryName)
+                    .appendingPathComponent("contexts").appendingPathComponent(SophonResumeCache.hash(identity))
+                if fm.fileExists(atPath: context.path),
+                   let cache = try? SophonResumeCache.open(destination: root, game: game, identity: identity, filePaths: paths) {
+                    try? cache.cleanup(ownedKeys: Set(paths.map(SophonResumeCache.hash)))
+                }
+            }
             completedInstall = SophonInstallResult(version: version)
         }
         if !journal.committed {
             let stagedRoot = work.appendingPathComponent("staged", isDirectory: true)
             let backupRoot = work.appendingPathComponent("backup", isDirectory: true)
+            var directoriesToSync = Set<URL>()
+            let cache: SophonResumeCache?
+            if let identity = journal.installCacheIdentity {
+                guard journal.installMode == "install", try SophonResumeCache.isOwned(at: root, game: game),
+                      journal.operations.allSatisfy({ !$0.hadExisting && $0.deletion != true }) else {
+                    throw SophonProtocolError.corrupt("安装事务与游戏目录不匹配")
+                }
+                cache = try SophonResumeCache.open(destination: root, game: game, identity: identity,
+                                                   filePaths: journal.operations.filter(\.isGameAsset).map(\.path))
+            } else { cache = nil }
             for op in journal.operations.reversed() {
                 let target = try safeURL(root: root, path: op.path)
+                if let cache, op.isGameAsset {
+                    let source = try cache.locations(for: op.path)
+                    guard fm.fileExists(atPath: source.checkpoint.path) else {
+                        throw SophonProtocolError.corrupt("续传缓存数据缺少归属记录")
+                    }
+                    if !fm.fileExists(atPath: source.data.path), fm.fileExists(atPath: target.path) {
+                        let unique = try openResumeFile(target, writing: true)
+                        defer { try? unique.close() }
+                        guard try fileMD5(target, honorCancellation: false) == op.installedMD5 else {
+                            throw SophonProtocolError.corrupt(L10n.text("恢复时发现已修改的文件：%@", op.path))
+                        }
+                        try fm.moveItem(at: target, to: source.data)
+                        directoriesToSync.insert(target.deletingLastPathComponent())
+                        directoriesToSync.insert(source.data.deletingLastPathComponent())
+                    }
+                    continue
+                }
                 let staged = try safeURL(root: stagedRoot, path: op.path)
                 let backup = try safeURL(root: backupRoot, path: op.path)
                 if fm.fileExists(atPath: backup.path) {
@@ -169,7 +221,7 @@ public actor SophonInstaller {
                             throw SophonProtocolError.corrupt("恢复时发现删除路径已被占用：\(op.path)")
                         }
                         guard try fileMD5(target, honorCancellation: false) == op.installedMD5 else {
-                            throw SophonProtocolError.corrupt("恢复时发现已修改的文件：\(op.path)")
+                            throw SophonProtocolError.corrupt(L10n.text("恢复时发现已修改的文件：%@", op.path))
                         }
                         try fm.removeItem(at: target)
                     }
@@ -177,7 +229,7 @@ public actor SophonInstaller {
                     try fm.moveItem(at: backup, to: target)
                 } else if !op.hadExisting && !fm.fileExists(atPath: staged.path) && fm.fileExists(atPath: target.path) {
                     guard try fileMD5(target, honorCancellation: false) == op.installedMD5 else {
-                        throw SophonProtocolError.corrupt("恢复时发现已修改的文件：\(op.path)")
+                        throw SophonProtocolError.corrupt(L10n.text("恢复时发现已修改的文件：%@", op.path))
                     }
                     try fm.removeItem(at: target)
                 } else if op.deletion == true && !fm.fileExists(atPath: target.path) {
@@ -186,6 +238,9 @@ public actor SophonInstaller {
                     throw SophonProtocolError.corrupt("恢复时缺少原始文件备份：\(op.path)")
                 }
             }
+            // Persist returned cache entries before removing the only journal
+            // that can identify their final paths after a disconnection.
+            for directory in directoriesToSync { try synchronizeDirectory(directory) }
             // Remove only directories which the transaction planned to create,
             // and only while empty; unrelated user files are never removed.
             for path in journal.createdDirectories.sorted(by: { $0.count > $1.count }) {
@@ -202,21 +257,18 @@ public actor SophonInstaller {
     }
 
     public func run(game: GameType, destination: URL, mode: SophonInstallMode, holding suppliedLock: SophonDirectoryLock? = nil,
+                    expectedUpdateVersion: String? = nil,
                     progress: @escaping @Sendable (SophonProgress) async -> Void) async throws -> SophonInstallResult {
         if case .install = mode {} else {
             return try await runIncrementalUpdate(game: game, destination: destination, mode: mode,
-                                                  holding: suppliedLock, progress: progress)
+                                                  holding: suppliedLock, expectedVersion: expectedUpdateVersion, progress: progress)
         }
-        let capabilities = game.definition.contentCapabilities
-        switch mode {
-        case .install:
-            guard capabilities.sophonInstall else { throw SophonProtocolError.unsupported("此游戏暂不支持 Sophon 安装") }
-        case .update, .updateConfirmedMainland:
-            guard capabilities.sophonUpdate else { throw SophonProtocolError.unsupported("此游戏暂不支持 Sophon 更新") }
+        guard game.definition.contentCapabilities.sophonInstall else {
+            throw SophonProtocolError.unsupported("此游戏暂不支持 Sophon 安装")
         }
         let root = try canonicalDestination(destination)
         try validateRoot(root)
-        if case .install = mode, !fm.fileExists(atPath: root.path) {
+        if !fm.fileExists(atPath: root.path) {
             guard suppliedLock == nil else {
                 throw SophonProtocolError.corrupt("游戏目录已变化，无法使用已有下载锁")
             }
@@ -227,228 +279,179 @@ public actor SophonInstaller {
         guard !hasPendingTransaction(destination: root) else {
             throw SophonProtocolError.corrupt("发现未完成的安装事务，必须先恢复")
         }
-        if case .install = mode, let completed = try readCommittedInstallReceipt(root: root, game: game) {
-            return completed
-        }
-        switch mode {
-        case .install:
-            if fm.fileExists(atPath: root.path) {
-                let contents = try fm.contentsOfDirectory(atPath: root.path)
-                if !contents.isEmpty {
-                    guard contents == [Self.resumeDirectoryName], try SophonResumeCache.isOwned(at: root, game: game) else {
-                        throw SophonProtocolError.unsupported("安装目录必须为空")
-                    }
-                }
-            } else { try fm.createDirectory(at: root, withIntermediateDirectories: true) }
-        case .update, .updateConfirmedMainland:
-            let confirmed: Bool
-            if case .updateConfirmedMainland = mode { confirmed = true } else { confirmed = false }
-            try verifyMainlandInstallation(game: game, root: root, confirmedMainland: confirmed)
+        if let completed = try readCommittedInstallReceipt(root: root, game: game) { return completed }
+        let contents = try fm.contentsOfDirectory(atPath: root.path)
+        if !contents.isEmpty {
+            guard contents == [Self.resumeDirectoryName], try SophonResumeCache.isOwned(at: root, game: game) else {
+                throw SophonProtocolError.unsupported("安装目录必须为空")
+            }
         }
         await progress(.init(fractionCompleted: nil, message: "正在获取官方游戏清单", bytesCompleted: 0, bytesTotal: nil))
-        let audioLanguages: Set<String>
-        switch mode {
-        case .install: audioLanguages = ["zh-cn"]
-        case .update, .updateConfirmedMainland: audioLanguages = try installedAudioLanguages(game: game, root: root)
-        }
-        let build = try await metadata.fetchBuild(for: game, audioLanguages: audioLanguages)
-        let (files, byPath) = try await loadFiles(build: build, root: root)
-        var deletedFiles: [SophonDeletedFile] = []
-        var sourceVersion = ""
-        switch mode {
-        case .install: break
-        case .update, .updateConfirmedMainland:
-            sourceVersion = try installedVersion(at: root)
-            await progress(.init(fractionCompleted: nil, message: "正在检查旧版本资源", bytesCompleted: 0, bytesTotal: nil))
-            deletedFiles = try await metadata.fetchDeletions(for: build, from: sourceVersion)
-        }
-        let work = root.appendingPathComponent(transactionName, isDirectory: true)
-        let stagedRoot = work.appendingPathComponent("staged", isDirectory: true)
-        let backupRoot = work.appendingPathComponent("backup", isDirectory: true)
-        try fm.createDirectory(at: stagedRoot, withIntermediateDirectories: true)
-        let operationMode: String
-        if case .install = mode { operationMode = "install" } else { operationMode = "update" }
-        var journal = Journal(version: 1, game: game, destination: root.path, committed: false,
-                              operations: [], createdDirectories: [], installMode: operationMode, targetVersion: build.version)
-        do { try saveJournal(journal, work: work) }
-        catch { try? fm.removeItem(at: work); throw error }
-        do {
-        await progress(.init(fractionCompleted: nil, message: "正在检查已有游戏文件", bytesCompleted: 0, bytesTotal: nil))
-        var needs: [(SophonFile, SophonCategory)] = []
-        var originalHashes: [String: String] = [:]
-        for (file, category) in files {
-            try Task.checkCancellation()
-            let target = try safeURL(root: root, path: file.path)
-            if fm.fileExists(atPath: target.path) {
-                let hash = try fileMD5(target)
-                if hash == file.md5.lowercased() { continue }
-                originalHashes[file.path] = hash
-            }
-            needs.append((file, category))
-        }
-        var obsolete: [SophonDeletedFile] = []
-        var obsoleteByPath: [String: SophonDeletedFile] = [:]
-        for file in deletedFiles {
-            let key = file.path.lowercased()
-            guard key != "config.ini", key != ".miplay-sophon-install.json", isMD5(file.md5) else {
-                throw SophonProtocolError.corrupt("差分清单包含无效的删除目标")
-            }
-            let target = try safeURL(root: root, path: file.path)
-            if byPath[key] != nil { continue }
-            if let previous = obsoleteByPath[key] {
-                guard previous == file else { throw SophonProtocolError.corrupt("差分清单包含冲突的删除目标") }
-                continue
-            }
-            obsoleteByPath[key] = file
-            guard fm.fileExists(atPath: target.path) else { continue }
-            let attributes = try fm.attributesOfItem(atPath: target.path)
-            guard (attributes[.size] as? NSNumber)?.uint64Value == file.size,
-                  try fileMD5(target) == file.md5.lowercased() else {
-                throw SophonProtocolError.corrupt("待删除的旧游戏文件已改变：\(file.path)")
-            }
-            obsolete.append(file)
-        }
-        let contextIdentity = try resumeContextIdentity(game: game, mode: operationMode, sourceVersion: sourceVersion, build: build)
-        let cache = try SophonResumeCache.open(destination: root, game: game, identity: contextIdentity,
+        let build = try await metadata.fetchBuild(for: game, audioLanguages: ["zh-cn"])
+        let (files, _) = try await loadFiles(build: build, root: root, emptyInstallRoot: true)
+        let identity = try resumeContextIdentity(game: game, mode: "install", sourceVersion: "", build: build)
+        let cache = try SophonResumeCache.open(destination: root, game: game, identity: identity,
                                                filePaths: files.map { $0.0.path })
-        var fullNeeds = needs
-        var patchObjects: [SophonPatchObject] = []
-        var patchBytes: UInt64 = 0
-        if operationMode == "update", build.diffTags.contains(sourceVersion) {
-            let patches = try await stageAvailablePatches(needs: needs, build: build, sourceVersion: sourceVersion,
-                                                           cache: cache, root: root, work: work, stagedRoot: stagedRoot,
-                                                           progress: progress)
-            patchObjects = patches.objects
-            patchBytes = patches.completedBytes
-            fullNeeds.removeAll { patches.staged.contains($0.0.path.lowercased()) }
-        }
         var total: Int64 = 0
-        for (file, _) in fullNeeds { for chunk in file.chunks {
-            guard chunk.compressedSize <= UInt64(Int64.max), total <= Int64.max - Int64(chunk.compressedSize) else { throw SophonProtocolError.corrupt("资源大小溢出") }
-            total += Int64(chunk.compressedSize)
-        }}
-        let ownedCacheKeys = try await cacheDownloads(fullNeeds, cache: cache, stagedRoot: stagedRoot, total: total,
-                                                      message: !patchObjects.isEmpty ? "正在下载完整资源（阶段进度）" : "正在下载游戏资源", progress: progress)
-        guard patchBytes <= UInt64(Int64.max - total) else { throw SophonProtocolError.corrupt("资源大小溢出") }
-        let completedTotal = total + Int64(patchBytes)
-        let originalConfig: Data?
-        switch mode {
-        case .install: originalConfig = nil
-        case .update, .updateConfirmedMainland:
-            originalConfig = try Data(contentsOf: safeURL(root: root, path: "config.ini"))
-        }
-        let config = try updatedConfig(mode: mode, version: build.version,
-                                       sourceVersion: sourceVersion, existing: originalConfig)
-        let configStaged = try safeURL(root: stagedRoot, path: "config.ini")
-        try config.write(to: configStaged, options: .atomic)
-        var pending = needs.map { ($0.0.path, $0.0.md5.lowercased()) } + [("config.ini", SophonMetadataClient.md5(config))]
-        if case .install = mode {
-            let marker = try JSONEncoder().encode(InstallIdentity(game: game, region: "cn"))
-            let markerPath = ".miplay-sophon-install.json"
-            try marker.write(to: safeURL(root: stagedRoot, path: markerPath), options: .atomic)
-            pending.append((markerPath, SophonMetadataClient.md5(marker)))
-        }
-        for (path, md5) in pending {
-            let target = try safeURL(root: root, path: path)
-            let original: String?
-            if path == "config.ini" { original = originalConfig.map(SophonMetadataClient.md5) }
-            else { original = originalHashes[path] }
-            // A file which appeared during the download is user-owned until
-            // proven otherwise; never promote it to an overwrite target.
-            guard fm.fileExists(atPath: target.path) == (original != nil) else {
-                throw SophonProtocolError.corrupt("目标文件在下载期间发生变化：\(path)")
-            }
-            journal.operations.append(Operation(path: path, hadExisting: original != nil, installedMD5: md5, deletion: nil, originalMD5: original))
-            let parts = path.split(separator: "/")
-            if parts.count > 1 {
-                for count in 1..<parts.count {
-                    let directory = parts.prefix(count).joined(separator: "/")
-                    let url = try safeURL(root: root, path: directory)
-                    if !fm.fileExists(atPath: url.path), !journal.createdDirectories.contains(directory) {
-                        journal.createdDirectories.append(directory)
-                    }
+        for (file, _) in files {
+            for chunk in file.chunks {
+                guard let bytes = Int64(exactly: chunk.compressedSize), bytes <= Int64.max - total else {
+                    throw SophonProtocolError.corrupt("资源大小溢出")
                 }
+                total += bytes
             }
         }
-        // Config must be last, so place transactional deletions immediately before it.
-        let configIndex = journal.operations.firstIndex(where: { $0.path == "config.ini" }) ?? journal.operations.count
-        journal.operations.insert(contentsOf: obsolete.map {
-            Operation(path: $0.path, hadExisting: true, installedMD5: "", deletion: true, originalMD5: $0.md5.lowercased())
-        }, at: configIndex)
-        try saveJournal(journal, work: work)
-        await progress(.init(fractionCompleted: 0, message: ScheduledTask.sophonCommitPhaseDescription,
-                             bytesCompleted: 0, bytesTotal: nil))
-        // Cancellation requested before this boundary must still roll back the
-        // staged transaction. After it, the commit must run to completion.
-        try Task.checkCancellation()
-        // Commit intentionally has no cancellation point: cancellation between a
-        // backup move and replacement would otherwise leave a partially updated game.
-        do {
-            var reportedPercent = 0
-            for (index, op) in journal.operations.enumerated() {
-                let target = try safeURL(root: root, path: op.path)
-                let staged = try safeURL(root: stagedRoot, path: op.path)
-                let backup = try safeURL(root: backupRoot, path: op.path)
-                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if op.deletion != true {
-                    guard try fileMD5(staged, honorCancellation: false, noFollow: true) == op.installedMD5 else {
-                        throw SophonProtocolError.corrupt("暂存文件在提交前发生变化：\(op.path)")
-                    }
+
+        var recheckPaths = Set<String>()
+        let work = root.appendingPathComponent(transactionName, isDirectory: true)
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await installFiles(files, game: game, root: root, work: work, version: build.version,
+                                              cache: cache, identity: identity, total: total,
+                                              recheckPaths: recheckPaths, progress: progress)
+            } catch {
+                do { try recover(destination: root, game: game, holding: directoryLock) }
+                catch { throw SophonProtocolError.corrupt(L10n.text("下载失败且恢复未完成：%@", error.localizedDescription)) }
+                guard let repair = error as? CacheRepairNeeded else { throw error }
+                if let repeated = repair.paths.intersection(recheckPaths).sorted().first {
+                    throw SophonProtocolError.corrupt(L10n.text("游戏文件校验失败：%@", repeated))
                 }
-                if op.hadExisting {
-                    if let original = op.originalMD5, try fileMD5(target, honorCancellation: false, noFollow: true) != original {
-                        throw SophonProtocolError.corrupt("原游戏文件在提交前发生变化：\(op.path)")
-                    }
-                    try fm.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try fm.moveItem(at: target, to: backup)
-                } else if fm.fileExists(atPath: target.path) {
-                    throw SophonProtocolError.corrupt("目标路径在下载期间被占用：\(op.path)")
-                }
-                if op.deletion != true { try fm.moveItem(at: staged, to: target) }
-                // Keep 100% for the final result: journal publication and
-                // cache cleanup still follow the last file replacement.
-                let percent = min(99, (index + 1) * 99 / journal.operations.count)
-                if percent > reportedPercent {
-                    reportedPercent = percent
-                    await progress(.init(fractionCompleted: Double(percent) / 100,
-                                         message: ScheduledTask.sophonCommitPhaseDescription,
-                                         bytesCompleted: 0, bytesTotal: nil))
-                }
+                recheckPaths.formUnion(repair.paths)
+                await progress(.init(fractionCompleted: nil, message: "正在检查已有游戏文件", bytesCompleted: 0, bytesTotal: nil))
             }
-            journal.committed = true
-            try saveJournal(journal, work: work)
-            if case .install = mode { try publishCommittedInstallReceipt(journal, root: root, game: game) }
-            try fm.removeItem(at: work)
-            if !patchObjects.isEmpty, let patchCache = try? openPatchCache(cache) {
-                _ = try? await patchCache.cleanup(objects: patchObjects)
-            }
-            try? cache.cleanup(ownedKeys: ownedCacheKeys)
-        } catch {
-            do { try recover(destination: root, game: game, holding: directoryLock) }
-            catch { throw SophonProtocolError.corrupt("安装提交失败且自动恢复未完成：\(error.localizedDescription)") }
-            throw error
-        }
-        // The scheduler still needs to persist the installed version and task
-        // result. Keep cancellation disabled until that work is complete.
-        await progress(.init(fractionCompleted: 0.99, message: ScheduledTask.sophonCommitPhaseDescription,
-                             bytesCompleted: completedTotal, bytesTotal: completedTotal))
-        return SophonInstallResult(version: build.version)
-        } catch {
-            do { try recover(destination: root, game: game, holding: directoryLock) }
-            catch { throw SophonProtocolError.corrupt("下载失败且恢复未完成：\(error.localizedDescription)") }
-            throw error
         }
     }
 
-    /// Download a future release into the verified resume cache only. This is
-    /// intentionally not a transaction: the live installation, its config and
-    /// its current-version registration stay untouched until a later update.
+    private func installFiles(_ files: [(SophonFile, SophonCategory)], game: GameType, root: URL, work: URL,
+                              version: String, cache: SophonResumeCache, identity: String, total: Int64,
+                              recheckPaths: Set<String>,
+                              progress: @escaping @Sendable (SophonProgress) async -> Void) async throws -> SophonInstallResult {
+        let stagedRoot = work.appendingPathComponent("staged", isDirectory: true)
+        try fm.createDirectory(at: stagedRoot, withIntermediateDirectories: true)
+        var journal = Journal(version: 1, game: game, destination: root.path, committed: false,
+                              operations: [], createdDirectories: [], installMode: "install", targetVersion: version)
+        do { try saveJournal(journal, work: work) }
+        catch { try? fm.removeItem(at: work); throw error }
+
+        let ownedKeys = try await cacheDownloads(files, cache: cache, stagedRoot: nil, total: total,
+                                                 message: "正在下载游戏资源", verifyAtInstallCommit: true,
+                                                 recheckPaths: recheckPaths, progress: progress)
+        let config = try updatedConfig(mode: .install, version: version, sourceVersion: "", existing: nil)
+        try config.write(to: safeURL(root: stagedRoot, path: "config.ini"), options: .atomic)
+        let marker = try JSONEncoder().encode(InstallIdentity(game: game, region: "cn"))
+        let markerPath = ".miplay-sophon-install.json"
+        try marker.write(to: safeURL(root: stagedRoot, path: markerPath), options: .atomic)
+        var pending = files.map { ($0.0.path, $0.0.md5.lowercased()) }
+        pending.append(("config.ini", SophonMetadataClient.md5(config)))
+        pending.append((markerPath, SophonMetadataClient.md5(marker)))
+        var directories = Set<String>()
+        for (path, md5) in pending {
+            let target = try safeURL(root: root, path: path)
+            guard !fm.fileExists(atPath: target.path) else {
+                throw SophonProtocolError.corrupt(L10n.text("目标文件在下载期间发生变化：%@", path))
+            }
+            journal.operations.append(Operation(path: path, hadExisting: false, installedMD5: md5,
+                                                deletion: nil, originalMD5: nil))
+            let parts = path.split(separator: "/")
+            for count in 1..<parts.count {
+                let directory = parts.prefix(count).joined(separator: "/")
+                if directories.insert(directory).inserted,
+                   !fm.fileExists(atPath: try safeURL(root: root, path: directory).path) {
+                    journal.createdDirectories.append(directory)
+                }
+            }
+        }
+        journal.installCacheIdentity = identity
+        try saveJournal(journal, work: work)
+        try synchronizeDirectory(work)
+        try synchronizeDirectory(root)
+        await progress(.init(fractionCompleted: 0, message: ScheduledTask.sophonCommitPhaseDescription,
+                             bytesCompleted: 0, bytesTotal: nil))
+        try Task.checkCancellation()
+
+        // Once files start moving, either finish or roll the journal back. An
+        // old compact marker (even on a full-sized sparse file) proves no bytes.
+        let manifests = Dictionary(uniqueKeysWithValues: files.map { ($0.0.path, $0.0) })
+        var reportedPercent = 0
+        var damaged = Set<String>()
+        var directoriesToSync = Set([root, stagedRoot, cache.context.appendingPathComponent("files", isDirectory: true)])
+        for (index, op) in journal.operations.enumerated() {
+            let target = try safeURL(root: root, path: op.path)
+            let staged: URL
+            if let file = manifests[op.path] {
+                let location = try cache.locations(for: file.path)
+                _ = try cache.checkpoint(at: location.checkpoint, key: location.key,
+                                         count: file.chunks.count, dataExists: true)
+                staged = location.data
+                let unique = try openResumeFile(staged, writing: true)
+                try unique.close()
+            } else {
+                staged = try safeURL(root: stagedRoot, path: op.path)
+            }
+            if try fileMD5(staged, honorCancellation: false, noFollow: true) != op.installedMD5 {
+                guard op.isGameAsset else {
+                    throw SophonProtocolError.corrupt("暂存文件在提交前发生变化：\(op.path)")
+                }
+                damaged.insert(op.path)
+            }
+            // Discover the rest of the damage in this pass. No further paths
+            // are promoted until rollback and selective chunk repair finish.
+            guard damaged.isEmpty else { continue }
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard !fm.fileExists(atPath: target.path) else {
+                throw SophonProtocolError.corrupt(L10n.text("目标路径在下载期间被占用：%@", op.path))
+            }
+            try fm.moveItem(at: staged, to: target)
+            directoriesToSync.insert(target.deletingLastPathComponent())
+            let percent = min(99, (index + 1) * 99 / journal.operations.count)
+            if percent > reportedPercent {
+                reportedPercent = percent
+                await progress(.init(fractionCompleted: Double(percent) / 100,
+                                     message: ScheduledTask.sophonCommitPhaseDescription, bytesCompleted: 0, bytesTotal: nil))
+            }
+        }
+        guard damaged.isEmpty else { throw CacheRepairNeeded(paths: damaged) }
+        for path in journal.createdDirectories {
+            directoriesToSync.insert(try safeURL(root: root, path: path))
+        }
+        for directory in directoriesToSync { try synchronizeDirectory(directory) }
+        journal.committed = true
+        try saveJournal(journal, work: work)
+        try synchronizeDirectory(work)
+        try publishCommittedInstallReceipt(journal, root: root, game: game)
+        try? cache.cleanup(ownedKeys: ownedKeys)
+        try fm.removeItem(at: work)
+        await progress(.init(fractionCompleted: 0.99, message: ScheduledTask.sophonCommitPhaseDescription,
+                             bytesCompleted: total, bytesTotal: total))
+        return SophonInstallResult(version: version)
+    }
+
+    /// Caches only official pre-release differential archives in the release cache.
     public func preDownload(game: GameType, destination: URL, confirmedMainland: Bool = false,
                             expectedVersion: String, holding suppliedLock: SophonDirectoryLock? = nil,
                             progress: @escaping @Sendable (SophonProgress) async -> Void) async throws -> SophonInstallResult {
         guard game.definition.contentCapabilities.sophonPredownload else {
             throw SophonProtocolError.unsupported("此游戏暂不支持 Sophon 预下载")
         }
+        return try await cacheUpdateResources(game: game, destination: destination, confirmedMainland: confirmedMainland,
+                                              preDownloadVersion: expectedVersion, holding: suppliedLock, progress: progress)
+    }
+
+    /// Downloads the released build without opening an install journal or replacing live game files.
+    public func downloadUpdate(game: GameType, destination: URL, confirmedMainland: Bool = false,
+                               holding suppliedLock: SophonDirectoryLock? = nil,
+                               progress: @escaping @Sendable (SophonProgress) async -> Void) async throws -> SophonInstallResult {
+        guard game.definition.contentCapabilities.sophonUpdate else {
+            throw SophonProtocolError.unsupported("此游戏暂不支持 Sophon 更新")
+        }
+        return try await cacheUpdateResources(game: game, destination: destination, confirmedMainland: confirmedMainland,
+                                              preDownloadVersion: nil, holding: suppliedLock, progress: progress)
+    }
+
+    private func cacheUpdateResources(game: GameType, destination: URL, confirmedMainland: Bool,
+                                      preDownloadVersion: String?, holding suppliedLock: SophonDirectoryLock?,
+                                      progress: @escaping @Sendable (SophonProgress) async -> Void) async throws -> SophonInstallResult {
         let root = try canonicalDestination(destination)
         try validateRoot(root)
         let directoryLock = try operationLock(at: root, holding: suppliedLock)
@@ -459,18 +462,25 @@ public actor SophonInstaller {
         try verifyMainlandInstallation(game: game, root: root, confirmedMainland: confirmedMainland)
         let sourceVersion = try installedVersion(at: root)
         let audio = try installedAudioLanguages(game: game, root: root)
-        await progress(.init(fractionCompleted: nil, message: "正在获取预下载清单", bytesCompleted: 0, bytesTotal: nil))
-        guard let build = try await metadata.fetchPreDownloadBuild(for: game, audioLanguages: audio) else {
-            throw SophonProtocolError.unsupported("当前没有可用的预下载版本")
+        await progress(.init(fractionCompleted: nil, message: preDownloadVersion != nil ? "正在获取预下载清单" : "正在获取官方游戏清单",
+                             bytesCompleted: 0, bytesTotal: nil))
+        if let preDownloadVersion {
+            guard let upcoming = try await metadata.fetchPreDownloadBuild(for: game, audioLanguages: audio) else {
+                throw SophonProtocolError.unsupported("当前没有可用的预下载版本")
+            }
+            guard upcoming.version == preDownloadVersion,
+                  try SophonMetadataClient.compareVersions(upcoming.version, sourceVersion) == .orderedDescending else {
+                throw SophonProtocolError.unsupported("预下载版本已变化或已安装，请重新检查")
+            }
+            return try await cachePredownloadArchives(build: upcoming, sourceVersion: sourceVersion, root: root, progress: progress)
         }
-        guard build.version == expectedVersion,
-              try SophonMetadataClient.compareVersions(build.version, sourceVersion) == .orderedDescending else {
-            throw SophonProtocolError.unsupported("预下载版本已变化或已安装，请重新检查")
+        let build = try await metadata.fetchBuild(for: game, audioLanguages: audio)
+        guard try SophonMetadataClient.compareVersions(build.version, sourceVersion) != .orderedAscending else {
+            throw SophonProtocolError.unsupported("官方更新版本已变化，请重新检查更新")
         }
         let (files, _) = try await loadFiles(build: build, root: root)
-        await progress(.init(fractionCompleted: nil, message: "正在检查已有游戏文件（0/\(files.count)）", bytesCompleted: 0, bytesTotal: nil))
+        await progress(.init(fractionCompleted: nil, message: L10n.text("正在检查已有游戏文件（%@/%@）", "0", String(files.count)), bytesCompleted: 0, bytesTotal: nil))
         var needs: [(SophonFile, SophonCategory)] = []
-        var total: Int64 = 0
         var lastScanProgress = Date.distantPast
         for (index, entry) in files.enumerated() {
             let (file, category) = entry
@@ -482,7 +492,7 @@ public actor SophonInstaller {
                     let attributes = try fm.attributesOfItem(atPath: target.path)
                     guard attributes[.type] as? FileAttributeType == .typeRegular,
                           let size = (attributes[.size] as? NSNumber)?.uint64Value else {
-                        throw SophonProtocolError.unsupported("目标不是普通文件：\(file.path)")
+                        throw SophonProtocolError.unsupported(L10n.text("目标不是普通文件：%@", file.path))
                     }
                     // A different size can never match the official file;
                     // avoid reading many gigabytes that must be replaced.
@@ -498,21 +508,15 @@ public actor SophonInstaller {
             }
             if !matches {
                 needs.append((file, category))
-                for chunk in file.chunks {
-                    guard chunk.compressedSize <= UInt64(Int64.max), total <= Int64.max - Int64(chunk.compressedSize) else {
-                        throw SophonProtocolError.corrupt("资源大小溢出")
-                    }
-                    total += Int64(chunk.compressedSize)
-                }
             }
             let completed = index + 1
             if completed == files.count || Date().timeIntervalSince(lastScanProgress) >= 0.5 {
                 lastScanProgress = Date()
-                await progress(.init(fractionCompleted: nil, message: "正在检查已有游戏文件（\(completed)/\(files.count)）", bytesCompleted: 0, bytesTotal: nil))
+                await progress(.init(fractionCompleted: nil, message: L10n.text("正在检查已有游戏文件（%@/%@）", String(completed), String(files.count)), bytesCompleted: 0, bytesTotal: nil))
             }
         }
         guard !needs.isEmpty else {
-            await progress(.init(fractionCompleted: 1, message: "预下载资源已就绪", bytesCompleted: 0, bytesTotal: 0))
+            await progress(.init(fractionCompleted: 1, message: "更新资源已就绪", bytesCompleted: 0, bytesTotal: 0))
             return SophonInstallResult(version: build.version)
         }
         let identity = try resumeContextIdentity(game: game, mode: "update", sourceVersion: sourceVersion, build: build)
@@ -521,73 +525,123 @@ public actor SophonInstaller {
         await progress(.init(fractionCompleted: nil, message: "正在检查可用差分资源", bytesCompleted: 0, bytesTotal: nil))
         let groups = try await planPatches(needs: needs, build: build, sourceVersion: sourceVersion, cache: cache, root: root)
         let patchCache = groups.isEmpty ? nil : try openPatchCache(cache)
-        let plannedPaths = Set(groups.values.flatMap { $0.1.map { $0.file.path.lowercased() } })
-        var estimatedRemaining: UInt64 = 0
-        for (file, _) in needs where !plannedPaths.contains(file.path.lowercased()) {
-            let remaining = try cache.estimatedRemainingBytes(for: file)
-            guard estimatedRemaining <= UInt64.max - remaining else { throw SophonProtocolError.corrupt("预下载资源大小溢出") }
-            estimatedRemaining += remaining
+        let plannedPaths = Set(groups.values.flatMap { $0.1.map { $0.path.lowercased() } })
+        let fullNeeds = needs.filter { !plannedPaths.contains($0.0.path.lowercased()) }
+
+        func estimateFullSpace() throws -> UInt64 {
+            var required: UInt64 = 0
+            for (file, _) in fullNeeds {
+                let remaining = try cache.estimatedRemainingBytes(for: file)
+                guard required <= UInt64.max - remaining else { throw SophonProtocolError.corrupt("预下载资源大小溢出") }
+                required += remaining
+            }
+            return required
         }
+
+        var estimatedRemaining = try estimateFullSpace()
         if let patchCache {
             for (_, (object, candidates)) in groups {
-                let ranges = candidates.map { $0.patch.offset..<($0.patch.offset + $0.patch.length) }
+                let ranges = candidates.map { $0.offset..<($0.offset + $0.length) }
                 let remaining = try await patchCache.estimatedRemainingBytes(object, ranges: ranges)
                 guard estimatedRemaining <= UInt64.max - remaining else { throw SophonProtocolError.corrupt("预下载资源大小溢出") }
                 estimatedRemaining += remaining
             }
         }
-        if estimatedRemaining > 0 { try checkPreDownloadSpace(at: root, required: estimatedRemaining) }
-        var prepared = Set<String>()
-        var patchBytes: UInt64 = 0
+        let checkSpace = spaceCheck(root: root, predownload: false)
+        if estimatedRemaining > 0 { try checkSpace(estimatedRemaining) }
+
+        let patchPlan: PatchDownloadPlan?
         if let patchCache {
-            let plan = try await patchDownloadPlan(groups: groups, cache: patchCache)
-            let availableBytes = preDownloadAvailableBytes
-            var patchCompleted: UInt64 = 0
-            for (index, group) in plan.groups.enumerated() {
-                try Task.checkCancellation()
-                let groupSize = group.selectedBytes
-                let completedBefore = patchCompleted
-                let totalBytes = plan.totalBytes
-                let message = "正在预下载差分资源（阶段进度，\(index + 1)/\(plan.groups.count) 组）"
-                await progress(.init(fractionCompleted: totalBytes == 0 ? nil : Double(completedBefore) / Double(totalBytes),
-                                     message: message, bytesCompleted: Int64(completedBefore), bytesTotal: Int64(totalBytes)))
-                let counter = SophonPatchProgressCounter()
-                try await patchCache.download(group.object, ranges: group.ranges, beforeWrite: { required in
-                        let free = try availableBytes(root)
-                        guard free >= Self.preDownloadSpaceReserve,
-                              required <= free - Self.preDownloadSpaceReserve else {
-                            throw SophonProtocolError.unsupported("磁盘可用空间不足，预下载需要额外空间并保留至少 2 GiB；已下载的资源可以稍后继续")
-                        }
-                    }, progress: { completed in
-                        await counter.record(min(completed, groupSize))
-                        let current = completedBefore + min(completed, groupSize)
-                        await progress(.init(fractionCompleted: totalBytes == 0 ? nil : Double(current) / Double(totalBytes),
-                                             message: message, bytesCompleted: Int64(current), bytesTotal: Int64(totalBytes)))
-                    })
-                prepared.formUnion(group.candidates.map { $0.file.path.lowercased() })
-                patchCompleted += await counter.value()
-            }
-            patchBytes = patchCompleted
+            patchPlan = try await patchDownloadPlan(groups: groups, cache: patchCache)
+        } else {
+            patchPlan = nil
         }
-        let fullNeeds = needs.filter { !prepared.contains($0.0.path.lowercased()) }
-        var fullRemaining: UInt64 = 0
-        total = 0
+        var fullBytes: Int64 = 0
         for (file, _) in fullNeeds {
-            let remaining = try cache.estimatedRemainingBytes(for: file)
-            guard fullRemaining <= UInt64.max - remaining else { throw SophonProtocolError.corrupt("预下载资源大小溢出") }
-            fullRemaining += remaining
             for chunk in file.chunks {
-                guard chunk.compressedSize <= UInt64(Int64.max), total <= Int64.max - Int64(chunk.compressedSize) else { throw SophonProtocolError.corrupt("资源大小溢出") }
-                total += Int64(chunk.compressedSize)
+                guard let bytes = Int64(exactly: chunk.compressedSize), fullBytes <= Int64.max - bytes else {
+                    throw SophonProtocolError.corrupt("资源大小溢出")
+                }
+                fullBytes += bytes
             }
         }
-        if fullRemaining > 0 { try checkPreDownloadSpace(at: root, required: fullRemaining) }
-        _ = try await cacheDownloads(fullNeeds, cache: cache, stagedRoot: nil, total: total,
-                                     message: !groups.isEmpty ? "正在预下载完整资源（阶段进度）" : "正在预下载游戏资源", progress: progress)
-        guard patchBytes <= UInt64(Int64.max - total) else { throw SophonProtocolError.corrupt("资源大小溢出") }
-        let completedTotal = total + Int64(patchBytes)
-        await progress(.init(fractionCompleted: 1, message: "预下载缓存已就绪，正式更新时将校验资源", bytesCompleted: completedTotal, bytesTotal: completedTotal))
+        guard let patchBytes = Int64(exactly: patchPlan?.totalBytes ?? 0), patchBytes <= Int64.max - fullBytes else {
+            throw SophonProtocolError.corrupt("资源大小溢出")
+        }
+        let total = patchBytes + fullBytes
+
+        // Patch and full downloads each report their own bytes, including
+        // verified cache hits. Use one plan to measure both kinds of resource.
+        func combinedProgress(after previousBytes: Int64) -> @Sendable (SophonProgress) async -> Void {
+            { update in
+                let completed = previousBytes + update.bytesCompleted
+                await progress(.init(fractionCompleted: total > 0 ? Double(completed) / Double(total) : nil,
+                                     message: update.message, bytesCompleted: completed, bytesTotal: total,
+                                     isTransferring: update.isTransferring))
+            }
+        }
+
+        if let patchCache, let patchPlan {
+            try await transferPatchPlan(patchPlan, cache: patchCache, predownload: false,
+                                        checkSpace: checkSpace, progress: combinedProgress(after: 0))
+        }
+        let fullRemaining = try estimateFullSpace()
+        if fullRemaining > 0 { try checkSpace(fullRemaining) }
+        let fullMessage = groups.isEmpty ? "正在下载游戏资源" : "正在下载完整资源（阶段进度）"
+        _ = try await cacheDownloads(fullNeeds, cache: cache, stagedRoot: nil, total: fullBytes, message: fullMessage,
+                                     spaceCheck: { try checkSpace($0) }, progress: combinedProgress(after: patchBytes))
+        await progress(.init(fractionCompleted: 1, message: "更新资源已就绪",
+                             bytesCompleted: total, bytesTotal: total))
         return SophonInstallResult(version: build.version)
+    }
+
+    private func cachePredownloadArchives(build: SophonBuild, sourceVersion: String, root: URL,
+                                          progress: @escaping @Sendable (SophonProgress) async -> Void) async throws -> SophonInstallResult {
+        // The branch supplies the target manifest digests for the cache identity.
+        // Only metadata for the official compressed patches is needed during play.
+        let categories = try await patchClient.fetch(build: build, from: sourceVersion)
+        var groups: PatchGroups = [:]
+        for category in categories {
+            for patch in category.files {
+                try Task.checkCancellation()
+                guard !Self.isProtectedUpdatePath(patch.path),
+                      patch.originalPath.map({ !Self.isProtectedUpdatePath($0) }) ?? true else { continue }
+                addPatch(patch, category: category, groups: &groups)
+            }
+        }
+        var bytes: UInt64 = 0
+        if !groups.isEmpty {
+            let identity = try resumeContextIdentity(game: build.game, mode: "update", sourceVersion: sourceVersion, build: build)
+            let cache = try SophonResumeCache.open(destination: root, game: build.game, identity: identity, filePaths: nil)
+            let patchCache = try openPatchCache(cache)
+            let plan = try await patchDownloadPlan(groups: groups, cache: patchCache)
+            var remaining: UInt64 = 0
+            for group in plan.groups {
+                let missing = try await patchCache.estimatedRemainingBytes(group.object, ranges: group.ranges)
+                guard remaining <= UInt64.max - missing else { throw SophonProtocolError.corrupt("预下载资源大小溢出") }
+                remaining += missing
+            }
+            let checkSpace = spaceCheck(root: root, predownload: true)
+            if remaining > 0 { try checkSpace(remaining) }
+            try await transferPatchPlan(plan, cache: patchCache, predownload: true, checkSpace: checkSpace, progress: progress)
+            bytes = plan.totalBytes
+        }
+        await progress(.init(fractionCompleted: 1, message: "预下载缓存已就绪，正式更新时将校验资源",
+                             bytesCompleted: Int64(bytes), bytesTotal: Int64(bytes)))
+        return SophonInstallResult(version: build.version)
+    }
+
+    private func spaceCheck(root: URL, predownload: Bool) -> @Sendable (UInt64) throws -> Void {
+        let availableBytes = preDownloadAvailableBytes
+        let error = predownload
+            ? "磁盘可用空间不足，预下载需要额外空间并保留至少 2 GiB；已下载的资源可以稍后继续"
+            : "下载更新的磁盘空间不足，需保留至少 2 GiB；已下载的资源可以稍后继续"
+        return { required in
+            let free = try availableBytes(root)
+            guard free >= Self.preDownloadSpaceReserve, required <= free - Self.preDownloadSpaceReserve else {
+                throw SophonProtocolError.unsupported(error)
+            }
+        }
     }
 
     func installedVersion(at root: URL) throws -> String {
@@ -612,14 +666,17 @@ public actor SophonInstaller {
         return value
     }
 
-    func loadFiles(build: SophonBuild, root: URL) async throws -> ([(SophonFile, SophonCategory)], [String: SophonFile]) {
+    func loadFiles(build: SophonBuild, root: URL, emptyInstallRoot: Bool = false) async throws -> ([(SophonFile, SophonCategory)], [String: SophonFile]) {
         var files: [(SophonFile, SophonCategory)] = []
         var byPath: [String: SophonFile] = [:]
         for category in build.categories {
             try Task.checkCancellation()
             let manifest = try await metadata.downloadManifest(category)
             for file in manifest {
-                _ = try safeURL(root: root, path: file.path)
+                // Fresh installs write only to hashed private cache paths during download.
+                // Resolve and recheck the destination components when planning and promoting.
+                if emptyInstallRoot { _ = try validatedComponents(of: file.path) }
+                else { _ = try safeURL(root: root, path: file.path) }
                 guard file.flags == 0 || file.flags == 64 else { throw SophonProtocolError.unsupported("未知文件类型：\(file.path)") }
                 if file.flags == 64 { continue }
                 try validateFile(file)
@@ -639,15 +696,10 @@ public actor SophonInstaller {
         return (files, byPath)
     }
 
-    private struct PatchCandidate {
-        let file: SophonFile
-        let patch: SophonPatchFile
-    }
-    private typealias PatchGroups = [String: (SophonPatchObject, [PatchCandidate])]
+    private typealias PatchGroups = [String: (SophonPatchObject, [SophonPatchFile])]
 
     private struct PatchDownloadGroup {
         let object: SophonPatchObject
-        let candidates: [PatchCandidate]
         let ranges: [Range<UInt64>]
         let selectedBytes: UInt64
     }
@@ -663,19 +715,54 @@ public actor SophonInstaller {
         var planned: [PatchDownloadGroup] = []
         var total: UInt64 = 0
         for (_, (object, candidates)) in groups.sorted(by: { $0.key < $1.key }) {
-            let ranges = candidates.map { $0.patch.offset..<($0.patch.offset + $0.patch.length) }
+            let ranges = candidates.map { $0.offset..<($0.offset + $0.length) }
             let size = try await cache.selectedBytes(object, ranges: ranges)
             guard size <= UInt64(Int64.max), total <= UInt64(Int64.max) - size else {
                 throw SophonProtocolError.corrupt("差分资源大小溢出")
             }
             total += size
-            planned.append(PatchDownloadGroup(object: object, candidates: candidates, ranges: ranges, selectedBytes: size))
+            planned.append(PatchDownloadGroup(object: object, ranges: ranges, selectedBytes: size))
         }
         return PatchDownloadPlan(groups: planned, totalBytes: total)
     }
 
-    /// Both pre-download and update use the same source and FULL manifest
-    /// validation and the same cache identity. A complete FULL cache wins.
+    private func transferPatchPlan(_ plan: PatchDownloadPlan, cache: SophonPatchCache, predownload: Bool,
+                                   checkSpace: @escaping @Sendable (UInt64) throws -> Void,
+                                   progress: @escaping @Sendable (SophonProgress) async -> Void) async throws {
+        var patchCompleted: UInt64 = 0
+        let totalBytes = plan.totalBytes
+        for (index, group) in plan.groups.enumerated() {
+            try Task.checkCancellation()
+            let completedBefore = patchCompleted
+            let message = predownload
+                ? L10n.text("正在预下载差分资源（阶段进度，%@/%@ 组）", String(index + 1), String(plan.groups.count))
+                : L10n.text("正在下载差分补丁（阶段进度）")
+            await progress(.init(fractionCompleted: totalBytes == 0 ? nil : Double(completedBefore) / Double(totalBytes),
+                                 message: message, bytesCompleted: Int64(completedBefore), bytesTotal: Int64(totalBytes)))
+            try await cache.download(group.object, ranges: group.ranges, beforeWrite: { try checkSpace($0) },
+                                     transferProgress: { completed, isTransferring in
+                let current = completedBefore + min(completed, group.selectedBytes)
+                await progress(.init(fractionCompleted: totalBytes == 0 ? nil : Double(current) / Double(totalBytes),
+                                     message: message, bytesCompleted: Int64(current), bytesTotal: Int64(totalBytes),
+                                     isTransferring: isTransferring))
+            })
+            patchCompleted += group.selectedBytes
+        }
+    }
+
+    private func addPatch(_ patch: SophonPatchFile, category: SophonPatchCategory, groups: inout PatchGroups) {
+        let object = SophonPatchObject(file: patch, category: category)
+        let key = "\(object.prefix.absoluteString)\n\(object.id)\n\(object.size)"
+        groups[key, default: (object, [])].1.append(patch)
+    }
+
+    private nonisolated static func isProtectedUpdatePath(_ path: String) -> Bool {
+        let key = path.lowercased()
+        return key == "config.ini" || key == ".miplay-sophon-install.json"
+    }
+
+    /// Released updates select cached patches against the installed source and
+    /// verified target manifests. A complete FULL cache wins.
     private func planPatches(needs: [(SophonFile, SophonCategory)], build: SophonBuild,
                              sourceVersion: String, cache: SophonResumeCache, root: URL) async throws -> PatchGroups {
         guard build.diffTags.contains(sourceVersion) else { return [:] }
@@ -703,8 +790,7 @@ public actor SophonInstaller {
                   let patch = byCategory[category.id]?[file.path.lowercased()],
                   patch.size == file.size, patch.md5.lowercased() == file.md5.lowercased() else { continue }
             if let original = patch.originalPath {
-                let protected = original.lowercased()
-                guard protected != "config.ini", protected != ".miplay-sophon-install.json" else { continue }
+                guard !Self.isProtectedUpdatePath(original) else { continue }
                 let source = try safeURL(root: root, path: original)
                 guard fm.fileExists(atPath: source.path) else { continue }
                 let attrs = try fm.attributesOfItem(atPath: source.path)
@@ -712,10 +798,7 @@ public actor SophonInstaller {
                 // No need to fetch an object that cannot apply to this source.
                 guard try fileMD5(source) == patch.originalMD5 else { continue }
             } else if patch.originalSize != 0 || patch.originalMD5 != nil { continue }
-            let object = SophonPatchObject(file: patch, category: patchCategory)
-            let key = "\(object.prefix.absoluteString)\n\(object.id)\n\(object.size)"
-            if groups[key] == nil { groups[key] = (object, []) }
-            groups[key]!.1.append(PatchCandidate(file: file, patch: patch))
+            addPatch(patch, category: patchCategory, groups: &groups)
         }
         return groups
     }
@@ -749,65 +832,6 @@ public actor SophonInstaller {
         return SophonPatchCache(root: directory, session: session)
     }
 
-    /// Stage patch results into the same transaction as FULL downloads.
-    private func stageAvailablePatches(needs: [(SophonFile, SophonCategory)], build: SophonBuild,
-                                       sourceVersion: String, cache: SophonResumeCache,
-                                       root: URL, work: URL, stagedRoot: URL,
-                                       progress: @escaping @Sendable (SophonProgress) async -> Void) async throws -> (staged: Set<String>, objects: [SophonPatchObject], completedBytes: UInt64) {
-        let groups = try await planPatches(needs: needs, build: build, sourceVersion: sourceVersion, cache: cache, root: root)
-        guard !groups.isEmpty else { return ([], [], 0) }
-        let patchCache = try openPatchCache(cache)
-        var staged = Set<String>()
-        let plan = try await patchDownloadPlan(groups: groups, cache: patchCache)
-        var patchCompleted: UInt64 = 0
-        for group in plan.groups {
-            try Task.checkCancellation()
-            let groupSize = group.selectedBytes
-            let completedBefore = patchCompleted
-            let totalBytes = plan.totalBytes
-            await progress(.init(fractionCompleted: totalBytes == 0 ? nil : Double(completedBefore) / Double(totalBytes),
-                                 message: "正在下载差分补丁（阶段进度）", bytesCompleted: Int64(completedBefore), bytesTotal: Int64(totalBytes)))
-            let counter = SophonPatchProgressCounter()
-            try await patchCache.download(group.object, ranges: group.ranges, progress: { completed in
-                    await counter.record(min(completed, groupSize))
-                    let current = completedBefore + min(completed, groupSize)
-                    await progress(.init(fractionCompleted: totalBytes == 0 ? nil : Double(current) / Double(totalBytes),
-                                         message: "正在下载差分补丁（阶段进度）", bytesCompleted: Int64(current), bytesTotal: Int64(totalBytes)))
-                })
-            patchCompleted += await counter.value()
-            await progress(.init(fractionCompleted: nil, message: "正在验证并应用差分补丁", bytesCompleted: 0, bytesTotal: nil))
-            var failedRanges: [Range<UInt64>] = []
-            for candidate in group.candidates {
-                try Task.checkCancellation()
-                let range = candidate.patch.offset..<(candidate.patch.offset + candidate.patch.length)
-                let temporary = work.appendingPathComponent(".patch-slice-\(UUID().uuidString)")
-                try createResumeFile(temporary)
-                defer { try? fm.removeItem(at: temporary) }
-                let handle = try openResumeFile(temporary, writing: true)
-                do { try await patchCache.copy(group.object, range: range, to: handle); try handle.close() }
-                catch { try? handle.close(); throw error }
-                let source: URL
-                var emptySource: URL?
-                if let path = candidate.patch.originalPath { source = try safeURL(root: root, path: path) }
-                else {
-                    source = work.appendingPathComponent(".patch-empty-\(UUID().uuidString)")
-                    try createResumeFile(source)
-                    emptySource = source
-                }
-                defer { if let emptySource { try? fm.removeItem(at: emptySource) } }
-                let output = try safeURL(root: stagedRoot, path: candidate.file.path)
-                try fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if try stagePatch(source: source, diff: temporary, output: output, entry: candidate.patch, diffOffset: 0) {
-                    staged.insert(candidate.file.path.lowercased())
-                } else { failedRanges.append(range) }
-            }
-            if !failedRanges.isEmpty { try? await patchCache.invalidate(group.object, ranges: failedRanges) }
-        }
-        return (staged, groups.values.map(\.0), patchCompleted)
-    }
-
-    /// Creates a new transaction-owned file and verifies both inputs and the
-    /// result. A false result means the caller must use the FULL resource.
     internal func stagePatch(source: URL, diff: URL, output: URL, entry: SophonPatchFile,
                              diffOffset: UInt64? = nil) throws -> Bool {
         try Task.checkCancellation()
@@ -883,133 +907,6 @@ public actor SophonInstaller {
         catch { try? outputHandle.close(); throw error }
     }
 
-    /// Fill the same verified cache for pre-download and ordinary updates.
-    /// Only an update supplies a staging root; pre-download never links or
-    /// writes into the live game or its commit transaction.
-    func cacheDownloads(_ needs: [(SophonFile, SophonCategory)], cache: SophonResumeCache,
-                                stagedRoot: URL?, total: Int64, message: String,
-                                spaceCheck: (@Sendable (UInt64) async throws -> Void)? = nil,
-                                progress: @escaping @Sendable (SophonProgress) async -> Void) async throws -> Set<String> {
-        var ownedCacheKeys = Set<String>()
-        var completed: Int64 = 0
-        var lastProgress = Date.distantPast
-        for (file, category) in needs {
-            try Task.checkCancellation()
-            let location = try cache.locations(for: file.path)
-            let dataExists = fm.fileExists(atPath: location.data.path)
-            var checkpoint = try cache.checkpoint(at: location.checkpoint, key: location.key, count: file.chunks.count, dataExists: dataExists)
-            if !dataExists { try createResumeFile(location.data) }
-            ownedCacheKeys.insert(location.key)
-            var pendingChunks: [(Int, SophonChunk)] = []
-            let completedBeforeReuse = completed
-            let reader = try StreamingFileHasher<Insecure.MD5>(path: location.data.path)
-            do {
-                for (index, chunk) in file.chunks.enumerated() {
-                    try Task.checkCancellation()
-                    guard checkpoint.contains(index) else { pendingChunks.append((index, chunk)); continue }
-                    let result = try reader.hash(offset: chunk.offset, length: chunk.uncompressedSize)
-                    if result.bytes == chunk.uncompressedSize,
-                       result.digest == chunk.md5.lowercased() {
-                        completed += Int64(chunk.compressedSize)
-                    } else {
-                        checkpoint.set(index, false)
-                        pendingChunks.append((index, chunk))
-                    }
-                }
-                reader.close()
-            } catch { reader.close(); throw error }
-            if completed > completedBeforeReuse && Date().timeIntervalSince(lastProgress) >= 0.5 {
-                lastProgress = Date()
-                await progress(.init(fractionCompleted: total == 0 ? nil : Double(completed) / Double(total), message: message, bytesCompleted: completed, bytesTotal: total))
-            }
-            let currentSize = (try fm.attributesOfItem(atPath: location.data.path)[.size] as? NSNumber)?.uint64Value
-            if !pendingChunks.isEmpty || currentSize != file.size {
-            let handle = try openResumeFile(location.data, writing: true)
-            do {
-                var next = 0
-                while next < pendingChunks.count {
-                    try Task.checkCancellation()
-                    var batch: [(Int, SophonChunk)] = []
-                    var expectedMemory: UInt64 = 0
-                    while next < pendingChunks.count && batch.count < 4 {
-                        let chunk = pendingChunks[next].1
-                        let memory = chunk.compressedSize + chunk.uncompressedSize
-                        if !batch.isEmpty && expectedMemory + memory > 64 * 1024 * 1024 { break }
-                        batch.append(pendingChunks[next])
-                        expectedMemory += memory
-                        next += 1
-                    }
-                    if stagedRoot == nil {
-                        let required = batch.reduce(UInt64(0)) { $0 + $1.1.uncompressedSize }
-                        try checkPreDownloadSpace(at: cache.root, required: required)
-                    }
-                    if let spaceCheck {
-                        try await spaceCheck(batch.reduce(UInt64(0)) { $0 + $1.1.uncompressedSize })
-                    }
-                    let client = metadata
-                    let results = try await withThrowingTaskGroup(of: (Int, Data).self) { group in
-                        for (position, entry) in batch.enumerated() {
-                            group.addTask { (position, try await Self.downloadChunk(entry.1, category: category, client: client)) }
-                        }
-                        var collected: [(Int, Data)] = []
-                        for try await result in group { collected.append(result) }
-                        return collected.sorted { $0.0 < $1.0 }
-                    }
-                    if stagedRoot == nil {
-                        let required = batch.reduce(UInt64(0)) { $0 + $1.1.uncompressedSize }
-                        try checkPreDownloadSpace(at: cache.root, required: required)
-                    }
-                    if let spaceCheck {
-                        try await spaceCheck(batch.reduce(UInt64(0)) { $0 + $1.1.uncompressedSize })
-                    }
-                    for (position, data) in results {
-                        let (index, chunk) = batch[position]
-                        try autoreleasepool {
-                            try handle.seek(toOffset: chunk.offset)
-                            try handle.write(contentsOf: data)
-                        }
-                        checkpoint.set(index, true)
-                        completed += Int64(chunk.compressedSize)
-                    }
-                    // A checkpoint never claims bytes that were not flushed.
-                    try handle.synchronize()
-                    try cache.save(checkpoint, to: location.checkpoint)
-                    if Date().timeIntervalSince(lastProgress) >= 0.5 {
-                        lastProgress = Date()
-                        await progress(.init(fractionCompleted: total == 0 ? nil : Double(completed) / Double(total), message: message, bytesCompleted: completed, bytesTotal: total))
-                    }
-                }
-                try handle.truncate(atOffset: file.size)
-                try handle.synchronize()
-                try handle.close()
-            } catch { try? handle.close(); throw error }
-            }
-            guard try fileMD5(location.data) == file.md5.lowercased() else { throw SophonProtocolError.corrupt("游戏文件校验失败：\(file.path)") }
-            if let stagedRoot {
-                let staged = try safeURL(root: stagedRoot, path: file.path)
-                try fm.createDirectory(at: staged.deletingLastPathComponent(), withIntermediateDirectories: true)
-                // Refuse to share an inode with an unrelated external file.
-                let unique = try openResumeFile(location.data, writing: true)
-                try unique.close()
-                do { try fm.linkItem(at: location.data, to: staged) }
-                catch {
-                    guard !fm.fileExists(atPath: staged.path) else { throw error }
-                    if let spaceCheck { try await spaceCheck(file.size) }
-                    try fm.copyItem(at: location.data, to: staged)
-                }
-            }
-        }
-        return ownedCacheKeys
-    }
-
-    private func checkPreDownloadSpace(at root: URL, required: UInt64) throws {
-        let free = try preDownloadAvailableBytes(root)
-        guard free >= Self.preDownloadSpaceReserve,
-              required <= free - Self.preDownloadSpaceReserve else {
-            throw SophonProtocolError.unsupported("磁盘可用空间不足，预下载需要额外空间并保留至少 2 GiB；已下载的资源可以稍后继续")
-        }
-    }
-
     /// Resolve OS-level aliases such as /var before checking files below the
     /// authorized game root. Foundation standardization maps /private/var
     /// back to /var, so use realpath to obtain the physical ancestor.
@@ -1045,7 +942,7 @@ public actor SophonInstaller {
         }
     }
 
-    func safeURL(root: URL, path: String) throws -> URL {
+    private func validatedComponents(of path: String) throws -> [Substring] {
         guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\\"), !path.contains("\0") else {
             throw SophonProtocolError.corrupt("清单包含非法文件路径")
         }
@@ -1055,18 +952,22 @@ public actor SophonInstaller {
               components.first?.lowercased() != Self.resumeDirectoryName.lowercased() else {
             throw SophonProtocolError.corrupt("清单包含不安全的文件路径")
         }
+        return components
+    }
+
+    func safeURL(root: URL, path: String) throws -> URL {
         var result = root
-        for part in components {
+        for part in try validatedComponents(of: path) {
             result.appendPathComponent(String(part))
             if let attrs = try? fm.attributesOfItem(atPath: result.path),
                let type = attrs[.type] as? FileAttributeType, type == .typeSymbolicLink {
-                throw SophonProtocolError.unsupported("游戏路径包含符号链接：\(path)")
+                throw SophonProtocolError.unsupported(L10n.text("游戏路径包含符号链接：%@", path))
             }
         }
         return result
     }
 
-    private func validateFile(_ file: SophonFile) throws {
+    func validateFile(_ file: SophonFile) throws {
         guard isMD5(file.md5), file.size <= UInt64(Int64.max) else { throw SophonProtocolError.corrupt("清单包含无效的文件校验信息") }
         var end: UInt64 = 0
         for chunk in file.chunks.sorted(by: { $0.offset < $1.offset }) {
@@ -1080,31 +981,6 @@ public actor SophonInstaller {
             end += chunk.uncompressedSize
         }
         guard end == file.size else { throw SophonProtocolError.corrupt("文件分块长度不一致：\(file.path)") }
-    }
-
-    nonisolated private static func downloadChunk(_ chunk: SophonChunk, category: SophonCategory,
-                                                  client: SophonMetadataClient) async throws -> Data {
-        let urlString = category.chunkPrefix.appendingPathComponent(chunk.name).absoluteString + category.chunkSuffix
-        guard let url = URL(string: urlString) else { throw SophonProtocolError.corrupt("无效的分块地址") }
-        var lastError: Error = SophonProtocolError.invalidResponse("分块下载失败")
-        for attempt in 0..<3 {
-            do {
-                try Task.checkCancellation()
-                let compressed = try await client.download(url)
-                guard UInt64(compressed.count) == chunk.compressedSize else { throw SophonProtocolError.corrupt("下载分块长度不符") }
-                return try autoreleasepool {
-                    let data = try SophonZstd.decompress(compressed, expectedSize: Int(chunk.uncompressedSize))
-                    guard SophonMetadataClient.md5(data) == chunk.md5.lowercased() else { throw SophonProtocolError.corrupt("下载分块校验失败") }
-                    return data
-                }
-            } catch is CancellationError { throw CancellationError() }
-            catch {
-                try Task.checkCancellation()
-                lastError = error
-                if attempt < 2 { try await Task.sleep(for: .seconds(1 << attempt)) }
-            }
-        }
-        throw lastError
     }
 
     private func isMD5(_ value: String) -> Bool {
@@ -1146,12 +1022,21 @@ public actor SophonInstaller {
         try handle.synchronize()
     }
 
+    private func installReceiptPayload(at record: URL) throws -> URL {
+        let attributes = try fm.attributesOfItem(atPath: record.path)
+        guard attributes[.type] as? FileAttributeType == .typeDirectory else { return record }
+        guard try fm.contentsOfDirectory(atPath: record.path) == ["receipt.json"] else {
+            throw SophonProtocolError.corrupt("已提交安装凭据目录无效")
+        }
+        return record.appendingPathComponent("receipt.json")
+    }
+
     private func readInstallReceiptBytes(root: URL, game: GameType) throws -> Data? {
         guard try SophonResumeCache.isOwned(at: root, game: game) else { return nil }
         let url = root.appendingPathComponent(Self.resumeDirectoryName, isDirectory: true)
             .appendingPathComponent(installReceiptName)
         guard (try? fm.attributesOfItem(atPath: url.path)) != nil else { return nil }
-        let handle = try openResumeFile(url, writing: false)
+        let handle = try openResumeFile(installReceiptPayload(at: url), writing: false)
         defer { try? handle.close() }
         let size = try handle.seekToEnd()
         guard size > 0, size <= 64 * 1024 * 1024 else { throw SophonProtocolError.corrupt("已提交安装凭据大小无效") }
@@ -1179,22 +1064,39 @@ public actor SophonInstaller {
                 throw SophonProtocolError.corrupt("已有不同的安装凭据，已保留供恢复")
             }
         } else {
-            let temporary = cacheRoot.appendingPathComponent(".install-receipt-\(UUID().uuidString).tmp")
-            let descriptor = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-            guard descriptor >= 0 else { throw SophonProtocolError.corrupt("无法安全创建安装凭据") }
-            defer { _ = Darwin.unlink(temporary.path) }
-            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            do {
-                try handle.write(contentsOf: data)
-                try handle.synchronize()
-                try handle.close()
-            } catch { try? handle.close(); throw error }
-            guard Darwin.link(temporary.path, receipt.path) == 0 else {
-                throw SophonProtocolError.corrupt("安装凭据已存在或无法安全提交")
-            }
+            try publishReceiptData(data, at: receipt)
             try synchronizeDirectory(cacheRoot)
         }
         receiptAuthorization = ReceiptAuthorization(destination: root.path, game: game, digest: digest)
+    }
+
+    /// The install directory lock serializes publication. A nonempty directory
+    /// can be renamed into place on exFAT, which supports neither hard links
+    /// nor RENAME_EXCL. Until the rename the journal remains authoritative.
+    private func publishReceiptData(_ data: Data, at receipt: URL) throws {
+        let staging = receipt.deletingLastPathComponent().appendingPathComponent(".receipt-\(UUID().uuidString)")
+        guard Darwin.mkdir(staging.path, mode_t(0o700)) == 0 else { throw posixError(at: staging) }
+        let payload = staging.appendingPathComponent("receipt.json")
+        defer { _ = Darwin.unlink(payload.path); _ = Darwin.rmdir(staging.path) }
+        let descriptor = Darwin.open(payload.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard descriptor >= 0 else { throw posixError(at: payload) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            try handle.close()
+        } catch { try? handle.close(); throw error }
+        if Darwin.renamex_np(payload.path, receipt.path, UInt32(RENAME_EXCL)) == 0 { return }
+        guard errno == ENOTSUP || errno == ENOSYS || errno == EINVAL else { throw posixError(at: receipt) }
+        var existing = stat()
+        guard lstat(receipt.path, &existing) != 0 else { throw POSIXError(.EEXIST) }
+        guard errno == ENOENT else { throw posixError(at: receipt) }
+        try synchronizeDirectory(staging)
+        guard Darwin.rename(staging.path, receipt.path) == 0 else { throw posixError(at: receipt) }
+    }
+
+    private func posixError(at url: URL) -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
     }
 
     private func readCommittedInstallReceipt(root: URL, game: GameType) throws -> SophonInstallResult? {
@@ -1224,9 +1126,10 @@ public actor SophonInstaller {
         }
         let directory = root.appendingPathComponent(Self.resumeDirectoryName, isDirectory: true)
         let receipt = directory.appendingPathComponent(installReceiptName)
+        let payload = try installReceiptPayload(at: receipt)
         // Open with O_NOFOLLOW and ensure the path still names the same inode
         // immediately before unlinking it.
-        let descriptor = Darwin.open(receipt.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let descriptor = Darwin.open(payload.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw SophonProtocolError.corrupt("安装凭据无法安全打开") }
         defer { Darwin.close(descriptor) }
         var opened = stat(), named = stat()
@@ -1236,11 +1139,20 @@ public actor SophonInstaller {
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
         guard let openedBytes = try handle.readToEnd(), openedBytes.count == Int(opened.st_size),
               receiptDigest(openedBytes) == authorization.digest,
-              lstat(receipt.path, &named) == 0,
+              lstat(payload.path, &named) == 0,
               (opened.st_mode & S_IFMT) == S_IFREG, (named.st_mode & S_IFMT) == S_IFREG,
-              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
-              Darwin.unlink(receipt.path) == 0 else {
+              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino else {
             throw SophonProtocolError.corrupt("安装凭据发生变化，已停止清理")
+        }
+        if payload.path == receipt.path {
+            guard Darwin.unlink(receipt.path) == 0 else { throw posixError(at: receipt) }
+        } else {
+            // Remove publication in one rename. A crash between unlink and
+            // rmdir must never leave an apparently committed empty receipt.
+            let retired = directory.appendingPathComponent(".acknowledged-\(UUID().uuidString)")
+            guard Darwin.rename(receipt.path, retired.path) == 0 else { throw posixError(at: receipt) }
+            _ = Darwin.unlink(retired.appendingPathComponent("receipt.json").path)
+            _ = Darwin.rmdir(retired.path)
         }
         // The game registration already committed before this cleanup. Some
         // external filesystems do not support directory fsync; a successfully
@@ -1252,10 +1164,7 @@ public actor SophonInstaller {
     }
 
     private func synchronizeDirectory(_ directory: URL) throws {
-        let descriptor = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { throw SophonProtocolError.corrupt("无法打开安装凭据目录") }
-        defer { Darwin.close(descriptor) }
-        guard fsync(descriptor) == 0 else { throw SophonProtocolError.corrupt("无法确认安装凭据已写入磁盘") }
+        try SophonResumeCache.synchronizeDirectory(directory)
     }
 
     /// A completed initial install may have been interrupted before the game
@@ -1318,7 +1227,7 @@ public actor SophonInstaller {
         return result.isEmpty ? ["zh-cn"] : result
     }
 
-    func verifyMainlandInstallation(game: GameType, root: URL, confirmedMainland: Bool) throws {
+    func verifyMainlandInstallation(game: GameType, root: URL, confirmedMainland: Bool, repairingExecutable: Bool = false) throws {
         let configURL = try safeURL(root: root, path: "config.ini")
         let config = try String(contentsOf: configURL, encoding: .utf8)
         var values: [String: String] = [:]
@@ -1332,14 +1241,15 @@ public actor SophonInstaller {
         let exe = game.definition.mainlandExecutableName
         let biz = game.definition.mainlandBiz
         let exeURL = try safeURL(root: root, path: exe)
-        guard fm.fileExists(atPath: exeURL.path) else { throw SophonProtocolError.unsupported("目录中没有匹配的国服游戏程序") }
+        let executableExists = fm.fileExists(atPath: exeURL.path)
+        guard executableExists || repairingExecutable else { throw SophonProtocolError.unsupported("目录中没有匹配的国服游戏程序") }
         if let uapc = values["uapc"], !uapc.isEmpty {
             guard let data = uapc.data(using: .utf8),
                   let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   values[biz] != nil, !values.keys.contains(where: { $0.hasSuffix("_global") }) else {
                 throw SophonProtocolError.unsupported("游戏账号区域与国服不一致")
             }
-        } else if game.definition.requiresMainlandIdentityConfirmation {
+        } else if game.definition.requiresMainlandIdentityConfirmation || !executableExists {
             // Star Rail's overseas config uses the same numeric channel. Require
             // a previous MiPlay mainland install marker or explicit uapc identity.
             let markerURL = try safeURL(root: root, path: ".miplay-sophon-install.json")

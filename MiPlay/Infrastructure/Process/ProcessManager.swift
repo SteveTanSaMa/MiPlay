@@ -23,16 +23,16 @@ public actor ProcessManager {
 
         public var errorDescription: String? {
             switch self {
-            case .executableNotFound(let path): return "可执行文件未找到: \(path)"
-            case .launchFailed(let detail): return "进程启动失败: \(detail)"
-            case .permissionDenied(let detail): return "进程权限不足: \(detail)"
+            case .executableNotFound(let path): return L10n.text("可执行文件未找到: %@", String(describing: path))
+            case .launchFailed(let detail): return L10n.text("进程启动失败: %@", String(describing: detail))
+            case .permissionDenied(let detail): return L10n.text("进程权限不足: %@", String(describing: detail))
             case .exitWithError(let code, let signal, _):
-                if let signal { return "进程异常退出: 退出码 \(code), 信号 \(signal)" }
-                return "进程退出: 退出码 \(code)"
-            case .timeout(let detail): return "进程超时: \(detail)"
-            case .processNotRunning: return "进程未运行"
-            case .terminationUnconfirmed(let detail): return "进程退出未确认: \(detail)"
-            case .unsupportedOperation(let detail): return "不支持的操作: \(detail)"
+                if let signal { return L10n.text("进程异常退出: 退出码 %@, 信号 %@", String(describing: code), String(describing: signal)) }
+                return L10n.text("进程退出: 退出码 %@", String(describing: code))
+            case .timeout(let detail): return L10n.text("进程超时: %@", String(describing: detail))
+            case .processNotRunning: return L10n.text("进程未运行")
+            case .terminationUnconfirmed(let detail): return L10n.text("进程退出未确认: %@", String(describing: detail))
+            case .unsupportedOperation(let detail): return L10n.text("不支持的操作: %@", String(describing: detail))
             }
         }
     }
@@ -89,12 +89,55 @@ public actor ProcessManager {
         internal let lock = NSLock()
         internal var stdout = Data()
         internal var stderr = Data()
+        private var finishedReading = false
+        // Darwin's FIONREAD = _IOR('f', 127, int). The function-like
+        // ioctl macro is not imported into Swift.
+        private static let bytesAvailableRequest: UInt = 0x4004667F
 
-        func append(_ data: Data, to stream: Stream) {
-            guard !data.isEmpty else { return }
+        /// Serialize reading and appending so a callback cannot consume bytes
+        /// that are still missing from the final result at termination.
+        func readAvailable(from handle: FileHandle, stream: Stream) -> Bool {
             lock.lock()
-            if stream == .stdout { stdout.append(data) } else { stderr.append(data) }
-            lock.unlock()
+            defer { lock.unlock() }
+            guard !finishedReading else { return false }
+            return readAvailableLocked(from: handle, stream: stream, limit: 64 * 1024)
+        }
+
+        func finishReading(stdout: FileHandle?, stderr: FileHandle?) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finishedReading else { return }
+            for (handle, stream) in [(stdout, Stream.stdout), (stderr, Stream.stderr)] {
+                guard let handle else { continue }
+                // Descendants may retain the pipe or keep writing after the
+                // owned process exits. Capture the queued bytes, never wait
+                // for their EOF or chase their future output.
+                var available: Int32 = 0
+                if ioctl(handle.fileDescriptor, Self.bytesAvailableRequest, &available) == 0, available > 0 {
+                    _ = readAvailableLocked(from: handle, stream: stream, limit: Int(available))
+                }
+            }
+            finishedReading = true
+        }
+
+        private func readAvailableLocked(from handle: FileHandle, stream: Stream, limit: Int) -> Bool {
+            var remaining = limit
+            var buffer = [UInt8](repeating: 0, count: min(limit, 64 * 1024))
+            while remaining > 0 {
+                let count = buffer.withUnsafeMutableBytes {
+                    Darwin.read(handle.fileDescriptor, $0.baseAddress, min($0.count, remaining))
+                }
+                if count > 0 {
+                    if stream == .stdout { stdout.append(contentsOf: buffer.prefix(count)) }
+                    else { stderr.append(contentsOf: buffer.prefix(count)) }
+                    remaining -= count
+                } else if count == 0 {
+                    return false
+                } else if errno != EINTR {
+                    return errno == EAGAIN
+                }
+            }
+            return true
         }
 
         func value() -> String {
@@ -125,12 +168,12 @@ public actor ProcessManager {
             stderrPipe?.fileHandleForReading.readabilityHandler = nil
         }
 
-        /// The termination callback can race the last readability callback. Reading the
-        /// remaining bytes after handlers are detached makes the returned fact complete.
+        /// A surviving Wine device host can inherit both pipes. Completion
+        /// follows the owned process, so draining must not require pipe EOF.
         func drainRemainingOutput() {
             stopReading()
-            if let stdoutPipe { output.append(stdoutPipe.fileHandleForReading.readDataToEndOfFile(), to: .stdout) }
-            if let stderrPipe { output.append(stderrPipe.fileHandleForReading.readDataToEndOfFile(), to: .stderr) }
+            output.finishReading(stdout: stdoutPipe?.fileHandleForReading,
+                                 stderr: stderrPipe?.fileHandleForReading)
         }
     }
 
@@ -179,6 +222,13 @@ public actor ProcessManager {
         // A previous LaunchServices allowlist must never authorize a new
         // direct launch. Only the current caller may supply this relay.
         environment.removeValue(forKey: ApplicationLauncher.runtimeVariableAllowlistKey)
+        environment.removeValue(forKey: "MIPLAY_GAME_EXECUTABLE")
+        environment.removeValue(forKey: "MIPLAY_WAIT_WINESERVER")
+        environment.removeValue(forKey: "MIPLAY_DUALSENSE_DIR")
+        environment.removeValue(forKey: "MIPLAY_FIRST_FRAME_PATH")
+        for key in environment.keys where key.hasPrefix("MIPLAY_GUI_GAME_") || key.hasPrefix("MIPLAY_MEMORY_") {
+            environment.removeValue(forKey: key)
+        }
         for key in developmentOnlyMetalVariables(in: environment) {
             environment.removeValue(forKey: key)
         }

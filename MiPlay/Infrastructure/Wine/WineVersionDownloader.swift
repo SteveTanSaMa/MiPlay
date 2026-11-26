@@ -38,39 +38,39 @@ public actor WineVersionDownloader {
         public var errorDescription: String? {
             switch self {
             case .apiUnavailable(let detail):
-                return "GitHub API 不可用: \(detail)"
+                return L10n.text("GitHub API 不可用: %@", String(describing: detail))
             case .apiForbidden(let detail):
-                return "Wine 来源 API 访问被拒绝: \(detail)"
+                return L10n.text("Wine 来源 API 访问被拒绝: %@", String(describing: detail))
             case .apiNotFound(let detail):
-                return "Wine 来源 API 资源不存在: \(detail)"
+                return L10n.text("Wine 来源 API 资源不存在: %@", String(describing: detail))
             case .apiRateLimited(let detail):
-                return "Wine 来源 API 受到速率限制: \(detail)"
+                return L10n.text("Wine 来源 API 受到速率限制: %@", String(describing: detail))
             case .apiServerError(let statusCode, let detail):
-                return "Wine 来源 API 服务错误 (HTTP \(statusCode)): \(detail)"
+                return L10n.text("Wine 来源 API 服务错误 (HTTP %@): %@", String(describing: statusCode), String(describing: detail))
             case .assetForbidden(let detail):
-                return "Wine 下载资源访问被拒绝: \(detail)"
+                return L10n.text("Wine 下载资源访问被拒绝: %@", String(describing: detail))
             case .assetRateLimited(let detail):
-                return "Wine 下载资源受到速率限制: \(detail)"
+                return L10n.text("Wine 下载资源受到速率限制: %@", String(describing: detail))
             case .assetServerError(let statusCode, let detail):
-                return "Wine 下载资源服务错误 (HTTP \(statusCode)): \(detail)"
+                return L10n.text("Wine 下载资源服务错误 (HTTP %@): %@", String(describing: statusCode), String(describing: detail))
             case .assetResourceNotFound(let detail):
-                return "Wine 下载资源不存在: \(detail)"
+                return L10n.text("Wine 下载资源不存在: %@", String(describing: detail))
             case .resourceNotFound(let detail):
-                return "Wine 下载资源不存在: \(detail)"
+                return L10n.text("Wine 下载资源不存在: %@", String(describing: detail))
             case .assetNotFound(let name):
-                return "未找到匹配的下载资源: \(name)"
+                return L10n.text("未找到匹配的下载资源: %@", String(describing: name))
             case .downloadFailed(let detail):
-                return "下载失败: \(detail)"
+                return L10n.text("下载失败: %@", String(describing: detail))
             case .integrityCheckFailed(let detail):
-                return "完整性校验失败: \(detail)"
+                return L10n.text("完整性校验失败: %@", String(describing: detail))
             case .extractionFailed(let detail):
-                return "解压失败: \(detail)"
+                return L10n.text("解压失败: %@", String(describing: detail))
             case .diskSpaceInsufficient(let detail):
-                return "磁盘空间不足: \(detail)"
+                return L10n.text("磁盘空间不足: %@", String(describing: detail))
             case .cancelled:
-                return "Wine 下载已取消"
+                return L10n.text("Wine 下载已取消")
             case .cleanupFailed(let detail):
-                return "Wine 下载清理失败: \(detail)"
+                return L10n.text("Wine 下载清理失败: %@", String(describing: detail))
             }
         }
     }
@@ -128,19 +128,25 @@ public actor WineVersionDownloader {
             let canonicalDirectory = directoryURL.resolvingSymlinksInPath().standardizedFileURL
             let rootPath = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
 
+            let parent = canonicalRoot.deletingLastPathComponent()
+            let isStable = parent.lastPathComponent == "WineVersions"
+            let isExperiment = parent.deletingLastPathComponent().lastPathComponent == "WineExperiments"
+                && WineRuntimeVariant.selectableCases.contains {
+                    $0.isExperimental && $0.runtimeTag == parent.lastPathComponent
+                }
             guard canonicalRoot.lastPathComponent == ".staging",
-                  canonicalRoot.deletingLastPathComponent().lastPathComponent == "WineVersions",
+                  (isStable || isExperiment),
                   canonicalDirectory.path.hasPrefix(rootPath),
                   canonicalDirectory.path != canonicalRoot.path,
                   canonicalDirectory.path.hasPrefix(rootPath) else {
-                throw DownloaderError.extractionFailed("解压 staging 不在 MiPlay 托管目录内")
+                throw DownloaderError.extractionFailed(L10n.text("解压 staging 不在 MiPlay 托管目录内"))
             }
 
             // The destination itself may not be a symlink. A symlink below the
             // staging directory is checked again after extraction.
             if let values = try? directoryURL.resourceValues(forKeys: [.isSymbolicLinkKey]),
                values.isSymbolicLink == true {
-                throw DownloaderError.extractionFailed("解压 staging 不能是符号链接")
+                throw DownloaderError.extractionFailed(L10n.text("解压 staging 不能是符号链接"))
             }
             self.rootURL = canonicalRoot
             self.directoryURL = canonicalDirectory
@@ -156,7 +162,6 @@ public actor WineVersionDownloader {
     internal let processManager: ProcessManager
     internal let logWriter: LogWriter
 
-    internal let githubRepo = "yaagl/anime-game-wine"
     internal var activeSessions: [UUID: [UUID: Task<Void, Never>]] = [:]
     internal var cancelledSessions: Set<UUID> = []
 
@@ -201,6 +206,11 @@ public actor WineVersionDownloader {
     /// Source: Architecture → ADR 017 — 支持 GitHub Token 和 429 处理
     /// Source: QA Report → F-006 — 使用共享 GitHub API 模型
     internal func fetchReleaseAsset(tagName: String, githubToken: String? = nil) async throws -> ApprovedAsset {
+        guard let descriptor = WineRuntimeDescriptor.approved(tag: tagName), descriptor.variant.isSelectable else {
+            throw DownloaderError.assetForbidden(L10n.text("未批准的 Wine 版本标签: %@", tagName))
+        }
+        let source = descriptor.source
+        if source.strategy == .pinnedAsset { return descriptor.approvedAsset }
         try validateManagedTag(tagName)
         let operationID = UUID()
         await logWriter.record(.init(
@@ -212,9 +222,9 @@ public actor WineVersionDownloader {
             phase: "request",
             result: "inProgress",
             messageCode: "wine.catalog.request_started",
-            fields: ["sourceID": "officialGitHub"]
+            fields: ["sourceID": source.id]
         ))
-        let apiURL = URL(string: "https://api.github.com/repos/\(githubRepo)/releases/tags/\(tagName)")!
+        let apiURL = source.releaseAPIURL.appendingPathComponent("tags").appendingPathComponent(source.releaseTag)
 
         var headers: [String: String]? = nil
         if let token = githubToken {
@@ -235,13 +245,13 @@ public actor WineVersionDownloader {
             }
 
             guard let downloadURL = URL(string: asset.browserDownloadURL) else {
-                throw DownloaderError.assetNotFound("无效的下载 URL")
+                throw DownloaderError.assetNotFound(L10n.text("无效的下载 URL"))
             }
 
             try validateApprovedAsset(downloadURL, tagName: tagName, assetName: asset.name)
 
             let approvedAsset = ApprovedAsset(
-                sourceID: "officialGitHub",
+                sourceID: source.id,
                 tagName: tagName,
                 url: downloadURL,
                 assetName: asset.name,
@@ -256,7 +266,7 @@ public actor WineVersionDownloader {
                 phase: "validated",
                 result: "completed",
                 messageCode: "wine.catalog.asset_approved",
-                fields: ["sourceID": "officialGitHub", "assetSize": String(asset.size)]
+                fields: ["sourceID": source.id, "assetSize": String(asset.size)]
             ))
             return approvedAsset
         } catch let error as NetworkDownloadProvider.NetworkError {
@@ -271,7 +281,7 @@ public actor WineVersionDownloader {
                     result: "failed",
                     errorCategory: "apiForbidden",
                     messageCode: "wine.catalog.forbidden",
-                    fields: ["sourceID": "officialGitHub", "statusCode": "403"]
+                    fields: ["sourceID": source.id, "statusCode": "403"]
                 ))
                 throw DownloaderError.apiForbidden(message)
             }
@@ -286,7 +296,7 @@ public actor WineVersionDownloader {
                     result: "failed",
                     errorCategory: "apiNotFound",
                     messageCode: "wine.catalog.not_found",
-                    fields: ["sourceID": "officialGitHub", "statusCode": "404"]
+                    fields: ["sourceID": source.id, "statusCode": "404"]
                 ))
                 throw DownloaderError.apiNotFound(message)
             }
@@ -301,9 +311,9 @@ public actor WineVersionDownloader {
                     result: "failed",
                     errorCategory: "apiRateLimited",
                     messageCode: "wine.catalog.rate_limited",
-                    fields: ["sourceID": "officialGitHub", "statusCode": "429"]
+                    fields: ["sourceID": source.id, "statusCode": "429"]
                 ))
-                throw DownloaderError.apiRateLimited("GitHub API 速率限制，请稍后重试")
+                throw DownloaderError.apiRateLimited(L10n.text("GitHub API 速率限制，请稍后重试"))
             }
             if case .httpError(let statusCode, let message) = error, (500...599).contains(statusCode) {
                 await logWriter.record(.init(
@@ -316,7 +326,7 @@ public actor WineVersionDownloader {
                     result: "failed",
                     errorCategory: "apiServerError",
                     messageCode: "wine.catalog.server_error",
-                    fields: ["sourceID": "officialGitHub", "statusCode": String(statusCode)]
+                    fields: ["sourceID": source.id, "statusCode": String(statusCode)]
                 ))
                 throw DownloaderError.apiServerError(statusCode: statusCode, detail: message)
             }
@@ -330,7 +340,7 @@ public actor WineVersionDownloader {
                 result: "failed",
                 errorCategory: "networkUnavailable",
                 messageCode: "wine.catalog.request_failed",
-                fields: ["sourceID": "officialGitHub"]
+                fields: ["sourceID": source.id]
             ))
             throw DownloaderError.apiUnavailable(error.localizedDescription)
         } catch let error as DownloaderError {
@@ -344,7 +354,7 @@ public actor WineVersionDownloader {
                 result: "failed",
                 errorCategory: "catalogInvalid",
                 messageCode: "wine.catalog.invalid",
-                fields: ["sourceID": "officialGitHub"]
+                fields: ["sourceID": source.id]
             ))
             throw error
         } catch {
@@ -358,7 +368,7 @@ public actor WineVersionDownloader {
                 result: "failed",
                 errorCategory: "networkUnavailable",
                 messageCode: "wine.catalog.request_failed",
-                fields: ["sourceID": "officialGitHub"]
+                fields: ["sourceID": source.id]
             ))
             throw DownloaderError.apiUnavailable(error.localizedDescription)
         }

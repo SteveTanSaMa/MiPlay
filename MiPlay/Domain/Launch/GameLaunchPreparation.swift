@@ -2,6 +2,84 @@ import Foundation
 
 /// YAAGL's per-game preparation, kept outside the renderer and game files.
 enum GameLaunchPreparation {
+    // The former XInput option only changed this standard DualSense subkey.
+    nonisolated private static let dualSenseKey = "HKLM\\System\\CurrentControlSet\\Services\\WineBus\\Devices\\054c/0ce6"
+    nonisolated private struct DualSenseOverrideBackup: Codable {
+        let hidraw: UInt32?
+    }
+
+    /// Finish every Wine registry command before the final prefix drain. The
+    /// utility server may use a different synchronization mode/bootstrap domain
+    /// from the game launched by LaunchServices, so none may survive or restart
+    /// between this boundary and the actual game launch.
+    nonisolated static func prepareRegistryAndDrainPrefix(
+        gameType: GameType,
+        wineBinary: String,
+        prefix: String,
+        enableVendorExtensions: Bool,
+        processManager: ProcessManager,
+        drainPrefix: @Sendable () async throws -> Void
+    ) async throws {
+        let profile = LaunchCompatibilityEnvironment.profile(for: gameType)
+        if profile.cleansWebviewRegistry {
+            try await fixWebview(gameType: gameType, wineBinary: wineBinary, prefix: prefix, processManager: processManager)
+        }
+        if profile.usesStarRailVendorRegistry, enableVendorExtensions {
+            // Register the requested vendor interface before deployment. The
+            // launch session still verifies its files after staging and refuses
+            // to launch Star Rail if the required extensions are unavailable.
+            try await prepareStarRailVendorRegistry(wineBinary: wineBinary, prefix: prefix, processManager: processManager)
+        }
+        let restoredBackup = try await restoreLegacyDualSenseHidraw(
+            wineBinary: wineBinary, prefix: prefix, processManager: processManager
+        )
+        try Task.checkCancellation()
+        try await drainPrefix()
+        // wineserver persists the registry on shutdown. Keep the backup until
+        // that shutdown has completed so an interrupted rollback can be retried.
+        if let restoredBackup { try FileManager.default.removeItem(at: restoredBackup) }
+    }
+
+    nonisolated private static func restoreLegacyDualSenseHidraw(
+        wineBinary: String, prefix: String, processManager: ProcessManager
+    ) async throws -> URL? {
+        let marker = URL(fileURLWithPath: prefix, isDirectory: true).appendingPathComponent(".miplay-dualsense-xinput.json")
+        guard FileManager.default.fileExists(atPath: marker.path) else { return nil }
+        let backup = try JSONDecoder().decode(DualSenseOverrideBackup.self, from: Data(contentsOf: marker))
+        try Task.checkCancellation()
+
+        let environment = ManagedWineLocale.environment(adding: ["WINEPREFIX": prefix, "WINEDLLOVERRIDES": "winemenubuilder.exe=d"])
+        let arguments = [dualSenseKey, "/v", "Hidraw"]
+        func reg(_ args: [String]) async throws -> String {
+            try await processManager.launchAndWait(executablePath: wineBinary, arguments: ["reg"] + args,
+                                                   environment: environment, timeout: 15)
+        }
+
+        let output: String?
+        do {
+            output = try await reg(["query"] + arguments)
+        } catch ProcessManager.ProcessError.exitWithError(let code, let signal, _) where code == 1 && signal == nil {
+            output = nil // The key or value has not been set in this prefix.
+        }
+        let fields = output?.split(whereSeparator: \.isNewline)
+            .map { $0.split(whereSeparator: \.isWhitespace) }
+            .first { $0.first?.lowercased() == "hidraw" }
+        let value = fields.flatMap { parts -> UInt32? in
+            guard parts.count == 3, parts[1] == "REG_DWORD", parts[2].lowercased().hasPrefix("0x") else { return nil }
+            return UInt32(parts[2].dropFirst(2), radix: 16)
+        }
+
+        // Only undo our own value. Preserve a change made outside MiPlay.
+        if value == 0 {
+            if let original = backup.hidraw {
+                _ = try await reg(["add"] + arguments + ["/t", "REG_DWORD", "/d", String(original), "/f"])
+            } else {
+                _ = try await reg(["delete"] + arguments + ["/f"])
+            }
+        }
+        return marker
+    }
+
     nonisolated static func webviewRegistryKeys(for gameType: GameType) -> [String] {
         switch gameType {
         case .genshinImpact: return []
@@ -50,40 +128,5 @@ enum GameLaunchPreparation {
             try Task.checkCancellation()
             _ = try await processManager.launchAndWait(executablePath: wineBinary, arguments: arguments, environment: ManagedWineLocale.environment(adding: ["WINEPREFIX": prefix, "WINEDLLOVERRIDES": "winemenubuilder.exe=d"]), timeout: 15)
         }
-    }
-
-    nonisolated static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-    }
-
-    /// Fixed 15-second window matching YAAGL. A separate root subprocess owns
-    /// cleanup, so closing MiPlay or a failed game spawn cannot cancel the timer.
-    /// Tag each individual line; never remove someone else's hosts entries.
-    nonisolated static func networkWindowScript(hostsPath: String = "/etc/hosts", token: String, duration: Double = 15) -> String {
-        let marker = "MiPlay-HSR-" + token
-        return """
-        set -e
-        hosts=\(shellQuote(hostsPath))
-        cleanup() {
-          /usr/bin/sed -i '' '/ # \(marker)$/d' "$hosts"
-        }
-        trap cleanup EXIT HUP INT TERM
-        printf '\\n0.0.0.0 globaldp-prod-cn01.bhsr.com # \(marker)\\n0.0.0.0 globaldp-prod-os01.starrails.com # \(marker)\\n' >> "$hosts"
-        (
-          trap cleanup EXIT HUP INT TERM
-          /bin/sleep \(duration)
-        ) </dev/null >/dev/null 2>&1 &
-        trap - EXIT HUP INT TERM
-        """
-    }
-
-    nonisolated static func networkAuthorizationScript(token: String) -> String {
-        let script = networkWindowScript(token: token)
-        let command = "/bin/sh -c " + shellQuote(script)
-        return "do shell script \"" + command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n") + "\" with administrator privileges with prompt \"崩铁启动兼容需要短暂屏蔽两个连接域名，15 秒后自动恢复。\""
-    }
-
-    nonisolated static func beginStarRailNetworkWindow(processManager: ProcessManager) async throws {
-        _ = try await processManager.launchAndWait(executablePath: "/usr/bin/osascript", arguments: ["-e", networkAuthorizationScript(token: UUID().uuidString)], timeout: 120)
     }
 }

@@ -17,6 +17,9 @@ xcuserdata/
 
 .DS_Store
 
+# Generated Wine differential archive staged for optional app bundling
+RuntimeAssets/wine-cdc/*.cdc.zst
+
 # Generated diagnostics and test results
 
 *.xcresult/

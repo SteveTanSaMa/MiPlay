@@ -1,0 +1,18 @@
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -44,5 +44,7 @@
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
++#include "miplay_memory.h"
++
+ /* All renderer backends obtain this layer through the same macdrv functions.
+  * Record only an actual presentation for the selected game's PE process. */
+ static atomic_int miplay_first_frame_state;
+@@ -136,6 +138,7 @@
+ 
+         id<CAMetalDrawable> drawable = [super nextDrawable];
+         miplay_observe_first_frame(drawable);
++        if (miplay_game_name) miplay_memory_observe_drawable(drawable);
+         return drawable;
+     }
+ 

@@ -105,12 +105,12 @@ extension WineVersionManager {
                     // Never interpret the cleaned staging directory as an extraction failure.
                     try Task.checkCancellation()
                     guard receivedCompletion else {
-                        throw VersionManagerError.downloadFailed("Wine 下载未产生完成事实")
+                        throw VersionManagerError.downloadFailed(L10n.text("Wine 下载未产生完成事实"))
                     }
 
                     let stagedWineBinary = wineBinaryFor(staging.directoryURL)
                     guard FileManager.default.fileExists(atPath: stagedWineBinary.path) else {
-                        throw VersionManagerError.extractionFailed("解压后未找到 wine binary: \(stagedWineBinary.path)")
+                        throw VersionManagerError.extractionFailed(L10n.text("解压后未找到 wine binary: %@", String(describing: stagedWineBinary.path)))
                     }
                     do {
                         try FileManager.default.setAttributes(
@@ -119,18 +119,18 @@ extension WineVersionManager {
                         )
                     } catch {
                         throw VersionManagerError.extractionFailed(
-                            "解压后无法设置 wine binary 权限: \(stagedWineBinary.path): \(error.localizedDescription)"
+                            L10n.text("解压后无法设置 wine binary 权限: %@: %@", String(describing: stagedWineBinary.path), String(describing: error.localizedDescription))
                         )
                     }
                     guard FileManager.default.isExecutableFile(atPath: stagedWineBinary.path) else {
                         throw VersionManagerError.extractionFailed(
-                            "解压后 wine binary 不可执行: \(stagedWineBinary.path)"
+                            L10n.text("解压后 wine binary 不可执行: %@", String(describing: stagedWineBinary.path))
                         )
                     }
 
                     continuation.yield(.installing)
                     if FileManager.default.fileExists(atPath: finalURL.path) {
-                        throw VersionManagerError.downloadFailed("目标 Wine 版本目录已存在，未覆盖已有文件")
+                        throw VersionManagerError.downloadFailed(L10n.text("目标 Wine 版本目录已存在，未覆盖已有文件"))
                     }
                     try FileManager.default.moveItem(at: staging.directoryURL, to: finalURL)
                     stagingPath = nil
@@ -152,7 +152,7 @@ extension WineVersionManager {
                         prefixCommitted = true
                     } catch let persistenceError {
                         if runtimeCommitted {
-                            let detail = "Wine runtime/prefix pair 提交失败: \(persistenceError.localizedDescription)"
+                            let detail = L10n.text("Wine runtime/prefix pair 提交失败: %@", String(describing: persistenceError.localizedDescription))
                             let record = RecoveryRecord(
                                 kind: "wineRuntimeSetup",
                                 taskID: taskID.uuidString,
@@ -165,7 +165,7 @@ extension WineVersionManager {
                                 ]
                             )
                             let recoveryWriteError = await self.recordRecovery(record)
-                            continuation.yield(.recoveryRequired(recoveryWriteError.map { "\(detail); 恢复事实写入失败: \($0)" } ?? detail))
+                            continuation.yield(.recoveryRequired(recoveryWriteError.map { L10n.text("%@; 恢复事实写入失败: %@", String(describing: detail), String(describing: $0)) } ?? detail))
                             continuation.finish()
                             return
                         }
@@ -173,7 +173,7 @@ extension WineVersionManager {
                             try FileManager.default.removeItem(at: finalURL)
                             installedPath = nil
                         } catch {
-                            let detail = "安装记录写入失败: \(persistenceError.localizedDescription); 最终目录清理失败: \(error.localizedDescription)"
+                            let detail = L10n.text("安装记录写入失败: %@; 最终目录清理失败: %@", String(describing: persistenceError.localizedDescription), String(describing: error.localizedDescription))
                             let record = RecoveryRecord(
                                 kind: "wineRuntimeSetup",
                                 taskID: taskID.uuidString,
@@ -183,7 +183,7 @@ extension WineVersionManager {
                                 payload: ["runtimePath": finalURL.path]
                             )
                             let recoveryWriteError = await self.recordRecovery(record)
-                            continuation.yield(.recoveryRequired(recoveryWriteError.map { "\(detail); 恢复事实写入失败: \($0)" } ?? detail))
+                            continuation.yield(.recoveryRequired(recoveryWriteError.map { L10n.text("%@; 恢复事实写入失败: %@", String(describing: detail), String(describing: $0)) } ?? detail))
                             continuation.finish()
                             return
                         }
@@ -211,7 +211,7 @@ extension WineVersionManager {
                         try await self.cleanup(paths: paths)
                     } catch {
                         cleanupVerified = false
-                        let detail = "取消后的 Wine 临时资源清理失败: \(error.localizedDescription)"
+                        let detail = L10n.text("取消后的 Wine 临时资源清理失败: %@", String(describing: error.localizedDescription))
                         let record = RecoveryRecord(
                             kind: "wineRuntimeSetup",
                             taskID: taskID.uuidString,
@@ -226,7 +226,7 @@ extension WineVersionManager {
                             ]
                         )
                         let recoveryWriteError = await self.recordRecovery(record)
-                        continuation.yield(.recoveryRequired(recoveryWriteError.map { "\(detail); 恢复事实写入失败: \($0)" } ?? detail))
+                        continuation.yield(.recoveryRequired(recoveryWriteError.map { L10n.text("%@; 恢复事实写入失败: %@", String(describing: detail), String(describing: $0)) } ?? detail))
                     }
                     if cleanupVerified {
                         continuation.yield(.cancelled)
@@ -253,7 +253,7 @@ extension WineVersionManager {
                         continuation.yield(.failed(operationError))
                     } catch {
                         cleanupVerified = false
-                        let detail = "\(operationError); 临时资源清理失败: \(error.localizedDescription)"
+                        let detail = L10n.text("%@; 临时资源清理失败: %@", String(describing: operationError), String(describing: error.localizedDescription))
                         let record = RecoveryRecord(
                         kind: "wineRuntimeSetup",
                         taskID: taskID.uuidString,
@@ -268,7 +268,7 @@ extension WineVersionManager {
                         ]
                         )
                         let recoveryWriteError = await self.recordRecovery(record)
-                        continuation.yield(.recoveryRequired(recoveryWriteError.map { "\(detail); 恢复事实写入失败: \($0)" } ?? detail))
+                        continuation.yield(.recoveryRequired(recoveryWriteError.map { L10n.text("%@; 恢复事实写入失败: %@", String(describing: detail), String(describing: $0)) } ?? detail))
                     }
                     await self.logWriter.record(.init(
                         level: .error,
@@ -318,7 +318,7 @@ extension WineVersionManager {
     internal func prepareAndCommitSharedPrefix(runtime: ManagedWineRuntime) async throws {
         guard runtime.identity == Self.fixedRuntimeTag,
               let wineRuntimeProvider else {
-            throw VersionManagerError.recoveryRequired("共享 prefix 缺少固定 runtime provider")
+            throw VersionManagerError.recoveryRequired(L10n.text("共享 prefix 缺少固定 runtime provider"))
         }
 
         let lease: SharedWinePrefixLease
@@ -342,7 +342,7 @@ extension WineVersionManager {
                 lease: lease
             )
             guard await wineRuntimeProvider.isSharedPrefixReady() else {
-                throw VersionManagerError.recoveryRequired("共享 prefix 准备后结构验证失败")
+                throw VersionManagerError.recoveryRequired(L10n.text("共享 prefix 准备后结构验证失败"))
             }
             // Flush wineboot/registry changes before exposing the seed to the
             // first game's clone; this process owns the setup lease.
@@ -351,7 +351,7 @@ extension WineVersionManager {
             let prefixURL = prepared.url.resolvingSymlinksInPath().standardizedFileURL
             let canonicalSupport = appSupport.resolvingSymlinksInPath().standardizedFileURL
             guard prefixURL.path.hasPrefix(canonicalSupport.path + "/") else {
-                throw VersionManagerError.recoveryRequired("共享 prefix 越出应用支持目录")
+                throw VersionManagerError.recoveryRequired(L10n.text("共享 prefix 越出应用支持目录"))
             }
             let record = SharedWinePrefixRecord(
                 identity: Self.sharedPrefixIdentity,
@@ -373,7 +373,7 @@ extension WineVersionManager {
                   persisted.runtimeIdentity == record.runtimeIdentity,
                   persisted.schemaRevision == record.schemaRevision,
                   persisted.state == record.state else {
-                throw VersionManagerError.persistenceFailed("共享 prefix 记录写回后重读不一致")
+                throw VersionManagerError.persistenceFailed(L10n.text("共享 prefix 记录写回后重读不一致"))
             }
             prefixRecord = record
             try await wineRuntimeProvider.releaseSharedPrefixLease(lease)
@@ -404,7 +404,7 @@ extension WineVersionManager {
         }
         guard let source = BuiltInWineVersions.sourceDescriptor(for: version.sourceID),
               version.policyRevision == source.policyRevision else {
-            throw VersionManagerError.sourceInvalid("Wine 目录来源或策略版本未通过验证")
+            throw VersionManagerError.sourceInvalid(L10n.text("Wine 目录来源或策略版本未通过验证"))
         }
         let url = version.downloadURL
         guard url.scheme?.lowercased() == "https",
@@ -412,17 +412,17 @@ extension WineVersionManager {
               url.path.hasPrefix(source.allowedAssetPathPrefix),
               url.pathExtension.lowercased() == "xz",
               source.supportsAssetName(url.lastPathComponent) else {
-            throw VersionManagerError.sourceInvalid("Wine asset URL 不在批准来源 allowlist 内")
+            throw VersionManagerError.sourceInvalid(L10n.text("Wine asset URL 不在批准来源 allowlist 内"))
         }
         if !version.assetName.isEmpty,
            version.assetName != url.lastPathComponent {
-            throw VersionManagerError.sourceInvalid("Wine asset 身份与 URL 不一致")
+            throw VersionManagerError.sourceInvalid(L10n.text("Wine asset 身份与 URL 不一致"))
         }
         if let sha256 = version.expectedSHA256 {
             guard sha256 == BuiltInWineVersions.fixedAssetSHA256,
                   url == BuiltInWineVersions.fixedAssetURL,
                   version.fileSize == BuiltInWineVersions.fixedAssetSize else {
-                throw VersionManagerError.sourceInvalid("固定 Wine 资源身份未通过验证")
+                throw VersionManagerError.sourceInvalid(L10n.text("固定 Wine 资源身份未通过验证"))
             }
         }
     }
@@ -440,10 +440,10 @@ extension WineVersionManager {
             let isManagedVersion = canonical.deletingLastPathComponent().path == versionsRoot.path &&
                 Self.managedWineTags.contains(canonical.lastPathComponent)
             guard isStaging || isManagedVersion else {
-                throw VersionManagerError.recoveryRequired("拒绝清理 Wine 托管目录之外的路径: \(path)")
+                throw VersionManagerError.recoveryRequired(L10n.text("拒绝清理 Wine 托管目录之外的路径: %@", String(describing: path)))
             }
             guard canonical.path.hasPrefix(versionsPrefix) else {
-                throw VersionManagerError.recoveryRequired("拒绝清理越界 Wine 路径: \(path)")
+                throw VersionManagerError.recoveryRequired(L10n.text("拒绝清理越界 Wine 路径: %@", String(describing: path)))
             }
             do {
                 try FileManager.default.removeItem(at: url)

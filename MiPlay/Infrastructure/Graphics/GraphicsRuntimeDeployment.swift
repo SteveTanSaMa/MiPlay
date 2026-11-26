@@ -10,12 +10,20 @@ nonisolated enum GraphicsRuntimeDeployment {
         let stagedFileCount: Int
         let vendorExtensionsReady: Bool
         let wineAudioDriverApplied: Bool
+        let wineWindowDriverApplied: Bool
+        let wineWindowLoaderApplied: Bool
+        let wineExitModuleApplied: Bool
+        let wineExitCleanupBuiltIn: Bool
+        let wineInputModuleApplied: Bool
+        let winePasswordFallbackApplied: Bool
+        let nativeDualSenseApplied: Bool
+        let dualSenseDeviceLookupApplied: Bool
     }
 
     enum Failure: Error, LocalizedError {
         case invalid(String)
         var errorDescription: String? {
-            switch self { case .invalid(let reason): return "图形组件部署失败：\(reason)" }
+            switch self { case .invalid(let reason): return L10n.text("图形组件部署失败：%@", String(describing: reason)) }
         }
     }
 
@@ -42,12 +50,16 @@ nonisolated enum GraphicsRuntimeDeployment {
         "d3d10", "d3d10core", "d3d11", "d3d12", "d3d12core", "dxgi",
         "winemetal", "nvapi64", "nvngx", "nvngx-on-metalfx", "atidxx64"
     ]
-    private static let wineAudioDriverName = "winecoreaudio.so"
-    // The backport preserves the Unix-call ABI of this specific YAAGL build.
-    private static let originalWineAudioSHA256 = "5dfed8be78a749398ad404dc86c1d845f51001b2fb43f62b8f32d0aae2600d0f"
+    typealias WinePatch = WineCompatibilityCatalog.Role
 
     static func stage(component: GraphicsComponentStore.Component, runtimeRootURL: URL,
-                      prefixURL: URL, enableVendorExtensions: Bool, wineAudioDriverURL: URL? = nil) throws -> Result {
+                      prefixURL: URL, enableVendorExtensions: Bool,
+                      wineRuntimeTag: String = WineRuntimeVariant.stable.runtimeTag,
+                      wineArtifacts: [WinePatch: URL] = [:],
+                      enableWineInputCompatibility: Bool = false,
+                      enableNativeDualSense: Bool = true,
+                      enableDualSenseDeviceLookup: Bool = false,
+                      acquireNativeDualSenseBridge: () -> Bool = { false }) throws -> Result {
         try recover(runtimeRootURL: runtimeRootURL, prefixURL: prefixURL)
         let fm = FileManager.default
         let windows = runtimeRootURL.appendingPathComponent("lib/wine/x86_64-windows")
@@ -77,7 +89,7 @@ nonisolated enum GraphicsRuntimeDeployment {
             if enableVendorExtensions {
                 for name in ["nvapi64.dll", "nvngx.dll"] {
                     let source = component.directoryURL.appendingPathComponent(name)
-                    guard fm.fileExists(atPath: source.path) else { throw Failure.invalid("DXMT 缺少 \(name)") }
+                    guard fm.fileExists(atPath: source.path) else { throw Failure.invalid(L10n.text("DXMT 缺少 %@", name)) }
                     put(.windows, name, source)
                     put(.prefix, name, source)
                 }
@@ -97,7 +109,7 @@ nonisolated enum GraphicsRuntimeDeployment {
             let bridge = component.directoryURL.appendingPathComponent("external/libd3dshared.dylib")
             let names = try fm.contentsOfDirectory(atPath: pe.path).filter { $0.hasSuffix(".dll") }.sorted()
             for name in names where !name.hasPrefix("nvapi") && !name.hasPrefix("nvngx") {
-                guard moduleNames.contains(String(name.dropLast(4))) else { throw Failure.invalid("不支持的 GPTK 模块 \(name)") }
+                guard moduleNames.contains(String(name.dropLast(4))) else { throw Failure.invalid(L10n.text("不支持的 GPTK 模块 %@", name)) }
                 put(.windows, name, pe.appendingPathComponent(name))
                 let builtin = pristine(windows, name) ?? windows.appendingPathComponent(name)
                 put(.prefix, name, fm.fileExists(atPath: builtin.path) ? builtin : pe.appendingPathComponent(name))
@@ -114,37 +126,95 @@ nonisolated enum GraphicsRuntimeDeployment {
                 ? "nvngx-on-metalfx.dll" : "nvngx.dll"
             for name in ["nvapi64.dll", "nvngx.dll"] {
                 let source = enableVendorExtensions ? pe.appendingPathComponent(name == "nvngx.dll" ? ngxName : name) : nil
-                if let source, !fm.fileExists(atPath: source.path) { throw Failure.invalid("GPTK 缺少 \(source.lastPathComponent)") }
+                if let source, !fm.fileExists(atPath: source.path) { throw Failure.invalid(L10n.text("GPTK 缺少 %@", source.lastPathComponent)) }
                 put(.windows, name, source)
                 put(.prefix, name, source)
                 put(.unix, String(name.dropLast(4)) + ".so", enableVendorExtensions ? bridge : nil, link: true)
             }
             vendorReady = enableVendorExtensions
         }
-        let wineAudioDriver = wineAudioDriverURL.flatMap {
-            isCompatibleWineAudioDriver($0, unixDirectory: unix) ? $0 : nil
+        let profile = WineCompatibilityCatalog.profile(for: wineRuntimeTag)
+        var stockChecks: [String: Bool] = [:]
+        func matchesStock(for role: WinePatch) -> Bool {
+            guard let profile else { return false }
+            return profile.requiredStock(for: role).allSatisfy { path in
+                if let matches = stockChecks[path] { return matches }
+                let original = runtimeRootURL.appendingPathComponent(path)
+                let matches = profile.stock[path].map { matchesSHA256(original, expected: $0) } ?? false
+                stockChecks[path] = matches
+                return matches
+            }
         }
-        if let wineAudioDriver {
-            put(.unix, wineAudioDriverName, wineAudioDriver)
+        func compatibleArtifact(_ role: WinePatch) -> URL? {
+            guard let artifact = wineArtifacts[role], profile?.artifacts[role.rawValue] != nil else { return nil }
+            var info = stat()
+            guard lstat(artifact.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, matchesStock(for: role) else {
+                return nil
+            }
+            return artifact
         }
+        func putWinePatch(_ role: WinePatch, _ artifact: URL) {
+            let (unix, name) = role.target
+            put(unix ? .unix : .windows, name, artifact)
+        }
+        func stageWinePatch(_ role: WinePatch) -> Bool {
+            guard let artifact = compatibleArtifact(role) else { return false }
+            putWinePatch(role, artifact)
+            return true
+        }
+
+        // WineBus, CoreAudio and MMDevice must all match before reserving the
+        // physical Bluetooth writer. The audio-only variant is the fallback.
+        let haptics = enableNativeDualSense ? WinePatch.haptics.compactMap { role in
+            compatibleArtifact(role).map { (role, $0) }
+        } : []
+        let nativeDualSenseApplied = haptics.count == WinePatch.haptics.count && acquireNativeDualSenseBridge()
+        if nativeDualSenseApplied {
+            for (role, artifact) in haptics { putWinePatch(role, artifact) }
+        }
+        let wineAudioDriverApplied = nativeDualSenseApplied || stageWinePatch(.audio)
+        let wantsLookup = nativeDualSenseApplied && enableDualSenseDeviceLookup
+        let wineInputModuleApplied = (wantsLookup || enableWineInputCompatibility) && stageWinePatch(.input)
+        let wineWindowDriverApplied = stageWinePatch(.windowDriver)
+        let wineWindowLoaderApplied = stageWinePatch(.windowLoader)
+        let wineExitCleanupBuiltIn = profile?.exitCleanupBuiltIn == true && matchesStock(for: .exit)
+        let wineExitModuleApplied = profile?.exitCleanupBuiltIn == false && stageWinePatch(.exit)
+        let winePasswordFallbackApplied = stageWinePatch(.passwordFallback)
+
         try install(operations, runtime: runtimeRootURL, prefix: prefixURL)
         return Result(stagedFileCount: operations.count, vendorExtensionsReady: vendorReady,
-                      wineAudioDriverApplied: wineAudioDriver != nil)
+                      wineAudioDriverApplied: wineAudioDriverApplied,
+                      wineWindowDriverApplied: wineWindowDriverApplied,
+                      wineWindowLoaderApplied: wineWindowLoaderApplied,
+                      wineExitModuleApplied: wineExitModuleApplied,
+                      wineExitCleanupBuiltIn: wineExitCleanupBuiltIn,
+                      wineInputModuleApplied: wineInputModuleApplied,
+                      winePasswordFallbackApplied: winePasswordFallbackApplied,
+                      nativeDualSenseApplied: nativeDualSenseApplied,
+                      dualSenseDeviceLookupApplied: wantsLookup && wineInputModuleApplied)
     }
 
-    private static func isCompatibleWineAudioDriver(_ replacement: URL, unixDirectory: URL) -> Bool {
-        var info = stat()
-        guard lstat(replacement.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
-        let original = unixDirectory.appendingPathComponent(wineAudioDriverName)
-        guard let reader = try? StreamingFileHasher<SHA256>(path: original.path) else { return false }
+    private static func matchesSHA256(_ file: URL, expected: String) -> Bool {
+        guard let reader = try? StreamingFileHasher<SHA256>(path: file.path) else { return false }
         defer { reader.close() }
-        return (try? reader.hash().digest) == originalWineAudioSHA256
+        return (try? reader.hash().digest) == expected
     }
 
     /// Presence, including a broken symlink, requires the normal recovery
     /// path. A startup readiness check must never consume or ignore it.
     static func hasPendingRecovery(prefixURL: URL) -> Bool {
         exists(prefixURL.appendingPathComponent(journalName))
+    }
+
+    static func recoverPending(runtimeRootURL: URL, prefixURL: URL) throws {
+        if ExperimentalDXMTDeployment.hasPendingRecovery(prefixURL: prefixURL) {
+            guard !hasPendingRecovery(prefixURL: prefixURL) else {
+                throw Failure.invalid(L10n.text("图形部署恢复记录与当前 Wine 不一致"))
+            }
+            try ExperimentalDXMTDeployment.recover(runtimeRootURL: runtimeRootURL, prefixURL: prefixURL)
+        } else {
+            try recover(runtimeRootURL: runtimeRootURL, prefixURL: prefixURL)
+        }
     }
 
     static func recover(runtimeRootURL: URL, prefixURL: URL) throws {
@@ -156,14 +226,14 @@ nonisolated enum GraphicsRuntimeDeployment {
         try requireContained(metadata, in: directory)
         let journal = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: metadata))
         guard journal.schema == 1, journal.runtime == canonical(runtimeRootURL),
-              journal.prefix == canonical(prefixURL) else { throw Failure.invalid("图形部署恢复记录与当前 Wine 不一致") }
+              journal.prefix == canonical(prefixURL) else { throw Failure.invalid(L10n.text("图形部署恢复记录与当前 Wine 不一致")) }
         for entry in journal.entries {
             let destination = try destination(entry.area, entry.name, runtime: runtimeRootURL, prefix: prefixURL)
             let original = directory.appendingPathComponent("original/\(entry.area.rawValue)/\(entry.name)")
             if entry.hadOriginal {
                 // Original symlinks are intentionally preserved, never followed
                 // by replacement or deletion of the live destination.
-                guard exists(original) else { throw Failure.invalid("图形部署备份缺失：\(entry.name)") }
+                guard exists(original) else { throw Failure.invalid(L10n.text("图形部署备份缺失：%@", entry.name)) }
                 try requireContained(original.deletingLastPathComponent(), in: directory)
                 try replace(destination, from: original)
             } else if exists(destination) { try fm.removeItem(at: destination) }
@@ -187,7 +257,7 @@ nonisolated enum GraphicsRuntimeDeployment {
         var keys = Set<String>()
         for operation in operations {
             let key = "\(operation.area.rawValue)/\(operation.name)"
-            guard keys.insert(key).inserted else { throw Failure.invalid("重复部署模块：\(key)") }
+            guard keys.insert(key).inserted else { throw Failure.invalid(L10n.text("重复部署模块：%@", key)) }
             let target = try destination(operation.area, operation.name, runtime: runtime, prefix: prefix)
             let hadOriginal = exists(target)
             if hadOriginal {
@@ -196,7 +266,7 @@ nonisolated enum GraphicsRuntimeDeployment {
                 try fm.copyItem(at: target, to: backup)
             }
             if let source = operation.source {
-                guard fm.fileExists(atPath: source.path) else { throw Failure.invalid("源文件缺失：\(source.lastPathComponent)") }
+                guard fm.fileExists(atPath: source.path) else { throw Failure.invalid(L10n.text("源文件缺失：%@", source.lastPathComponent)) }
                 let desired = temporary.appendingPathComponent("desired/" + key)
                 try fm.createDirectory(at: desired.deletingLastPathComponent(), withIntermediateDirectories: true)
                 // Freeze bytes before any runtime path is replaced. Following
@@ -222,16 +292,21 @@ nonisolated enum GraphicsRuntimeDeployment {
             }
         } catch {
             do { try recover(runtimeRootURL: runtime, prefixURL: prefix) }
-            catch { throw Failure.invalid("恢复未完成，请保留部署记录：\(error.localizedDescription)") }
+            catch { throw Failure.invalid(L10n.text("恢复未完成，请保留部署记录：%@", error.localizedDescription)) }
             throw error
         }
     }
 
     private static func destination(_ area: Area, _ name: String, runtime: URL, prefix: URL) throws -> URL {
         let suffix = area == .unix ? ".so" : ".dll"
-        let isWineAudioDriver = area == .unix && name == wineAudioDriverName
-        guard isWineAudioDriver || (name.hasSuffix(suffix) && moduleNames.contains(String(name.dropLast(suffix.count)))) else {
-            throw Failure.invalid("无效的图形部署路径")
+        // The rollback allowlist is independent of the current catalog so a
+        // later release can still recover journals from an older launch.
+        let isWineDriver = WinePatch.allCases.contains { role in
+            let target = role.target
+            return (target.unix ? area == .unix : area == .windows) && target.name == name
+        }
+        guard isWineDriver || (name.hasSuffix(suffix) && moduleNames.contains(String(name.dropLast(suffix.count)))) else {
+            throw Failure.invalid(L10n.text("无效的图形部署路径"))
         }
         let root = area == .prefix ? prefix : runtime
         let relative: String
@@ -260,6 +335,6 @@ nonisolated enum GraphicsRuntimeDeployment {
     }
     private static func canonical(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
     private static func requireContained(_ url: URL, in root: URL) throws {
-        guard canonical(url).hasPrefix(canonical(root) + "/") else { throw Failure.invalid("图形部署目录越界") }
+        guard canonical(url).hasPrefix(canonical(root) + "/") else { throw Failure.invalid(L10n.text("图形部署目录越界")) }
     }
 }

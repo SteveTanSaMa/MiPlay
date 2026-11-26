@@ -36,6 +36,8 @@ extension WineVersionDownloader {
         staging: ManagedStaging,
         wineTag: String? = nil,
         taskID: String? = nil,
+        expectedWrapper: String? = nil,
+        retainedArchive: URL? = nil,
         onExtractionProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> String {
         let archivePath = archive.path
@@ -68,7 +70,7 @@ extension WineVersionDownloader {
                 errorCategory: "assetForbidden",
                 messageCode: "wine.asset.extract_boundary_rejected"
             ))
-            throw DownloaderError.extractionFailed("归档文件不在托管 staging 内: \(archivePath)")
+            throw DownloaderError.extractionFailed(L10n.text("归档文件不在托管 staging 内: %@", String(describing: archivePath)))
         }
 
         try FileManager.default.createDirectory(
@@ -92,7 +94,11 @@ extension WineVersionDownloader {
                 timeout: 120
             )
             try validateArchiveSymlinks(detailedListing, inside: staging.directoryURL)
-            let extractionArguments: [String] = archiveWrapperDirectory(from: listing) == nil
+            let wrapper = archiveWrapperDirectory(from: listing)
+            if let expectedWrapper, wrapper != expectedWrapper {
+                throw DownloaderError.extractionFailed(L10n.text("解压后未找到 wine 可执行文件"))
+            }
+            let extractionArguments: [String] = wrapper == nil
                 ? ["-xJf", archivePath, "-C", extractionDir]
                 : ["-xJf", archivePath, "-C", extractionDir, "--strip-components", "1"]
             // 解压进度：未压缩总大小直接取自上面已有的明细列表（无额外解压开销），
@@ -169,7 +175,7 @@ extension WineVersionDownloader {
                     messageCode: "wine.asset.extract_cancel_cleanup_failed",
                     fields: ["cleanupVerified": "false"]
                 ))
-                throw DownloaderError.cleanupFailed("取消解压后的目录清理失败: \(error.localizedDescription)")
+                throw DownloaderError.cleanupFailed(L10n.text("取消解压后的目录清理失败: %@", String(describing: error.localizedDescription)))
             }
             throw CancellationError()
         } catch {
@@ -202,7 +208,7 @@ extension WineVersionDownloader {
                         messageCode: "wine.asset.extract_cancel_cleanup_failed",
                         fields: ["cleanupVerified": "false"]
                     ))
-                    throw DownloaderError.cleanupFailed("取消解压后的目录清理失败: \(error.localizedDescription)")
+                    throw DownloaderError.cleanupFailed(L10n.text("取消解压后的目录清理失败: %@", String(describing: error.localizedDescription)))
                 }
                 throw CancellationError()
             }
@@ -224,7 +230,7 @@ extension WineVersionDownloader {
                     messageCode: "wine.asset.extract_cleanup_failed",
                     fields: ["cleanupVerified": "false"]
                 ))
-                throw DownloaderError.extractionFailed("\(detail); 不完整解压目录清理失败: \(error.localizedDescription)")
+                throw DownloaderError.extractionFailed(L10n.text("%@; 不完整解压目录清理失败: %@", String(describing: detail), String(describing: error.localizedDescription)))
             }
             throw DownloaderError.extractionFailed(detail)
         }
@@ -248,9 +254,9 @@ extension WineVersionDownloader {
                     messageCode: "wine.asset.extract_cleanup_failed",
                     fields: ["cleanupVerified": "false"]
                 ))
-                throw DownloaderError.extractionFailed("解压后未找到 wine 可执行文件，且不完整目录清理失败: \(error.localizedDescription)")
+                throw DownloaderError.extractionFailed(L10n.text("解压后未找到 wine 可执行文件，且不完整目录清理失败: %@", String(describing: error.localizedDescription)))
             }
-            throw DownloaderError.extractionFailed("解压后未找到 wine 可执行文件")
+            throw DownloaderError.extractionFailed(L10n.text("解压后未找到 wine 可执行文件"))
         }
 
         // 设置可执行权限并把失败保留为解压失败事实。
@@ -277,14 +283,18 @@ extension WineVersionDownloader {
                     messageCode: "wine.asset.extract_cleanup_failed",
                     fields: ["cleanupVerified": "false"]
                 ))
-                throw DownloaderError.extractionFailed("Wine binary 权限设置失败: \(detail); 解压目录清理失败: \(error.localizedDescription)")
+                throw DownloaderError.extractionFailed(L10n.text("Wine binary 权限设置失败: %@; 解压目录清理失败: %@", String(describing: detail), String(describing: error.localizedDescription)))
             }
-            throw DownloaderError.extractionFailed("Wine binary 权限设置失败: \(detail)")
+            throw DownloaderError.extractionFailed(L10n.text("Wine binary 权限设置失败: %@", String(describing: detail)))
         }
 
         // 清理归档文件
         do {
-            try await fileSystemRepository.deleteFile(at: archivePath)
+            if let retainedArchive {
+                try FileManager.default.moveItem(at: archive, to: retainedArchive)
+            } else {
+                try await fileSystemRepository.deleteFile(at: archivePath)
+            }
         } catch {
             await logWriter.record(.init(
                 level: .error,
@@ -299,7 +309,7 @@ extension WineVersionDownloader {
                 messageCode: "wine.asset.archive_cleanup_failed",
                 fields: ["cleanupVerified": "false"]
             ))
-            throw DownloaderError.extractionFailed("解压已完成但归档清理失败: \(error.localizedDescription)")
+            throw DownloaderError.extractionFailed(L10n.text("解压已完成但归档清理失败: %@", String(describing: error.localizedDescription)))
         }
 
         await logWriter.record(.init(

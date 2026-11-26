@@ -7,17 +7,25 @@ import Foundation
 extension TaskScheduler {
     // MARK: - Resource and persistence
 
+    internal func repairResourceKeys(for gameID: String) -> Set<String> {
+        ["game:\(gameID):files", "game:\(gameID):evidence"]
+    }
+
     internal func resourceKeys(for task: ScheduledTask) -> Set<String> {
         var keys = Set<String>()
         if let gameID = task.gameId {
             switch task.type {
-            case .gameInstall, .gameUpdate:
-                keys.formUnion(["game:\(gameID):files", "game:\(gameID):lifecycle", "game:\(gameID):evidence"])
-            case .gamePredownload:
-                // Predownload only reads installed files and writes its own
-                // cache. Allow launching/playing while preventing concurrent
-                // installs, updates, verification, or another predownload.
+            case .gameInstall, .gameRepair:
+                keys.formUnion(repairResourceKeys(for: gameID))
+                keys.insert("game:\(gameID):lifecycle")
+            case .gameLaunch:
+                keys.insert("game:\(gameID):lifecycle")
+                if launchFileRecoveryTasks.contains(task.id) { keys.formUnion(repairResourceKeys(for: gameID)) }
+            case .gameUpdate, .gamePredownload:
                 keys.formUnion(["game:\(gameID):files", "game:\(gameID):evidence"])
+                if task.type == .gameUpdate && applyingUpdates.contains(task.id) {
+                    keys.insert("game:\(gameID):lifecycle")
+                }
             case .solutionApply, .solutionRevert: keys.insert("game:\(gameID):files")
             // Read-only evidence scans (version/integrity) keep their own
             // domain: they must not hold the game's lifecycle key while a
@@ -49,7 +57,11 @@ extension TaskScheduler {
 
     internal func resourcesAvailable(for task: ScheduledTask) -> Bool { resourceKeys(for: task).isDisjoint(with: activeResources) }
     internal func lockResources(for task: ScheduledTask) { activeResources.formUnion(resourceKeys(for: task)) }
-    internal func unlockResources(for task: ScheduledTask) { activeResources.subtract(resourceKeys(for: task)) }
+    internal func unlockResources(for task: ScheduledTask) {
+        activeResources.subtract(resourceKeys(for: task))
+        applyingUpdates.remove(task.id)
+        launchFileRecoveryTasks.remove(task.id)
+    }
 
     internal func conflictingTask(for task: ScheduledTask) -> ScheduledTask? {
         tasks.values.first { existing in
@@ -76,7 +88,7 @@ extension TaskScheduler {
         task.progress = nil
         task.outcome = nil
         task.error = detail
-        task.recovery = "请检查 AppData 恢复状态后重试"
+        task.recovery = L10n.text("请检查 AppData 恢复状态后重试")
         task.revision += 1
         tasks[taskID] = task
         downloadProgressDetails.removeValue(forKey: taskID)
@@ -92,10 +104,19 @@ extension TaskScheduler {
 
         // The execution has ended, but its side-effect resource remains held
         // until retryPersistence commits and verifies the terminal fact.
-        activeForeground = activeForeground == taskID ? nil : activeForeground
+        activeForeground.remove(taskID)
         activeBackground.remove(taskID)
         executionTasks.removeValue(forKey: taskID)
         wineSessionIDs.removeValue(forKey: taskID)
+    }
+
+    internal func gameLogContext(for task: ScheduledTask) async -> GameLogContext? {
+        guard let gameID = task.gameId, let game = await gameRegistry.getGame(by: gameID) else { return nil }
+        if task.type == .gameInstall {
+            // The built-in install operation downloads the mainland client.
+            return GameLogContext(gameID: game.id, gameType: game.type, region: .cn)
+        }
+        return GameLogContext.resolve(for: game, using: gameRegistry.fileSystemRepository)
     }
 
     internal func recordTaskEvent(
@@ -106,6 +127,9 @@ extension TaskScheduler {
         errorCategory: String = "none",
         messageCode: String
     ) async {
+        let scope: GameLogContext?
+        if let current = GameLogContext.current, current.gameID == task.gameId { scope = current }
+        else { scope = await gameLogContext(for: task) }
         await logWriter.record(.init(
             level: result == "failed" || result == "recoveryRequired" ? .error : result == "cancelled" ? .warning : .info,
             module: "TaskScheduler",
@@ -113,6 +137,8 @@ extension TaskScheduler {
             operationID: task.intentID,
             taskID: task.id.id,
             gameID: task.gameId,
+            gameType: scope?.gameType,
+            gameRegion: scope?.region,
             wineTag: task.context["tagName"],
             phase: phase,
             result: result,
@@ -155,7 +181,7 @@ extension TaskScheduler {
                   persisted.recovery == record.recovery,
                   (persisted.startedAt != nil) == (record.startedAt != nil),
                   (persisted.endedAt != nil) == (record.endedAt != nil) else {
-                throw SchedulerError.persistenceFailed("任务终态写入后重读不一致")
+                throw SchedulerError.persistenceFailed(L10n.text("任务终态写入后重读不一致"))
             }
         } catch let error as SchedulerError {
             throw error
@@ -180,11 +206,12 @@ extension TaskScheduler {
         let event = TaskEvent(sequence: sequence, snapshot: task, persistence: persistence)
         eventContinuation?.yield(event)
         for continuation in eventSubscribers.values { continuation.yield(event) }
+        let localizedPhase = L10n.text(task.phaseDescription)
         let progress = TaskProgress(
             taskId: task.id,
-            phase: task.phaseDescription,
+            phase: localizedPhase,
             progress: task.progress,
-            statusText: task.phaseDescription,
+            statusText: localizedPhase,
             download: downloadProgressDetails[task.id]
         )
         progressContinuation?.yield(progress)

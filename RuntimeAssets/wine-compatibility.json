@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "profiles": {
+    "wine-crossover-11.0-1-signed": {
+      "source": {
+        "repository": "RRichardsDev/winecx",
+        "revision": "686ba8b9978048a22087c77ade6a803b9a9515ce",
+        "sha256": "59afb4761ee9da69078f9aadca00607d288c5444d5c55e4e6a0c9421f60bfe0e",
+        "directory": "winecx-686ba8b9978048a22087c77ade6a803b9a9515ce"
+      },
+      "stock": {
+        "lib/wine/x86_64-unix/ntdll.so": "a56cc97e1cf9c6f861a8a6b1e1de84bd8265ced94189b7931f89b6c1fb6c95bb",
+        "lib/wine/x86_64-unix/win32u.so": "a3c812f2b09f911c547f05fca7c2b7d1317e34184186fa752050a44f0107d935",
+        "lib/wine/x86_64-unix/wine": "089e9da9a83df78984cad098160dc84e9d514f3c4af0e5f3d841e9bc99c07354",
+        "lib/wine/x86_64-unix/winebus.so": "8b749d6f24cb4bdefbfe2b65a2325d94d87655408698a798168ce462db385db0",
+        "lib/wine/x86_64-unix/winecoreaudio.so": "5dfed8be78a749398ad404dc86c1d845f51001b2fb43f62b8f32d0aae2600d0f",
+        "lib/wine/x86_64-unix/winemac.so": "61ab4fabe3beb557f87e806224dd3e84ead33a1c8b096b29e930cb7513e601e0",
+        "lib/wine/x86_64-windows/dinput8.dll": "9833bd62716a1e6e320bb0a94f30c9648c7d7edb9694c3182c8db69355e6869c",
+        "lib/wine/x86_64-windows/mmdevapi.dll": "272e57c4930906ce5640f124a9deaf70e7cd08d2e4b71077b479c45f4bc71e77",
+        "lib/wine/x86_64-windows/ntdll.dll": "066b34e12a3c0d13c42b36fff2dda8cb6d19eda72274b210fc34a9802f41d14e",
+        "lib/wine/x86_64-windows/winebus.sys": "9c07f844c5df573e78a9ea3a1e9639890513311a05924178891a7dfcbf3635fb"
+      },
+      "artifacts": {
+        "windowDriver": "wine-window/wine-crossover-11.0-1-signed/winemac.so",
+        "windowLoader": "wine-window/wine-crossover-11.0-1-signed/wine",
+        "audio": "wine-audio/wine-crossover-11.0-1-signed/winecoreaudio.so",
+        "hapticsUnixBus": "wine-dualsense/wine-crossover-11.0-1-signed/winebus.so",
+        "hapticsAudio": "wine-dualsense/wine-crossover-11.0-1-signed/winecoreaudio.so",
+        "hapticsWindowsBus": "wine-dualsense/wine-crossover-11.0-1-signed/winebus.sys",
+        "hapticsMMDevice": "wine-dualsense/wine-crossover-11.0-1-signed/mmdevapi.dll",
+        "input": "wine-dualsense/wine-crossover-11.0-1-signed/dinput8.dll",
+        "exit": "wine-exit/wine-crossover-11.0-1-signed/ntdll.dll"
+      },
+      "requirements": {
+        "windowDriver": [],
+        "windowLoader": [],
+        "audio": [],
+        "hapticsUnixBus": [],
+        "hapticsAudio": [],
+        "hapticsWindowsBus": [],
+        "hapticsMMDevice": [],
+        "input": [],
+        "exit": ["lib/wine/x86_64-unix/ntdll.so"]
+      },
+      "windowRegistration": {"entryPoint": "driver", "usesCrossOverLoaderPaths": true},
+      "graphicsEnvironment": "crossOver",
+      "prefixBootstrap": {"suppressOptionalInstallers": false, "timeoutSeconds": 60},
+      "providesMemoryDiagnostics": true,
+      "exitCleanupBuiltIn": false
+    },
+    "wineforge-11.22-0.6.0.9": {
+      "source": {
+        "repository": "Alien4042x/WineForge",
+        "revision": "ce7ab1bce69c9b65a1e43c96cd59b79f11a32d28",
+        "sha256": "1a87099816b573d05b79cc172c3db9c381fbb59950cfd2d0946da7bd9cae9a6b",
+        "directory": "WineForge-ce7ab1bce69c9b65a1e43c96cd59b79f11a32d28"
+      },
+      "stock": {
+        "lib/wine/x86_64-unix/dwrite.so": "8ffbafbf918dccc9582f386700335b14ebc697d03aa4bf5e99f77a39ff49116d",
+        "lib/wine/x86_64-unix/ntdll.so": "e16cfa4bfc34fac74b8f6c66f73d1d6c52415fa3b6d6732b3dfb32ba7b4b1dc4",
+        "lib/wine/x86_64-unix/win32u.so": "6234dd2a17c2841e8e82b62e9d432799891740b4bab59c4e033e377f213fd0c7",
+        "lib/wine/x86_64-unix/wine": "e8601ad93b8a2174252baef8c7f5ceddac8644b984d0918e25b02f812ea70e4e",
+        "lib/wine/x86_64-unix/winebus.so": "59099bcab67eb26b3ec28b50f7f548f288392aed41fefe9acbb38426701b502e",
+        "lib/wine/x86_64-unix/winecoreaudio.so": "b985dbe2322a271e236effb8ceda10123e72830a2326709195f724219ee506b9",
+        "lib/wine/x86_64-unix/winemac.so": "8d66dba735da4e4a62ef480cb0f691a9306a1d79212d5f905216dec7ea8c477a",
+        "lib/wine/x86_64-windows/dinput8.dll": "1c2fc96846ee27e9ef199026f6f014e852f5ff5c403891d69bcd3453af2ebeb6",
+        "lib/wine/x86_64-windows/dwrite.dll": "8808babb340f9e17510cf413f76840c9f916d38e68468bd07de98c52ca7fe464",
+        "lib/wine/x86_64-windows/mmdevapi.dll": "f92716f0d26e24d1f6f86676b7202e77c6cbeb77d29104992c652fa84173cc03",
+        "lib/wine/x86_64-windows/ntdll.dll": "82c90259406fc4dfc6052bba030f58b33af9cb0b8f0238e228a55d9cd3da355e",
+        "lib/wine/x86_64-windows/winebus.sys": "953f23a1e9d6e7fe77e1910eec0eebc8b551ed5ef836896089696775464ef694"
+      },
+      "artifacts": {
+        "windowDriver": "wine-window/wineforge-11.22-0.6.0.9/winemac.so",
+        "windowLoader": "wine-window/wineforge-11.22-0.6.0.9/wine",
+        "audio": "wine-audio/wineforge-11.22-0.6.0.9/winecoreaudio.so",
+        "hapticsUnixBus": "wine-dualsense/wineforge-11.22-0.6.0.9/winebus.so",
+        "hapticsAudio": "wine-dualsense/wineforge-11.22-0.6.0.9/winecoreaudio.so",
+        "hapticsWindowsBus": "wine-dualsense/wineforge-11.22-0.6.0.9/winebus.sys",
+        "hapticsMMDevice": "wine-dualsense/wineforge-11.22-0.6.0.9/mmdevapi.dll",
+        "input": "wine-dualsense/wineforge-11.22-0.6.0.9/dinput8.dll",
+        "passwordFallback": "wine-fonts/wineforge-11.22-0.6.0.9/dwrite.dll"
+      },
+      "requirements": {
+        "windowDriver": ["lib/wine/x86_64-unix/ntdll.so", "lib/wine/x86_64-unix/win32u.so"],
+        "windowLoader": ["lib/wine/x86_64-unix/ntdll.so"],
+        "audio": [],
+        "hapticsUnixBus": [],
+        "hapticsAudio": [],
+        "hapticsWindowsBus": [],
+        "hapticsMMDevice": [],
+        "input": [],
+        "exit": ["lib/wine/x86_64-unix/ntdll.so"],
+        "passwordFallback": ["lib/wine/x86_64-unix/dwrite.so"]
+      },
+      "windowRegistration": {"entryPoint": "loader", "usesCrossOverLoaderPaths": false},
+      "graphicsEnvironment": "componentDirectories",
+      "prefixBootstrap": {"suppressOptionalInstallers": true, "timeoutSeconds": 180},
+      "providesMemoryDiagnostics": false,
+      "exitCleanupBuiltIn": true
+    }
+  }
+}

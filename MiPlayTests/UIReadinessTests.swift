@@ -1,4 +1,5 @@
 // Source: Implementation maintenance split -> UI state and accessibility contracts
+import Combine
 import XCTest
 @testable import MiPlay
 
@@ -63,17 +64,23 @@ import XCTest
                 opened.urls.append(url)
                 return false
             }
+            var toasts: [ToastMessage] = []
+            let observation = model.toastCenter.messages.sink { toasts.append($0) }
             await model.openGameScreenshotDirectory(for: game.id)
+            observation.cancel()
             switch kind {
             case "missing":
-                XCTAssertTrue(model.errorMessage?.contains("尚未生成") == true)
+                XCTAssertNil(model.errorMessage)
+                XCTAssertEqual(toasts.map(\.title), [L10n.text("截图目录尚未生成，请先在游戏内保存截图。")])
                 XCTAssertFalse(FileManager.default.fileExists(atPath: screenshots.path))
                 XCTAssertTrue(opened.urls.isEmpty)
             case "file":
-                XCTAssertTrue(model.errorMessage?.contains("不是文件夹") == true)
+                XCTAssertEqual(model.errorMessage, L10n.text("无法打开截图目录：ScreenShot 路径不是文件夹。"))
+                XCTAssertTrue(toasts.isEmpty)
                 XCTAssertTrue(opened.urls.isEmpty)
             default:
-                XCTAssertTrue(model.errorMessage?.contains("访达") == true)
+                XCTAssertNil(model.errorMessage)
+                XCTAssertEqual(toasts.map(\.title), [L10n.text("无法在访达中打开截图目录，请稍后重试。")])
                 XCTAssertEqual(opened.urls, [screenshots])
             }
             XCTAssertEqual(counts.snapshot().0, 1)
@@ -101,7 +108,8 @@ import XCTest
             return true
         }
         await model.openGameScreenshotDirectory(for: game.id)
-        XCTAssertTrue(model.errorMessage?.contains("安全访问") == true)
+        let denied = GameFileSystemRepository.FileError.securityScopeDenied(directory.path)
+        XCTAssertEqual(model.errorMessage, L10n.text("无法打开截图目录：%@", denied.localizedDescription))
         XCTAssertEqual(counts.snapshot().0, 1)
         XCTAssertEqual(counts.snapshot().1, 0)
         XCTAssertTrue(opened.urls.isEmpty)
@@ -113,7 +121,7 @@ import XCTest
         XCTAssertEqual(counts.snapshot().0, 1)
         XCTAssertTrue(opened.urls.isEmpty)
         await model.openGameScreenshotDirectory(for: "not-located")
-        XCTAssertTrue(model.errorMessage?.contains("尚未定位") == true)
+        XCTAssertEqual(model.errorMessage, L10n.text("游戏尚未定位，请先定位游戏后再打开截图目录。"))
         XCTAssertTrue(opened.urls.isEmpty)
     }
 
@@ -250,6 +258,132 @@ import XCTest
         XCTAssertEqual(model.activeTaskId, taskB.id)
     }
 
+    func testLaunchHistoryStaysQuietAndUnexpectedExitShowsOneShortNotice() async throws {
+        var game = gameForDownloadPresentation()
+        game.lastLaunchFailure = "Previous session"
+        let fixture = try await makeScheduler(games: [game])
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger)
+        var notices: [ToastMessage] = []
+        let observation = model.toastCenter.messages.sink { notices.append($0) }
+        defer { observation.cancel() }
+        await model.initialize()
+        for task in await fixture.scheduler.allTaskSnapshots() where task.type == .versionCheck {
+            _ = try await waitForTask(task.id, scheduler: fixture.scheduler)
+        }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(notices.isEmpty)
+        XCTAssertEqual(model.primaryButtonState.action, .launch)
+
+        func waitForFailure(_ expected: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while model.selectedGame?.lastLaunchFailure != expected, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(model.selectedGame?.lastLaunchFailure, expected)
+        }
+
+        try await fixture.registry.recordLaunchFailure(id: game.id, detail: "Preflight error")
+        try await waitForFailure("Preflight error")
+        XCTAssertTrue(notices.isEmpty)
+        XCTAssertNil(model.errorMessage)
+
+        let exitCode: Int32 = 5
+        let failure = GameExitDiagnostic.summary(statusCode: exitCode, terminatedBySignal: false, output: "")
+        try await fixture.registry.transitionGame(id: game.id, to: .launching)
+        try await fixture.registry.recordLaunchConfirmed(id: game.id, date: Date())
+        try await fixture.registry.commitProcessExit(gameID: game.id, processID: UUID(), statusCode: exitCode,
+                                                     terminatedBySignal: false)
+        try await waitForFailure(failure)
+        XCTAssertEqual(notices.map(\.title), [L10n.text("游戏意外退出")])
+        XCTAssertEqual(notices.map(\.detail), [game.type.displayName])
+        XCTAssertNil(model.errorMessage)
+
+        try await fixture.registry.transitionGame(id: game.id, to: .launching)
+        try await fixture.registry.recordLaunchConfirmed(id: game.id, date: Date())
+        try await fixture.registry.commitProcessExit(gameID: game.id, processID: UUID(), statusCode: SIGKILL,
+                                                     terminatedBySignal: true)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while (model.selectedGame?.state != .installed || model.selectedGame?.lastLaunchFailure != nil),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testLaunchNoticesFollowTheirGameAndDoNotReplayOlderTasks() async throws {
+        let first = gameForDownloadPresentation()
+        let second = gameForDownloadPresentation(type: .zenlessZoneZero)
+        let fixture = try await makeScheduler(games: [first, second])
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger)
+        var notices: [ToastMessage] = []
+        let observation = model.toastCenter.messages.sink { notices.append($0) }
+        defer { observation.cancel() }
+        await model.initialize()
+        model.selectGame(id: second.id)
+        try await fixture.registry.recordLaunchFailure(id: first.id, detail: "Directory access expired",
+                                                      recoveryKind: .directoryAuthorization)
+        let start = Date()
+        var attempt = ScheduledTask(type: .gameLaunch, gameId: first.id, createdAt: start)
+        attempt.state = .failed
+        attempt.startedAt = start
+        attempt.error = "Directory access expired"
+        attempt.outcome = LaunchRecoveryKind.directoryAuthorization.rawValue
+        await model.project(attempt)
+        XCTAssertEqual(model.primaryButtonState.action, .launch)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(notices.map(\.title), [L10n.text("游戏目录权限未确认")])
+        XCTAssertEqual(notices.map(\.detail), [first.type.displayName])
+
+        model.selectGame(id: first.id)
+        XCTAssertEqual(model.primaryButtonState.action, .reauthorizeDirectory)
+
+        var stale = ScheduledTask(type: .gameLaunch, gameId: first.id, createdAt: start.addingTimeInterval(-1))
+        stale.state = .failed
+        stale.error = "Older launch failure"
+        stale.outcome = LaunchRecoveryKind.process.rawValue
+        await model.project(stale)
+        await model.project(attempt)
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertEqual(model.primaryButtonState.action, .reauthorizeDirectory)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testAutomaticFileRepairShowsProgressOnceAndReturnsToPlay() async throws {
+        let game = gameForDownloadPresentation()
+        let fixture = try await makeScheduler(games: [game])
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger)
+        var notices: [ToastMessage] = []
+        let observation = model.toastCenter.messages.sink { notices.append($0) }
+        defer { observation.cancel() }
+        await model.initialize()
+        var task = ScheduledTask(type: .gameLaunch, gameId: game.id)
+        task.state = .running
+        task.phaseDescription = "正在修复游戏文件"
+        await model.project(task)
+        XCTAssertEqual(model.primaryButtonState.label, L10n.text("恢复中"))
+        XCTAssertEqual(model.primaryOperationProgress?.title, L10n.text("正在修复游戏文件"))
+        XCTAssertTrue(notices.isEmpty)
+
+        task.state = .completed
+        task.outcome = "filesRepaired"
+        task.revision += 1
+        await model.project(task)
+        await model.project(task)
+        XCTAssertEqual(model.primaryButtonState.action, .launch)
+        XCTAssertNil(model.launchProgress)
+        XCTAssertEqual(notices.map(\.title), [L10n.text("游戏文件已修复")])
+        XCTAssertNil(model.errorMessage)
+        let launched = await fixture.registry.getGame(by: game.id)
+        XCTAssertNil(launched?.lastLaunchDate)
+    }
+
     func testLaunchEnvironmentScopeSurvivesRestartAndLegacyDefaultsStayShared() async throws {
         let a = gameForDownloadPresentation()
         let b = gameForDownloadPresentation(type: .zenlessZoneZero)
@@ -272,13 +406,15 @@ import XCTest
         XCTAssertTrue(legacy.wineLaunchScopes.isEmpty)
     }
 
-    func testPredownloadDiscoveryAndSubmissionKeepInstalledGameState() async throws {
+    func testPredownloadDiscoveryAndSubmissionKeepRunningGameState() async throws {
         let game = gameForDownloadPresentation()
         let fixture = try await makeScheduler(games: [game])
+        try await fixture.registry.transitionGame(id: game.id, to: .launching)
+        try await fixture.registry.transitionGame(id: game.id, to: .running)
         let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
                                      persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
-                                     logWriter: fixture.logger, predownloadLookup: { type in
-            type == .genshinImpact ? "2.0.0" : nil
+                                     logWriter: fixture.logger, predownloadLookup: { type, sourceVersion in
+            type == .genshinImpact && sourceVersion == "1.0.0" ? "2.0.0" : nil
         })
         await model.refreshGames()
         await model.refreshPredownloadAvailability(for: .genshinImpact)
@@ -289,7 +425,7 @@ import XCTest
         let task = try XCTUnwrap(tasks.first { $0.type == .gamePredownload })
         XCTAssertEqual(task.context["predownloadVersion"], "2.0.0")
         let snapshot = await fixture.registry.getGame(by: game.id)
-        XCTAssertEqual(snapshot?.state, .installed)
+        XCTAssertEqual(snapshot?.state, .running)
         XCTAssertEqual(snapshot?.version, "1.0.0")
         var running = game
         running.state = .running
@@ -316,6 +452,217 @@ import XCTest
         game.location?.bookmarkData = Data("different-bookmark".utf8)
         XCTAssertFalse(GameDownloadPresentation.canResume(task, for: game))
     }
+
+    func testPredownloadResumeKeepsLastKnownOfferOnErrorButRejectsObsoleteTargets() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let bookmark = Data([1])
+        var game = gameForDownloadPresentation()
+        game.location?.bookmarkData = bookmark
+        game.location?.lastKnownPath = directory.path
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: directory, isStale: false) },
+            refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in }
+        ))
+        let probe = PredownloadOfferProbe()
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger, predownloadLookup: { type, _ in try await probe.lookup(type) })
+        await model.refreshGames()
+        var paused = ScheduledTask(type: .gamePredownload, gameId: game.id, context: [
+            "predownloadVersion": "2.0.0", "predownloadLocationBookmark": bookmark.base64EncodedString(),
+            "predownloadLocationPath": directory.path
+        ])
+        paused.state = .cancelled
+        await model.projectGameDownload(paused)
+
+        await probe.set(.offer("2.0.0"), for: game.type)
+        await model.refreshPredownloadAvailability(for: game.type)
+        XCTAssertEqual(model.availablePredownloadVersion(for: game.id), "2.0.0")
+        XCTAssertTrue(model.canResumeGameDownload(for: game.id))
+
+        await probe.set(.unavailable, for: game.type)
+        await model.refreshPredownloadAvailability(for: game.type)
+        XCTAssertEqual(model.availablePredownloadVersion(for: game.id), "2.0.0")
+        XCTAssertTrue(model.canResumeGameDownload(for: game.id))
+
+        await probe.set(.offer("3.0.0"), for: game.type)
+        await model.refreshPredownloadAvailability(for: game.type)
+        XCTAssertEqual(model.availablePredownloadVersion(for: game.id), "3.0.0")
+        XCTAssertFalse(model.canResumeGameDownload(for: game.id))
+
+        await probe.set(.offer(nil), for: game.type)
+        await model.refreshPredownloadAvailability(for: game.type)
+        XCTAssertNil(model.availablePredownloadVersion(for: game.id))
+        XCTAssertFalse(model.canResumeGameDownload(for: game.id))
+
+        await probe.set(.unavailable, for: game.type)
+        await model.refreshPredownloadAvailability(for: game.type)
+        XCTAssertNil(model.availablePredownloadVersion(for: game.id))
+        XCTAssertFalse(model.canResumeGameDownload(for: game.id))
+    }
+
+    func testPredownloadDiscoveryAnnouncesOncePerGameAndVersionAndKeepsRailOffers() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let types: [GameType] = [.genshinImpact, .zenlessZoneZero]
+        let games = try types.enumerated().map { index, type in
+            let location = directory.appendingPathComponent(type.rawValue, isDirectory: true)
+            try FileManager.default.createDirectory(at: location, withIntermediateDirectories: false)
+            var game = gameForDownloadPresentation(type: type)
+            game.location?.bookmarkData = Data([UInt8(index + 1)])
+            game.location?.lastKnownPath = location.path
+            return game
+        }
+        let fixture = try await makeScheduler(games: games, bookmarkResolver: BookmarkResolver(
+            resolve: { data in
+                guard let index = data.first.map({ Int($0) - 1 }), types.indices.contains(index) else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                return .init(url: directory.appendingPathComponent(types[index].rawValue, isDirectory: true), isStale: false)
+            },
+            refresh: { url, _ in Data([url.lastPathComponent == types[0].rawValue ? 1 : 2]) },
+            startAccessing: { _ in true }, stopAccessing: { _ in }
+        ))
+        let probe = PredownloadOfferProbe()
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger, predownloadLookup: { type, _ in try await probe.lookup(type) })
+        var messages: [ToastMessage] = []
+        let observation = model.toastCenter.messages.sink { messages.append($0) }
+        defer { observation.cancel() }
+        await model.refreshGames()
+
+        for type in types {
+            await probe.set(.offer("2.0.0"), for: type)
+            await model.refreshPredownloadAvailability(for: type)
+        }
+        let expectedOffers = Dictionary(uniqueKeysWithValues: types.map { ($0.rawValue, "2.0.0") })
+        XCTAssertEqual(model.unstartedPredownloadVersions, expectedOffers)
+        XCTAssertTrue(messages.isEmpty, "Offers wait for the launcher to be ready to announce them")
+
+        model.announcePredownloadOffers()
+        model.selectGame(id: games[1].id)
+        model.announcePredownloadOffers()
+        XCTAssertEqual(messages.map(\.title), Array(repeating: L10n.text("可预下载 %@", "2.0.0"), count: 2))
+        XCTAssertEqual(Set(messages.compactMap(\.detail)), Set(types.map(\.displayName)))
+        XCTAssertTrue(messages.allSatisfy { $0.kind == .information })
+        XCTAssertEqual(model.unstartedPredownloadVersions, expectedOffers)
+
+        let first = games[0]
+        let path = try XCTUnwrap(first.location?.lastKnownPath)
+        var task = ScheduledTask(type: .gamePredownload, gameId: first.id, context: [
+            "predownloadVersion": "2.0.0", "predownloadLocationPath": path
+        ])
+        task.state = .running
+        await model.projectGameDownload(task)
+        XCTAssertEqual(model.unstartedPredownloadVersions, [games[1].id: "2.0.0"])
+        task.state = .completed
+        task.outcome = "gamePredownloaded"
+        await model.projectGameDownload(task)
+        XCTAssertEqual(model.unstartedPredownloadVersions, [games[1].id: "2.0.0"])
+
+        await probe.set(.offer("3.0.0"), for: first.type)
+        await model.refreshPredownloadAvailability(for: first.type)
+        model.announcePredownloadOffers()
+        model.announcePredownloadOffers()
+        let discoveries = messages.filter { $0.kind == .information }
+        XCTAssertEqual(discoveries.map(\.title), [L10n.text("可预下载 %@", "2.0.0"), L10n.text("可预下载 %@", "2.0.0"),
+                                                L10n.text("可预下载 %@", "3.0.0")])
+        XCTAssertEqual(discoveries.last?.detail, first.type.displayName)
+        XCTAssertEqual(model.unstartedPredownloadVersions, [first.id: "3.0.0", games[1].id: "2.0.0"])
+    }
+
+    func testDownloadToastsAnnounceLiveCompletionAndPauseOnlyOnce() async throws {
+        let game = gameForDownloadPresentation()
+        let path = try XCTUnwrap(game.location?.lastKnownPath)
+        let context = ["predownloadVersion": "2.0.0", "predownloadLocationPath": path]
+        let fixture = try await makeScheduler(games: [game])
+        let history = PersistedTaskRecord(
+            id: "old-predownload", type: ScheduledTaskType.gamePredownload.rawValue,
+            gameID: game.id, status: ScheduledTaskState.completed.rawValue,
+            phase: "预下载完成（2.0.0）", progress: 1, outcome: "gamePredownloaded", error: nil, recovery: nil,
+            createdAt: Date(timeIntervalSince1970: 1), context: context
+        )
+        try await fixture.persistence.updateAppData { $0.taskHistory.append(history) }
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger)
+        var toasts: [ToastMessage] = []
+        let observation = model.toastCenter.messages.sink { toasts.append($0) }
+        defer { observation.cancel() }
+
+        await model.initialize()
+        XCTAssertEqual(model.gameDownloadTasks[game.id]?.id, ScheduledTaskID(history.id))
+        XCTAssertTrue(toasts.isEmpty)
+
+        var completed = ScheduledTask(type: .gamePredownload, gameId: game.id, context: context)
+        completed.state = .completed
+        completed.outcome = "gamePredownloaded"
+        await model.projectGameDownload(completed)
+        await model.projectGameDownload(completed)
+        XCTAssertEqual(toasts.map(\.title), [L10n.text("预下载完成（%@）", "2.0.0")])
+
+        let pending = ScheduledTask(type: .gamePredownload, gameId: game.id, context: context)
+        try await fixture.scheduler.commit(pending)
+        await model.projectGameDownload(pending)
+        await model.cancelGameDownload(for: game.id)
+        let paused = try await fixture.scheduler.taskSnapshot(id: pending.id)
+        XCTAssertEqual(paused.state, .cancelled)
+        await model.projectGameDownload(pending)
+        XCTAssertEqual(model.gameDownloadTasks[game.id]?.state, .cancelled)
+        await model.projectGameDownload(paused)
+        XCTAssertEqual(toasts.map(\.title), [L10n.text("预下载完成（%@）", "2.0.0"), L10n.text("预下载已暂停")])
+        XCTAssertEqual(toasts.map(\.detail), [game.type.displayName, game.type.displayName])
+    }
+
+    func testUpdateResumeBindsOriginalDirectoryAcrossGrantRefreshAndRelocation() throws {
+        let directory = try makeTemporaryDirectory()
+        let other = try makeTemporaryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: other)
+        }
+        let repository = GameFileSystemRepository(bookmarkResolver: BookmarkResolver(
+            resolve: { token in
+                switch token {
+                case Data([1]), Data([2]): return .init(url: directory, isStale: false)
+                case Data([3]): return .init(url: other, isStale: false)
+                default: throw CocoaError(.fileReadCorruptFile)
+                }
+            },
+            refresh: { _, _ in Data([2]) }, startAccessing: { _ in true }, stopAccessing: { _ in }
+        ))
+        var game = gameForDownloadPresentation()
+        game.location?.bookmarkData = Data([1])
+        game.location?.lastKnownPath = directory.path
+        let initial = try GameDownloadPresentation.updateDownloadContext(for: game, confirmedMainland: false, confirmationBookmark: nil)
+        var previous = ScheduledTask(type: .gameUpdate, gameId: game.id, context: initial)
+        previous.state = .cancelled
+        XCTAssertEqual(previous.context["updateLocationBookmark"], Data([1]).base64EncodedString())
+
+        game.location?.bookmarkData = Data([2])
+        XCTAssertTrue(GameDownloadPresentation.canResume(previous, for: game, using: repository))
+        let refreshed = try GameDownloadPresentation.resumedUpdateContext(from: previous, game: game, confirmedMainland: false,
+                                                                        confirmationBookmark: nil, repository: repository)
+        XCTAssertEqual(refreshed["updateLocationBookmark"], Data([2]).base64EncodedString())
+
+        game.location?.bookmarkData = Data([3])
+        XCTAssertFalse(GameDownloadPresentation.canResume(previous, for: game, using: repository),
+                       "An unchanged display path cannot authorize another directory")
+        XCTAssertThrowsError(try GameDownloadPresentation.resumedUpdateContext(from: previous, game: game, confirmedMainland: false,
+                                                                              confirmationBookmark: nil, repository: repository))
+
+        var legacy = ScheduledTask(type: .gameUpdate, gameId: game.id, context: ["confirmedLocationBookmark": Data([1]).base64EncodedString()])
+        legacy.state = .cancelled
+        XCTAssertFalse(GameDownloadPresentation.canResume(legacy, for: game, using: repository))
+        var unbound = ScheduledTask(type: .gameUpdate, gameId: game.id)
+        unbound.state = .cancelled
+        let upgraded = try GameDownloadPresentation.resumedUpdateContext(from: unbound, game: game, confirmedMainland: false,
+                                                                        confirmationBookmark: nil, repository: repository)
+        XCTAssertEqual(upgraded["updateLocationBookmark"], Data([3]).base64EncodedString())
+    }
+
     func testLocateInterruptedTransactionRegistersRecoveryWithoutExecutable() async throws {
         let parent = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: parent) }
@@ -436,20 +783,71 @@ import XCTest
         XCTAssertFalse(UnitTestHost.isEnabled(environment: ["MIPLAY_UNIT_TEST_HOST": "0"]))
     }
 
-    func testIntegrityPresentationNeverShowsOldEvidenceForUnfinishedOrFailedTask() {
-        var task = ScheduledTask(type: .versionCheck, gameId: GameType.genshinImpact.rawValue,
-                                 context: ["fileVerification": "true"])
-        XCTAssertEqual(IntegrityCheckPresentation.status(for: nil), .showEvidence)
-        XCTAssertEqual(IntegrityCheckPresentation.status(for: task), .inProgress)
-        task.state = .running
-        XCTAssertEqual(IntegrityCheckPresentation.status(for: task), .inProgress)
-        task.state = .failed
-        task.error = "读取清单失败"
-        XCTAssertEqual(IntegrityCheckPresentation.status(for: task), .failed("读取清单失败"))
-        task.state = .cancelled
-        XCTAssertEqual(IntegrityCheckPresentation.status(for: task), .cancelled)
-        task.state = .completed
-        XCTAssertEqual(IntegrityCheckPresentation.status(for: task), .showEvidence)
+    func testIntegrityToastIgnoresHistoryAndWaitsForRepairAuthorization() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("game.bin")
+        try Data("hello".utf8).write(to: file)
+        var game = gameForDownloadPresentation(type: .honkaiStarRail)
+        game.location?.lastKnownPath = directory.path
+        game.location?.scope = .readOnly
+        let bookmark = try XCTUnwrap(game.location?.bookmarkData)
+        let fixture = try await makeScheduler(games: [game], integrityManifests: [.honkaiStarRail: .init(
+            gameID: game.id, version: game.version,
+            files: ["game.bin": "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824"]
+        )], bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: directory, isStale: false) },
+            refresh: { _, _ in bookmark },
+            startAccessing: { _ in true }, stopAccessing: { _ in }
+        ))
+        let historicTask = try await fixture.scheduler.enqueue(type: .integrityVerification, gameId: game.id)
+        let historicOutcome = try await waitForTask(historicTask, scheduler: fixture.scheduler).outcome
+        XCTAssertEqual(historicOutcome, FileIntegrityVerifier.VerificationStatus.passed.rawValue)
+
+        let repository = await fixture.registry.fileSystemRepository
+        let model = makeDownloadSettingsModel(fixture: fixture, repository: repository)
+        var messages: [ToastMessage] = []
+        let subscription = model.toastCenter.messages.sink { messages.append($0) }
+        defer { subscription.cancel() }
+        await model.loadSettings()
+        XCTAssertTrue(messages.isEmpty)
+
+        await model.verifyGameFiles(for: game.id)
+        let verifiedTask = try XCTUnwrap(model.integrityCheckTasks[game.id])
+        XCTAssertNotEqual(verifiedTask.id, historicTask)
+        _ = try await waitForTask(verifiedTask.id, scheduler: fixture.scheduler)
+        let verificationDeadline = ContinuousClock.now + .seconds(2)
+        while messages.isEmpty, ContinuousClock.now < verificationDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await model.loadSettings()
+        XCTAssertEqual(messages.count, 1)
+        XCTAssertTrue(messages.first?.kind == .success)
+
+        try Data("changed".utf8).write(to: file, options: [.atomic])
+        await model.verifyGameFiles(for: game.id)
+        let authorizationDeadline = ContinuousClock.now + .seconds(2)
+        while model.integrityRepairAuthorization == nil, ContinuousClock.now < authorizationDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let request = try XCTUnwrap(model.integrityRepairAuthorization)
+        XCTAssertEqual(request.gameID, game.id)
+        XCTAssertEqual(request.directory?.resolvingSymlinksInPath(), directory.resolvingSymlinksInPath())
+        XCTAssertTrue(model.isVerifyingFiles(for: game.id))
+        XCTAssertEqual(messages.count, 1)
+        await model.verifyGameFiles(for: game.id)
+        await model.completeIntegrityRepairAuthorization(request, directory: nil)
+        await model.completeIntegrityRepairAuthorization(request, directory: nil)
+        await model.loadSettings()
+        XCTAssertNil(model.integrityRepairAuthorization)
+        XCTAssertFalse(model.isVerifyingFiles(for: game.id))
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertEqual(messages.last?.title, L10n.text("修复已取消"))
+        let tasks = await fixture.scheduler.allTaskSnapshots()
+        XCTAssertEqual(tasks.filter { $0.type == .integrityVerification }.count, 3)
+        XCTAssertFalse(tasks.contains { $0.type == .gameRepair })
+        XCTAssertEqual(try Data(contentsOf: file), Data("changed".utf8))
+        XCTAssertNil(model.errorMessage)
     }
 
     func testRefreshPreservesInterruptedUpdateWithRevokedScopeOrMissingExecutable() async throws {
@@ -535,7 +933,7 @@ import XCTest
             let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
                                          persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
                                          logWriter: fixture.logger)
-            await model.refreshGames()
+            await model.initialize()
             model.selectGame(id: game.id)
 
             var prompts = 0
@@ -577,6 +975,8 @@ import XCTest
         game.location?.lastKnownPath = original.path
         let store = PersistenceStore(baseURL: try makeTemporaryDirectory())
         let registry = try await registryForDirectoryAuthorizationTests(game: game, store: store)
+        let recovery = RecoveryRecord(kind: "bookmarkRefresh", gameID: game.id, phase: "bookmarkWrite", detail: "Test")
+        try await store.appendRecoveryRecord(recovery)
         let before = await registry.getGame(by: game.id)
         let persistedBefore = try await store.readAppData().games
         do {
@@ -589,6 +989,16 @@ import XCTest
         let persistedAfter = try await store.readAppData().games
         XCTAssertEqual(after, before)
         XCTAssertEqual(persistedAfter, persistedBefore)
+        let pendingBefore = await registry.pendingRecoveryRecords(gameID: game.id)
+        XCTAssertTrue(pendingBefore.contains { $0.id == recovery.id })
+
+        let authorizedOriginal = try directoryURLWithNativeSecurityScope(original)
+        try await registry.reauthorizePendingGame(id: game.id, selectedURL: authorizedOriginal)
+        let recovered = await registry.getGame(by: game.id)
+        let pendingAfter = await registry.pendingRecoveryRecords(gameID: game.id)
+        XCTAssertEqual(recovered?.state, .gameUpdating, "Renewing authorization does not complete the update")
+        XCTAssertEqual(recovered?.location?.scope, .readWrite)
+        XCTAssertFalse(pendingAfter.contains { $0.id == recovery.id })
     }
 
     func testLocateGameCommitsInstalledVersionWithLocationAtomicallyAndRollsBackOnFailure() async throws {
@@ -604,6 +1014,12 @@ import XCTest
             game.lastMetadata = nil
             let store = PersistenceStore(baseURL: try makeTemporaryDirectory())
             let registry = try await registryForDirectoryAuthorizationTests(game: game, store: store)
+            let targetGameID = game.id
+            let unrelatedGameID = GameType.zenlessZoneZero.rawValue
+            let bookmarkRecovery = RecoveryRecord(kind: "bookmarkRefresh", gameID: targetGameID, phase: "bookmarkWrite", detail: "Test")
+            let otherGameRecovery = RecoveryRecord(kind: "bookmarkRefresh", gameID: unrelatedGameID, phase: "bookmarkWrite", detail: "Test")
+            let otherKindRecovery = RecoveryRecord(kind: "processExit", gameID: targetGameID, phase: "exit", detail: "Test")
+            try await store.updateAppData { $0.recoveryRecords = [bookmarkRecovery, otherGameRecovery, otherKindRecovery] }
             let before = await registry.getGame(by: game.id)
             let persistedBefore = try await store.readAppData().games
             let stream = await registry.makeEventStream()
@@ -614,10 +1030,14 @@ import XCTest
                 XCTAssertEqual(installed.state, .installed)
                 XCTAssertEqual(installed.version, "9.9.9")
                 XCTAssertNotNil(installed.location?.bookmarkData)
-                let persisted = try await store.readAppData().games.first(where: { $0.id == game.id })
+                let data = try await store.readAppData()
+                let persisted = data.games.first(where: { $0.id == game.id })
                 XCTAssertEqual(persisted?.state, .installed)
                 XCTAssertEqual(persisted?.version, "9.9.9")
                 XCTAssertEqual(persisted?.location?.bookmarkData, installed.location?.bookmarkData)
+                XCTAssertNotNil(data.recoveryRecords.first(where: { $0.id == bookmarkRecovery.id })?.resolvedAt)
+                XCTAssertTrue(data.recoveryRecords.contains { $0.id == otherGameRecovery.id && $0.resolvedAt == nil })
+                XCTAssertTrue(data.recoveryRecords.contains { $0.id == otherKindRecovery.id && $0.resolvedAt == nil })
                 var events = stream.makeAsyncIterator()
                 let event = await events.next()
                 XCTAssertEqual(event?.game.state, .installed)
@@ -625,9 +1045,13 @@ import XCTest
             } catch {
                 guard failWrite else { throw error }
                 let after = await registry.getGame(by: game.id)
-                let persistedAfter = try await store.readAppData().games
+                let data = try await store.readAppData()
                 XCTAssertEqual(after, before)
-                XCTAssertEqual(persistedAfter, persistedBefore)
+                XCTAssertEqual(after?.state, before?.state)
+                XCTAssertEqual(after?.location, before?.location)
+                XCTAssertEqual(after?.version, before?.version)
+                XCTAssertEqual(data.games, persistedBefore)
+                XCTAssertTrue(data.recoveryRecords.contains { $0.id == bookmarkRecovery.id && $0.resolvedAt == nil })
             }
         }
     }
@@ -695,10 +1119,11 @@ import XCTest
         relocated.lastKnownPath = "/tmp/different-directory"
         try await fixture.registry.updateResolvedLocation(id: game.id, location: relocated)
 
+        let relocatedError = GameRegistry.RegistrationError.permissionRequired(L10n.text("游戏目录已变化，请重新确认当前目录的国服身份。"))
         await model.updateGame(for: game.id, confirmedMainland: true, confirmedLocationBookmark: capturedBookmark)
-        XCTAssertTrue(model.errorMessage?.contains("目录已变化") == true)
+        XCTAssertEqual(model.errorMessage, relocatedError.localizedDescription)
         await model.resumeGameDownload(for: game.id, confirmedMainland: true, confirmedLocationBookmark: capturedBookmark)
-        XCTAssertTrue(model.errorMessage?.contains("目录已变化") == true)
+        XCTAssertEqual(model.errorMessage, relocatedError.localizedDescription)
         let tasks = await fixture.scheduler.allTaskSnapshots()
         XCTAssertEqual(tasks.filter { $0.type == .gameUpdate }.count, 1, "旧弹窗确认不能授权新目录")
         XCTAssertEqual(tasks.first(where: { $0.type == .gameUpdate })?.id.id, oldID)
@@ -810,6 +1235,11 @@ import XCTest
         )
         try await store.writeAppData(AppData(games: [game], taskHistory: [record]))
         let fixture = try await makeScheduler(store: store)
+        let home = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                    persistenceStore: store, taskScheduler: fixture.scheduler, logWriter: fixture.logger)
+        await home.initialize()
+        home.selectGame(id: game.id)
+        XCTAssertEqual(home.primaryButtonState.action, .resumeDownload)
         let repository = GameFileSystemRepository(bookmarkResolver: BookmarkResolver(
             resolve: { _ in .init(url: directory, isStale: true) }, refresh: { _, _ in Data([2]) },
             startAccessing: { _ in true }, stopAccessing: { _ in }
@@ -849,7 +1279,7 @@ import XCTest
         await model.resumeGameDownload(for: game.id)
         let before = await fixture.scheduler.allTaskSnapshots()
         XCTAssertEqual(before.filter { $0.type == .gameUpdate }.count, 1)
-        XCTAssertTrue(model.errorMessage?.contains("确认") == true)
+        XCTAssertEqual(model.errorMessage, L10n.text("此游戏目录的区服尚未确认，继续更新前请再次确认国服身份。"))
         await model.resumeGameDownload(for: game.id, confirmedMainland: true, confirmedLocationBookmark: game.location?.bookmarkData)
         let after = await fixture.scheduler.allTaskSnapshots()
         let resumed = try XCTUnwrap(after.first(where: { $0.type == .gameUpdate && $0.id.id != oldID }))
@@ -895,7 +1325,7 @@ import XCTest
         XCTAssertEqual(GameDownloadPresentation.mainlandEligibility(for: unknown), .unsupported)
     }
 
-    func testGameDownloadUICanRecoverInterruptedUpdateButBlocksActiveOrRunningGame() {
+    func testGameDownloadUICanRecoverInterruptedUpdateAndDownloadWhilePlaying() {
         var game = gameForDownloadPresentation()
         game.state = .gameUpdating
         XCTAssertTrue(GameDownloadPresentation.canSubmitUpdate(for: game), "中断后的更新必须允许手动恢复")
@@ -908,7 +1338,10 @@ import XCTest
         task.state = .cancelled
         XCTAssertTrue(GameDownloadPresentation.canSubmitUpdate(for: game, task: task))
         game.state = .running
-        XCTAssertFalse(GameDownloadPresentation.canSubmitUpdate(for: game, task: task))
+        XCTAssertTrue(GameDownloadPresentation.canSubmitUpdate(for: game, task: task))
+        XCTAssertTrue(GameDownloadPresentation.hasAvailableUpdate(game))
+        game.version = "2.0.0"
+        XCTAssertFalse(GameDownloadPresentation.hasAvailableUpdate(game), "Old evidence cannot offer the installed version again")
     }
 
     func testGameDownloadProjectionRejectsLateEventsFromPreviousTask() {
@@ -960,7 +1393,7 @@ import XCTest
         await model.updateGame(for: game.id)
         let beforeConfirmation = await fixture.scheduler.allTaskSnapshots()
         XCTAssertFalse(beforeConfirmation.contains(where: { $0.type == .gameUpdate }))
-        XCTAssertTrue(model.errorMessage?.contains("确认") == true)
+        XCTAssertEqual(model.errorMessage, L10n.text("此游戏目录的区服尚未确认，请先确认它属于国服官方客户端。"))
 
         // The intentionally invalid fixture bookmark fails before file access or
         // network activity, while preserving the user's explicit choice in the receipt.
@@ -971,24 +1404,203 @@ import XCTest
         XCTAssertNotEqual(submitted?.state, .completed)
     }
 
+    func testMissingGameVolumeVersionCheckStaysInGameSettings() async throws {
+        var starRail = gameForDownloadPresentation(type: .honkaiStarRail)
+        starRail.location?.lastKnownPath = "/Volumes/MiPlayTests-Unmounted/Star Rail"
+        let genshin = gameForDownloadPresentation()
+        let fixture = try await makeScheduler(games: [starRail, genshin], bookmarkResolver: BookmarkResolver(
+            resolve: { _ in throw CocoaError(.fileNoSuchFile) },
+            refresh: { _, _ in throw CocoaError(.fileNoSuchFile) },
+            startAccessing: { _ in false }, stopAccessing: { _ in }
+        ))
+        let repository = await fixture.registry.fileSystemRepository
+        let model = SettingsViewModel(
+            systemDetector: SystemEnvironmentDetector(), wineVersionManager: fixture.wineManager,
+            gameRegistry: fixture.registry, fileSystemRepository: repository,
+            taskScheduler: fixture.scheduler,
+            performanceOptionManager: PerformanceOptionManager(persistenceStore: fixture.persistence, logWriter: fixture.logger)
+        )
+        await model.loadSettings()
+
+        let id = try await fixture.scheduler.enqueue(type: .versionCheck, gameId: starRail.id)
+        let failure = try await waitForTask(id, scheduler: fixture.scheduler)
+        XCTAssertEqual(failure.state, .failed)
+        XCTAssertNotNil(failure.error)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while model.versionCheckFailure(for: starRail.id) == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let gameFailure = try XCTUnwrap(model.versionCheckFailure(for: starRail.id))
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(model.versionCheckFailure(for: genshin.id))
+        XCTAssertEqual(model.managedGames.first(where: { $0.id == genshin.id })?.state, .installed)
+
+        await model.loadSettings()
+        XCTAssertEqual(model.versionCheckFailure(for: starRail.id), gameFailure)
+        XCTAssertNil(model.errorMessage)
+        let persisted = try await fixture.persistence.readAppData()
+        XCTAssertEqual(persisted.games.first(where: { $0.id == starRail.id })?.location, starRail.location)
+    }
+
     func testPausedContentTasksOfferPauseAndContinueWithoutClaimingCompletion() {
         var update = ScheduledTask(type: .gameUpdate, gameId: GameType.genshinImpact.rawValue)
         update.state = .cancelled
-        XCTAssertEqual(GameDownloadPresentation.pauseButtonLabel(for: update), "暂停")
-        XCTAssertEqual(GameDownloadPresentation.resumeButtonLabel(for: update), "继续更新")
-        XCTAssertTrue(GameDownloadPresentation.pausedMessage(for: update).contains("无法启动游戏"))
+        XCTAssertEqual(GameDownloadPresentation.pauseButtonLabel(for: update), L10n.text("暂停"))
+        XCTAssertEqual(GameDownloadPresentation.resumeButtonLabel(for: update), L10n.text("继续更新"))
+        XCTAssertEqual(GameDownloadPresentation.pausedMessage(for: update), L10n.text("更新下载已暂停"))
+        var mixed = gameForDownloadPresentation()
+        mixed.state = .gameUpdating
+        XCTAssertEqual(GameDownloadPresentation.pausedMessage(for: update, game: mixed),
+                       L10n.text("更新已暂停，已完成的安装进度会在继续时重新校验。更新完成前无法启动游戏。"))
+        XCTAssertFalse(GameDownloadPresentation.canPause(update))
+        update.state = .running
         update.phaseDescription = "正在分批安装游戏文件"
         XCTAssertNotEqual(update.cancellationPolicy, .notCancellable)
+        XCTAssertTrue(GameDownloadPresentation.canPause(update))
+        update.phaseDescription = "正在暂停…"
+        XCTAssertFalse(GameDownloadPresentation.canPause(update))
         update.phaseDescription = ScheduledTask.sophonCommitPhaseDescription
         XCTAssertEqual(update.cancellationPolicy, .notCancellable)
+        XCTAssertFalse(GameDownloadPresentation.canPause(update))
 
         let install = ScheduledTask(type: .gameInstall, gameId: update.gameId)
-        XCTAssertEqual(GameDownloadPresentation.pauseButtonLabel(for: install), "暂停")
-        XCTAssertEqual(GameDownloadPresentation.resumeButtonLabel(for: install), "继续安装")
-        XCTAssertTrue(GameDownloadPresentation.pausedMessage(for: install).contains("已下载"))
-        let predownload = ScheduledTask(type: .gamePredownload, gameId: update.gameId)
-        XCTAssertEqual(GameDownloadPresentation.pauseButtonLabel(for: predownload), "取消")
-        XCTAssertEqual(GameDownloadPresentation.resumeButtonLabel(for: predownload), "继续预下载")
+        XCTAssertEqual(GameDownloadPresentation.pauseButtonLabel(for: install), L10n.text("暂停"))
+        XCTAssertEqual(GameDownloadPresentation.resumeButtonLabel(for: install), L10n.text("继续安装"))
+        XCTAssertEqual(GameDownloadPresentation.pausedMessage(for: install), L10n.text("安装已暂停，已下载的资源会在继续时重新校验。"))
+        var predownload = ScheduledTask(type: .gamePredownload, gameId: update.gameId)
+        XCTAssertEqual(GameDownloadPresentation.pauseButtonLabel(for: predownload), L10n.text("暂停"))
+        XCTAssertEqual(GameDownloadPresentation.pausedMessage(for: predownload), L10n.text("预下载已暂停"))
+        XCTAssertEqual(GameDownloadPresentation.resumeButtonLabel(for: predownload), L10n.text("继续预下载"))
+        XCTAssertTrue(GameDownloadPresentation.canPause(predownload))
+        predownload.state = .running
+        predownload.phaseDescription = "正在清理"
+        XCTAssertFalse(GameDownloadPresentation.canPause(predownload))
+    }
+
+    func testOperationProgressOnlyShowsMeasurementsForTheDisplayedTaskAndPhase() {
+        var task = ScheduledTask(type: .gameUpdate, gameId: GameType.genshinImpact.rawValue)
+        task.state = .running
+        task.phaseDescription = "正在下载游戏资源"
+        task.progress = 0.4
+        let tick = TaskProgress(taskId: task.id, phase: L10n.text(task.phaseDescription), progress: 0.4,
+                                statusText: "", download: .init(bytesReceived: 400, totalBytes: 1000, speed: 50))
+        let transfer = OperationProgressPresentation(task: task, tick: tick)
+        XCTAssertEqual(transfer.state, .working)
+        XCTAssertNotNil(transfer.transfer?.amount)
+        XCTAssertNotNil(transfer.transfer?.speed)
+        var other = ScheduledTask(type: .gameUpdate, gameId: task.gameId)
+        other.state = .running
+        other.phaseDescription = task.phaseDescription
+        XCTAssertNil(OperationProgressPresentation(task: other, tick: tick).detail)
+        task.phaseDescription = "正在检查已有游戏文件"
+        let check = OperationProgressPresentation(task: task, tick: tick)
+        XCTAssertEqual(check.fraction, 0.4)
+        XCTAssertNil(check.transfer)
+        task.phaseDescription = "正在暂停…"
+        let stopping = OperationProgressPresentation(task: task, tick: tick)
+        XCTAssertEqual(stopping.state, .stopping)
+        XCTAssertNil(stopping.fraction)
+        XCTAssertNil(stopping.detail)
+    }
+
+    func testOperationProgressSeparatesQueueWaitAndCommitFromMeasuredProgress() {
+        var update = ScheduledTask(type: .gameUpdate, gameId: GameType.genshinImpact.rawValue)
+        update.progress = 0.4
+        let queued = OperationProgressPresentation(task: update)
+        XCTAssertEqual(queued.state, .queued)
+        XCTAssertEqual(queued.context, L10n.text("游戏更新任务"))
+        XCTAssertNil(queued.fraction)
+
+        update.state = .running
+        update.phaseDescription = ScheduledTask.sophonWaitingForGameExitPhaseDescription
+        update.progress = 1
+        let waiting = OperationProgressPresentation(task: update)
+        XCTAssertEqual(waiting.state, .waiting)
+        XCTAssertNil(waiting.fraction)
+
+        update.phaseDescription = ScheduledTask.sophonCommitPhaseDescription
+        update.progress = 0.99
+        XCTAssertNil(OperationProgressPresentation(task: update).fraction)
+
+        var install = ScheduledTask(type: .gameInstall, gameId: update.gameId)
+        install.state = .running
+        install.phaseDescription = ScheduledTask.sophonCommitPhaseDescription
+        install.progress = 0.7
+        let finalTick = TaskProgress(taskId: install.id, phase: L10n.text(install.phaseDescription), progress: 0.7,
+                                     statusText: "", download: .init(bytesReceived: 1000, totalBytes: 1000, speed: 0))
+        let installing = OperationProgressPresentation(task: install, tick: finalTick)
+        XCTAssertEqual(installing.fraction, 0.7)
+        XCTAssertNil(installing.transfer)
+    }
+
+    func testPredownloadProgressKeepsTargetVersionAcrossPhases() {
+        let gameID = GameType.genshinImpact.rawValue
+        let version = "2.0.0"
+        var task = ScheduledTask(type: .gamePredownload, gameId: gameID, context: ["predownloadVersion": version])
+        let expectedContext = L10n.text("后台预下载 · %@", version)
+        XCTAssertEqual(OperationProgressPresentation(task: task).context, expectedContext)
+
+        task.state = .running
+        task.phaseDescription = "正在下载游戏资源"
+        XCTAssertEqual(OperationProgressPresentation(task: task).context, expectedContext)
+
+        task.phaseDescription = "正在暂停…"
+        XCTAssertEqual(OperationProgressPresentation(task: task).context, expectedContext)
+
+        let legacy = ScheduledTask(type: .gamePredownload, gameId: gameID)
+        XCTAssertEqual(OperationProgressPresentation(task: legacy).context, L10n.text("后台预下载"))
+    }
+
+    func testGameDownloadMeterUsesAggregateBytesInsteadOfPhasePercentages() {
+        let gameID = GameType.genshinImpact.rawValue
+        var task = ScheduledTask(type: .gamePredownload, gameId: gameID)
+        task.state = .running
+        task.phaseDescription = L10n.text("正在预下载差分资源（阶段进度，%@/%@ 组）", "2", "4")
+        task.progress = 0.8
+        let tick = TaskProgress(taskId: task.id, phase: task.phaseDescription, progress: 0.8, statusText: "",
+                                download: .init(bytesReceived: 427, totalBytes: 1000, speed: 50))
+        let active = GameDownloadMeterPresentation(task: task, tick: tick)
+        XCTAssertEqual(active.title, L10n.text("预下载"))
+        XCTAssertEqual(active.fraction, 0.427)
+        XCTAssertEqual(active.percentage, 0.42.formatted(.percent.precision(.fractionLength(0)).locale(L10n.locale)))
+        XCTAssertNotNil(active.amount)
+        XCTAssertNil(active.status)
+        XCTAssertFalse(GameDownloadMeterPresentation.isTransferring(task, tick: tick), "Cached bytes alone must not show the download card")
+        let networkTick = TaskProgress(taskId: task.id, phase: task.phaseDescription, progress: 0.8, statusText: "",
+                                       download: .init(bytesReceived: 427, totalBytes: 1000, speed: 0, isTransferring: true))
+        XCTAssertTrue(GameDownloadMeterPresentation.isTransferring(task, tick: networkTick))
+
+        task.phaseDescription = "正在获取预下载清单"
+        XCTAssertNil(GameDownloadMeterPresentation(task: task, tick: tick).fraction)
+        XCTAssertFalse(GameDownloadMeterPresentation.isTransferring(task, tick: networkTick), "An earlier phase must not keep the card visible")
+        task.state = .cancelled
+        let paused = GameDownloadMeterPresentation(task: task, tick: tick)
+        XCTAssertEqual(paused.status, L10n.text("已暂停"))
+        XCTAssertEqual(paused.fraction, active.fraction)
+        XCTAssertEqual(paused.amount, active.amount)
+        XCTAssertFalse(GameDownloadMeterPresentation.isTransferring(task, tick: networkTick))
+
+        task.state = .completed
+        let completed = GameDownloadMeterPresentation(task: task)
+        XCTAssertEqual(completed.status, L10n.text("已完成"))
+        XCTAssertNil(completed.amount)
+        XCTAssertNil(completed.fraction)
+
+        var update = ScheduledTask(type: .gameUpdate, gameId: gameID)
+        update.state = .running
+        update.phaseDescription = "正在下载本批完整资源"
+        update.progress = 0.99
+        let fallback = TaskProgress(taskId: update.id, phase: L10n.text(update.phaseDescription), progress: 0.99,
+                                    statusText: "", download: .init(bytesReceived: 99, totalBytes: 100, speed: 0))
+        let installing = GameDownloadMeterPresentation(task: update, tick: fallback)
+        XCTAssertEqual(installing.title, L10n.text("游戏资源"))
+        XCTAssertEqual(installing.status, L10n.text("安装中"))
+        XCTAssertNil(installing.fraction)
+        XCTAssertNil(installing.amount)
+        let fallbackTransfer = TaskProgress(taskId: update.id, phase: L10n.text(update.phaseDescription), progress: 0.99,
+                                            statusText: "", download: .init(bytesReceived: 99, totalBytes: 100, speed: 0, isTransferring: true))
+        XCTAssertTrue(GameDownloadMeterPresentation.isTransferring(update, tick: fallbackTransfer))
+        XCTAssertEqual(GameDownloadMeterPresentation(task: update, tick: fallbackTransfer).fraction, 0.99)
     }
 
     func testPartialUpdatePrimaryActionContinuesUpdateInsteadOfLaunchingGame() async throws {
@@ -998,15 +1610,91 @@ import XCTest
         let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
                                      persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
                                      logWriter: fixture.logger)
-        await model.refreshGames()
+        await model.initialize()
         model.selectGame(id: game.id)
-        XCTAssertEqual(model.primaryButtonState.label, "继续更新")
+        XCTAssertEqual(model.primaryButtonState.label, L10n.text("继续更新"))
         XCTAssertEqual(model.primaryButtonState.action, .recoverGame)
         XCTAssertTrue(model.primaryButtonState.isEnabled)
         var task = ScheduledTask(type: .gameUpdate, gameId: game.id)
+        task.state = .running
+        task.phaseDescription = "正在分批安装游戏文件"
+        task.progress = 0.4
+        await model.projectGameDownload(task)
+        XCTAssertNil(model.primaryButtonState.action)
+        XCTAssertNil(model.primaryOperationProgress)
+        XCTAssertTrue(GameDownloadPresentation.canPause(task))
+        XCTAssertEqual(model.operationProgress(for: task).fraction, 0.4)
+        task.phaseDescription = ScheduledTask.sophonCommitPhaseDescription
+        task.revision += 1
+        await model.projectGameDownload(task)
+        XCTAssertNil(model.primaryButtonState.action)
+        XCTAssertFalse(GameDownloadPresentation.canPause(task))
+
         task.state = .cancelled
         XCTAssertTrue(GameDownloadPresentation.canResume(task, for: game))
         XCTAssertFalse(GameDownloadPresentation.resultConfirmed(for: task, game: game))
+    }
+
+    func testDownloadControlsLeaveVerifiedInstallAvailableForLaunch() async throws {
+        var game = gameForDownloadPresentation()
+        game.state = .updateAvailable
+        let fixture = try await makeScheduler(games: [game])
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger)
+        await model.initialize()
+        model.selectGame(id: game.id)
+        XCTAssertTrue(model.canStartGameUpdate(for: game.id))
+        for type in [ScheduledTaskType.gamePredownload, .gameUpdate] {
+            var task = ScheduledTask(type: type, gameId: game.id)
+            task.state = .running
+            task.phaseDescription = "正在下载游戏资源"
+            task.progress = 0.35
+            await model.projectGameDownload(task)
+            XCTAssertEqual(model.primaryButtonState.action, .launch)
+            XCTAssertNil(model.primaryOperationProgress)
+            XCTAssertNil(model.primaryDetail)
+            XCTAssertEqual(model.operationProgress(for: task).fraction, 0.35)
+            XCTAssertTrue(GameDownloadPresentation.canPause(task))
+            XCTAssertFalse(model.canStartGameUpdate(for: game.id))
+        }
+    }
+
+    func testFreshDownloadHasIndependentPauseAndNoLaunchAction() async throws {
+        var game = gameForDownloadPresentation()
+        game.state = .notInstalled
+        game.location = nil
+        game.version = nil
+        let fixture = try await makeScheduler(games: [game])
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger)
+        await model.initialize()
+        model.selectGame(id: game.id)
+        XCTAssertEqual(model.primaryButtonState.action, .locate)
+        var task = ScheduledTask(type: .gameInstall, gameId: game.id,
+                                 context: ["installBookmark": Data([1]).base64EncodedString()])
+        task.state = .running
+        task.phaseDescription = "正在获取官方游戏清单"
+        task.progress = 0.5
+        await model.projectGameDownload(task)
+        XCTAssertEqual(model.primaryButtonState.label, L10n.text(task.phaseDescription))
+        XCTAssertNil(model.primaryButtonState.action)
+        XCTAssertNil(model.primaryOperationProgress)
+        XCTAssertTrue(GameDownloadPresentation.canPause(task))
+        XCTAssertEqual(model.operationProgress(for: task).fraction, 0.5)
+
+        for state in [ScheduledTaskState.cancelled, .failed] {
+            task.state = state
+            task.revision += 1
+            await model.projectGameDownload(task)
+            XCTAssertEqual(model.primaryButtonState.action, .resumeDownload)
+            XCTAssertEqual(model.primaryButtonState.label, L10n.text("继续安装"))
+        }
+        var missingBookmark = ScheduledTask(type: .gameInstall, gameId: game.id)
+        missingBookmark.state = .failed
+        await model.projectGameDownload(missingBookmark)
+        XCTAssertEqual(model.primaryButtonState.action, .chooseInstallationDirectory)
     }
 
     private func gameForDownloadPresentation(
@@ -1030,33 +1718,59 @@ import XCTest
         )
     }
 
-    /// A background video path change (group switch, hover preview, cache
-    /// re-transcode) must rebuild the pooled player; reusing the stale player
-    /// kept the old file playing or left a blank layer after cleanup.
-    func testPlayerPoolRebuildsWhenVideoPathChanges() {
-        let pool = PlayerPool()
-        let first = pool.player(for: "ZenlessZoneZero", videoPath: "/tmp/a.mp4")
-        let samePath = pool.player(for: "ZenlessZoneZero", videoPath: "/tmp/a.mp4")
-        XCTAssertTrue(first === samePath)
+    func testBackgroundTransitionKeepsOldPixelsUntilReplacementImageIsMounted() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let firstURL = directory.appendingPathComponent("first.webp")
+        let secondURL = directory.appendingPathComponent("second.webp")
+        try Self.backgroundWebPFixture.write(to: firstURL)
+        try Self.backgroundWebPFixture.write(to: secondURL)
+        let transition = BackgroundTransition()
+        transition.update(media: .init(imagePath: firstURL.path), animated: false, shouldPlay: false)
+        try await waitForBackgroundSurface { transition.current != nil }
+        let first = try XCTUnwrap(transition.current)
+        try FileManager.default.removeItem(at: firstURL)
 
-        let changed = pool.player(for: "ZenlessZoneZero", videoPath: "/tmp/b.mp4")
-        XCTAssertFalse(first === changed)
-        XCTAssertEqual(first.rate, 0)
+        transition.update(media: .init(imagePath: secondURL.path), animated: false, shouldPlay: false)
+        try await waitForBackgroundSurface { transition.incoming != nil }
+        let second = try XCTUnwrap(transition.incoming)
+        XCTAssertTrue(transition.isVisible(first.id))
+        XCTAssertNotNil(transition.current?.artwork.image)
+        XCTAssertFalse(transition.isVisible(second.id))
+        XCTAssertNotNil(second.artwork.image)
+        transition.stillMounted(for: second.id)
+        XCTAssertEqual(transition.current?.id, second.id)
+        XCTAssertNil(transition.incoming)
     }
 
-    /// Creating a background player must not start hidden media from view evaluation.
-    func testBackgroundPlayerCreationStartsPausedAndCanPauseAll() {
-        let pool = PlayerPool()
-        let first = pool.player(for: "one", videoPath: "/tmp/one.mp4")
-        let second = pool.player(for: "two", videoPath: "/tmp/two.mp4")
-        XCTAssertEqual(first.rate, 0)
-        XCTAssertEqual(second.rate, 0)
-        first.rate = 1
-        second.rate = 1
-        pool.pauseAll()
-        XCTAssertEqual(first.rate, 0)
-        XCTAssertEqual(second.rate, 0)
-        XCTAssertTrue(pool.player(for: "one", videoPath: "/tmp/one.mp4") === first)
+    func testBackgroundTransitionRejectsStaleVideoAfterReplacementRequest() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = directory.appendingPathComponent("poster.webp")
+        try Self.backgroundWebPFixture.write(to: image)
+        let transition = BackgroundTransition()
+        transition.update(media: .init(imagePath: image.path, videoPath: directory.appendingPathComponent("a.mp4").path),
+                          animated: false, shouldPlay: false)
+        try await waitForBackgroundSurface { transition.incoming != nil }
+        let first = try XCTUnwrap(transition.incoming)
+        let poster = try XCTUnwrap(transition.current)
+        XCTAssertNil(poster.video)
+
+        transition.update(media: .init(imagePath: image.path, videoPath: directory.appendingPathComponent("b.mp4").path),
+                          animated: false, shouldPlay: false)
+        try await waitForBackgroundSurface { transition.incoming != nil }
+        let second = try XCTUnwrap(transition.incoming)
+        XCTAssertFalse(transition.isVisible(second.id))
+        transition.stillMounted(for: second.id)
+        transition.firstFrameReady(for: first.id)
+        XCTAssertEqual(transition.current?.id, poster.id)
+        transition.firstFrameReady(for: second.id)
+        XCTAssertEqual(transition.current?.id, second.id)
+    }
+
+    private func waitForBackgroundSurface(_ isReady: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !isReady(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
     }
 
     func testPrimaryButtonAndSettingsAccessibilityContractsAreStable() {
@@ -1072,29 +1786,31 @@ import XCTest
         let failed = LibraryViewModel.PrimaryButtonState.enabled(label: "启动游戏", action: .launch)
         XCTAssertTrue(failed.isEnabled)
         XCTAssertEqual(failed.label, "启动游戏")
-        XCTAssertEqual(GameStateMachine().suggestedAction(for: .launchFailed), "启动游戏")
+        XCTAssertEqual(GameStateMachine().suggestedAction(for: .launchFailed), L10n.text("启动游戏"))
 
         let disabled = LibraryViewModel.PrimaryButtonState.disabled("启动中…")
         XCTAssertFalse(disabled.isEnabled)
         XCTAssertEqual(disabled.label, "启动中…")
         XCTAssertNil(disabled.action)
 
-        let items: [SettingsSidebarItem] = [.general, .wineEnvironment] + SettingsSidebarItem.gameItems + [.about]
+        let items: [SettingsSidebarItem] = [.general, .graphicsComponents, .wineEnvironment] + SettingsSidebarItem.gameItems + [.about]
         XCTAssertEqual(SettingsSidebarItem.gameItems.map(\.gameType), GameType.allCases.map(Optional.some))
-        XCTAssertEqual(Set(items).count, GameType.allCases.count + 3)
+        XCTAssertEqual(Set(items).count, GameType.allCases.count + 4)
         for item in items {
             XCTAssertFalse(item.sidebarTitle.isEmpty)
             XCTAssertFalse(item.title.isEmpty)
-            XCTAssertFalse(item.icon.isEmpty)
+            if item.gameType != nil {
+                XCTAssertNil(item.systemIcon)
+            } else {
+                XCTAssertFalse((item.systemIcon ?? "").isEmpty)
+            }
         }
-        XCTAssertEqual(SettingsSidebarItem.game(.genshinImpact).sidebarTitle, "原神")
-        XCTAssertEqual(SettingsSidebarItem.game(.honkaiStarRail).sidebarTitle, "星穹铁道")
-        XCTAssertEqual(SettingsSidebarItem.game(.zenlessZoneZero).sidebarTitle, "绝区零")
-        XCTAssertEqual(SettingsSidebarItem.game(.genshinImpact).icon, "wind")
-        XCTAssertEqual(SettingsSidebarItem.game(.honkaiStarRail).icon, "star")
-        XCTAssertEqual(SettingsSidebarItem.game(.zenlessZoneZero).icon, "bolt.fill")
-        XCTAssertEqual(SettingsSidebarItem.game(.honkaiStarRail).title, "崩坏：星穹铁道")
+        XCTAssertEqual(SettingsSidebarItem.game(.genshinImpact).sidebarTitle, L10n.text("原神"))
+        XCTAssertEqual(SettingsSidebarItem.game(.honkaiStarRail).sidebarTitle, L10n.text("星穹铁道"))
+        XCTAssertEqual(SettingsSidebarItem.game(.zenlessZoneZero).sidebarTitle, L10n.text("绝区零"))
+        XCTAssertEqual(SettingsSidebarItem.game(.honkaiStarRail).title, L10n.text("崩坏：星穹铁道"))
         XCTAssertNil(SettingsSidebarItem.general.gameType)
+        XCTAssertNil(SettingsSidebarItem.graphicsComponents.gameType)
         XCTAssertNil(SettingsSidebarItem.wineEnvironment.gameType)
         XCTAssertNil(SettingsSidebarItem.about.gameType)
     }
@@ -1209,17 +1925,30 @@ import XCTest
             guard case .extractionFailed(let detail) = error else {
                 return XCTFail("Unexpected extraction error: \(error)")
             }
-            XCTAssertTrue(detail.contains("托管 staging"))
+            XCTAssertEqual(detail, L10n.text("归档文件不在托管 staging 内: %@", archive.path))
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: archive.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
     }
 
     func testSettingsWineStatusPreservesReadinessSemantics() {
-        XCTAssertTrue(SettingsViewModel.WineStatusText.notSelected.label.contains("未选择"))
-        XCTAssertTrue(SettingsViewModel.WineStatusText.notDownloaded.label.contains("未下载"))
-        XCTAssertTrue(SettingsViewModel.WineStatusText.prefixNotReady(gameID: nil).label.contains("前缀"))
-        XCTAssertTrue(SettingsViewModel.WineStatusText.error("binary").label.contains("错误"))
+        XCTAssertEqual(SettingsViewModel.WineStatusText.notSelected.label, L10n.text("未选择托管 Wine"))
+        XCTAssertEqual(SettingsViewModel.WineStatusText.notDownloaded.label, L10n.text("未下载托管 Wine"))
+        XCTAssertEqual(SettingsViewModel.WineStatusText.prefixNotReady(gameID: nil).label, L10n.text("游戏前缀未就绪"))
+        XCTAssertEqual(SettingsViewModel.WineStatusText.error("binary").label, L10n.text("运行环境错误: %@", "binary"))
+    }
+
+    func testVolumeCapacityFallsBackOnExFATWithoutTreatingUnknownAsFull() {
+        // Values observed on a mounted exFAT game library.
+        let free = 1_701_104_844_800, total = 2_000_125_296_640
+        for important: Int64? in [0, nil] {
+            let measured = SystemEnvironmentDetector.volumeCapacity(important: important, available: free, total: total)
+            XCTAssertEqual(measured?.free, UInt64(free))
+            XCTAssertEqual(measured?.total, UInt64(total))
+        }
+        XCTAssertEqual(SystemEnvironmentDetector.volumeCapacity(important: 0, available: 0, total: total)?.free, 0)
+        XCTAssertNil(SystemEnvironmentDetector.volumeCapacity(important: 0, available: nil, total: total))
+        XCTAssertEqual(SystemEnvironmentDetector.volumeCapacity(important: 200, available: 100, total: 1000)?.free, 200)
     }
 
     func testSystemEnvironmentDetectorExposesAboutThisMacFields() {
@@ -1419,6 +2148,26 @@ import XCTest
 
 }
 
+private actor PredownloadOfferProbe {
+    enum Result {
+        case offer(String?)
+        case unavailable
+    }
+
+    private var results: [GameType: Result] = [:]
+
+    func set(_ result: Result, for game: GameType) {
+        results[game] = result
+    }
+
+    func lookup(_ game: GameType) throws -> String? {
+        switch results[game] ?? .offer(nil) {
+        case .offer(let version): return version
+        case .unavailable: throw URLError(.notConnectedToInternet)
+        }
+    }
+}
+
 private actor PredownloadRefreshProbe {
     private(set) var calls = 0
     func lookup(_ type: GameType) -> String? {
@@ -1434,14 +2183,20 @@ private actor PredownloadRefreshProbe {
         try Data().write(to: directory.appendingPathComponent("YuanShen.exe"))
         try Data("[General]\ngame_version=1.2.3\nchannel=1\nsub_channel=1\ncps=mihoyo\n".utf8)
             .write(to: directory.appendingPathComponent("config.ini"))
-        let location = try GameFileSystemRepository().makeGameLocation(gameID: GameType.genshinImpact.rawValue, for: directory)
+        let bookmark = Data([1])
+        let location = GameLocation(gameID: GameType.genshinImpact.rawValue, bookmarkData: bookmark,
+                                    lastKnownPath: directory.path, scope: .readOnly, resolutionState: .resolvable)
         let game = Game(id: GameType.genshinImpact.rawValue, type: .genshinImpact, location: location,
                         state: .installed, version: "1.2.3", lastLaunchDate: nil, solutionApplications: [])
-        let fixture = try await makeScheduler(games: [game], latestVersions: [.genshinImpact: "1.3.0"])
+        let fixture = try await makeScheduler(games: [game], latestVersions: [.genshinImpact: "1.3.0"],
+                                              bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: directory, isStale: false) }, refresh: { _, _ in bookmark },
+            startAccessing: { _ in true }, stopAccessing: { _ in }
+        ))
         let probe = PredownloadRefreshProbe()
         let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
                                      persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
-                                     logWriter: fixture.logger, predownloadLookup: { type in await probe.lookup(type) })
+                                     logWriter: fixture.logger, predownloadLookup: { type, _ in await probe.lookup(type) })
 
         // Returning to the app before initialization must not start work.
         await model.refreshUpdatesOnActivation()
@@ -1452,9 +2207,17 @@ private actor PredownloadRefreshProbe {
         let first = try XCTUnwrap(initialChecks.first)
         _ = try await waitForTask(first.id, scheduler: fixture.scheduler)
         for _ in 0..<300 {
-            if model.gamePredownloadVersions[game.id] == "1.4.0" { break }
+            if model.gamePredownloadVersions[game.id] == "1.4.0",
+               model.startupLogLines.contains(where: { $0.step == "version" && $0.status == .succeeded }),
+               model.startupLogLines.contains(where: { $0.step == "predownload" && $0.status == .succeeded }) { break }
             try await Task.sleep(for: .milliseconds(10))
         }
+        let versionLog = model.startupLogLines.filter { $0.step == "version" }
+        XCTAssertEqual(versionLog.map(\.status), [.background, .succeeded])
+        XCTAssertEqual(versionLog.last?.message, "Game update available")
+        let predownloadLog = model.startupLogLines.filter { $0.step == "predownload" }
+        XCTAssertEqual(predownloadLog.map(\.status), [.background, .succeeded])
+        XCTAssertEqual(predownloadLog.last?.message, "Pre-download 1.4.0 available")
         let initialLookupCount = await probe.calls
         XCTAssertEqual(initialLookupCount, 1)
         let start = try XCTUnwrap(model.lastAutomaticVersionRefresh)
@@ -1496,6 +2259,21 @@ private actor PredownloadRefreshProbe {
         await fixture.scheduler.unlockResources(for: blocker)
         await fixture.scheduler.schedule()
         _ = try await waitForTask(pending.taskID, scheduler: fixture.scheduler)
+
+        let checksBeforePoll = await fixture.scheduler.allTaskSnapshots().filter { $0.type == .versionCheck }
+        await model.refreshAutomaticPredownloads(now: start.advanced(by: .seconds(901)))
+        let callsBeforeDue = await probe.calls
+        XCTAssertEqual(callsBeforeDue, finalCalls)
+
+        await model.refreshAutomaticPredownloads(now: start.advanced(by: .seconds(902)))
+        let callsAfterPoll = await probe.calls
+        XCTAssertEqual(callsAfterPoll, finalCalls + 1)
+        let checksAfterPoll = await fixture.scheduler.allTaskSnapshots().filter { $0.type == .versionCheck }
+        XCTAssertEqual(checksAfterPoll.count, checksBeforePoll.count)
+
+        await model.refreshUpdatesOnActivation(now: start.advanced(by: .seconds(903)))
+        let callsAfterActivation = await probe.calls
+        XCTAssertEqual(callsAfterActivation, callsAfterPoll)
     }
 
     func testLocatingGameChecksVersionWithoutWaitingForForegroundRefresh() async throws {
@@ -1522,7 +2300,7 @@ private actor PredownloadRefreshProbe {
         let probe = PredownloadRefreshProbe()
         let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
                                      persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
-                                     logWriter: fixture.logger, predownloadLookup: { type in await probe.lookup(type) })
+                                     logWriter: fixture.logger, predownloadLookup: { type, _ in await probe.lookup(type) })
         await model.initialize()
         await model.locateGame(type: .genshinImpact, selectedURL: selected)
         var checks: [ScheduledTask] = []
@@ -1552,7 +2330,7 @@ private actor PredownloadRefreshProbe {
         let probe = PredownloadRefreshProbe()
         let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
                                      persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
-                                     logWriter: fixture.logger, predownloadLookup: { type in await probe.lookup(type) })
+                                     logWriter: fixture.logger, predownloadLookup: { type, _ in await probe.lookup(type) })
         await model.initialize()
         let initialTasks = await fixture.scheduler.allTaskSnapshots()
         let first = try XCTUnwrap(initialTasks.first { $0.type == .versionCheck })
@@ -1579,5 +2357,67 @@ private actor PredownloadRefreshProbe {
         let calls = await probe.calls
         XCTAssertEqual(calls, initialCalls + 1)
         _ = try await waitForTask(try XCTUnwrap(checks.first { $0.id != first.id }).id, scheduler: fixture.scheduler)
+    }
+}
+
+private actor DelayedPredownloadSourceLookup {
+    let started: XCTestExpectation
+    private var oldResponse: CheckedContinuation<String?, Never>?
+    private var released = false
+
+    init(started: XCTestExpectation) {
+        self.started = started
+    }
+
+    func lookup(_ source: String?) async -> String? {
+        switch source {
+        case "1.0.0":
+            guard !released else { return "4.0.0" }
+            return await withCheckedContinuation { continuation in
+                oldResponse = continuation
+                started.fulfill()
+            }
+        case "2.0.0": return "3.0.0"
+        default: return nil
+        }
+    }
+
+    func releaseOldResponse() {
+        released = true
+        oldResponse?.resume(returning: "4.0.0")
+        oldResponse = nil
+    }
+}
+
+@MainActor extension MiPlayCoreTests {
+    func testPredownloadLookupDiscardsResponseForSupersededSourceVersion() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var game = gameForDownloadPresentation()
+        let bookmark = Data([1])
+        game.location = GameLocation(gameID: game.id, bookmarkData: bookmark, lastKnownPath: directory.path,
+                                     scope: .readWrite, resolutionState: .resolvable)
+        let resolver = BookmarkResolver(resolve: { _ in .init(url: directory, isStale: false) },
+                                        refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver)
+        let started = expectation(description: "The source 1.0.0 lookup is waiting for its response")
+        let lookup = DelayedPredownloadSourceLookup(started: started)
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger, predownloadLookup: { _, source in await lookup.lookup(source) })
+        await model.refreshGames()
+        let type = game.type
+        let oldLookup = Task { await model.refreshPredownloadAvailability(for: type) }
+        defer { Task { await lookup.releaseOldResponse() } }
+        await fulfillment(of: [started], timeout: 2)
+
+        try await fixture.registry.updateGameVersion(id: game.id, version: "2.0.0")
+        await model.refreshGames()
+        await model.refreshPredownloadAvailability(for: type)
+        XCTAssertEqual(model.availablePredownloadVersion(for: game.id), "3.0.0")
+
+        await lookup.releaseOldResponse()
+        await oldLookup.value
+        XCTAssertEqual(model.availablePredownloadVersion(for: game.id), "3.0.0")
     }
 }

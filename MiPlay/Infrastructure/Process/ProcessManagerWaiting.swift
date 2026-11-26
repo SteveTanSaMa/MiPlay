@@ -87,7 +87,7 @@ extension ProcessManager {
             }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        throw ProcessError.timeout("进程健康确认超时")
+        throw ProcessError.timeout(L10n.text("进程健康确认超时"))
     }
 
     // MARK: - Monitoring

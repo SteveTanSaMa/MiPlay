@@ -22,7 +22,7 @@ nonisolated struct SophonResumeCache {
     private struct Context: Codable, Equatable {
         let format: Int
         let identity: String
-        let keys: [String]
+        let keys: [String]?
         /// The digest remains the directory identity. Keeping its input lets
         /// finalization recognize an older manifest for the same release.
         let installIdentity: String?
@@ -65,7 +65,9 @@ nonisolated struct SophonResumeCache {
         return true
     }
 
-    static func open(destination: URL, game: GameType, identity: String, filePaths: [String]) throws -> SophonResumeCache {
+    /// A patch-only predownload has no FULL file list. The same context can be
+    /// populated with that list when the release is installed.
+    static func open(destination: URL, game: GameType, identity: String, filePaths: [String]?) throws -> SophonResumeCache {
         let fm = FileManager.default
         let root = destination.appendingPathComponent(directoryName, isDirectory: true)
         try ensureOwnedRoot(destination: destination, game: game)
@@ -74,25 +76,29 @@ nonisolated struct SophonResumeCache {
         let contextID = hash(identity)
         let context = contexts.appendingPathComponent(contextID, isDirectory: true)
         try ensureDirectory(context)
-        let keys = filePaths.map(hash).sorted()
-        guard Set(keys).count == keys.count else { throw SophonProtocolError.corrupt("续传文件标识冲突") }
+        let keys = filePaths.map { $0.map(hash).sorted() }
+        if let keys, Set(keys).count != keys.count { throw SophonProtocolError.corrupt("续传文件标识冲突") }
         let expected = Context(format: formatVersion, identity: contextID, keys: keys, installIdentity: identity)
         let marker = context.appendingPathComponent("context.json")
         if exists(marker) {
             try requireRegular(marker)
             let stored = try JSONDecoder().decode(Context.self, from: Data(contentsOf: marker))
-            guard stored.format == expected.format, stored.identity == expected.identity, stored.keys == expected.keys,
+            guard stored.format == expected.format, stored.identity == expected.identity,
+                  keys == nil || stored.keys == nil || stored.keys == keys,
                   stored.installIdentity == nil || stored.installIdentity == identity else {
                 throw SophonProtocolError.corrupt("续传上下文与官方清单不匹配")
             }
-            if stored.installIdentity == nil { try JSONEncoder().encode(expected).write(to: marker, options: .atomic) }
+            if stored.installIdentity == nil || (stored.keys == nil && keys != nil) {
+                let upgraded = Context(format: formatVersion, identity: contextID, keys: stored.keys ?? keys, installIdentity: identity)
+                try JSONEncoder().encode(upgraded).write(to: marker, options: .atomic)
+            }
         } else {
             let contents = try fm.contentsOfDirectory(atPath: context.path)
             guard contents.isEmpty else { throw SophonProtocolError.corrupt("续传上下文缺少归属信息") }
             try JSONEncoder().encode(expected).write(to: marker, options: .atomic)
         }
         try ensureDirectory(context.appendingPathComponent("files", isDirectory: true))
-        return SophonResumeCache(root: root, context: context, expectedKeys: Set(keys))
+        return SophonResumeCache(root: root, context: context, expectedKeys: Set(keys ?? []))
     }
 
     /// Establish the owner marker without adopting a non-empty unknown folder.
@@ -163,9 +169,10 @@ nonisolated struct SophonResumeCache {
                     let attrs = try fm.attributesOfItem(atPath: marker.path)
                     guard let length = (attrs[.size] as? NSNumber)?.intValue, length <= 32 * 1024 * 1024 else { continue }
                     let stored = try JSONDecoder().decode(Context.self, from: Data(contentsOf: marker))
+                    let keys = stored.keys ?? []
                     guard stored.format == formatVersion, stored.identity == name,
-                          stored.keys.count <= 200_000, Set(stored.keys).count == stored.keys.count,
-                          stored.keys.allSatisfy({ $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) } }) else { continue }
+                          keys.count <= 200_000, Set(keys).count == keys.count,
+                          keys.allSatisfy({ $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) } }) else { continue }
                     let exact = name == hash(identity)
                     let matchesRelease: Bool
                     if let raw = stored.installIdentity, hash(raw) == name,
@@ -174,10 +181,10 @@ nonisolated struct SophonResumeCache {
                             && decoded.targetVersion == targetVersion
                     } else { matchesRelease = false }
                     guard exact || matchesRelease else { continue }
-                    let cache = SophonResumeCache(root: root, context: context, expectedKeys: Set(stored.keys))
+                    let cache = SophonResumeCache(root: root, context: context, expectedKeys: Set(keys))
                     let patches = context.appendingPathComponent("patches", isDirectory: true)
                     if exists(patches) { _ = try SophonPatchCache.cleanupCommittedContext(at: patches) }
-                    try cache.cleanup(ownedKeys: Set(stored.keys))
+                    try cache.cleanup(ownedKeys: Set(keys))
                     if exists(context) { warnings.append("已保留无法确认归属的预下载缓存：\(name.prefix(12))") }
                 } catch { warnings.append("预下载缓存清理未完成：\(error.localizedDescription)") }
             }
@@ -193,7 +200,15 @@ nonisolated struct SophonResumeCache {
         let directory = context.appendingPathComponent("files", isDirectory: true)
         try Self.requireDirectory(directory)
         let data = directory.appendingPathComponent(key + ".data")
-        let checkpoint = directory.appendingPathComponent(key + ".json")
+        let legacy = directory.appendingPathComponent(key + ".json")
+        let current = directory.appendingPathComponent(key + ".resume")
+        let checkpoint: URL
+        if Self.exists(legacy) {
+            guard !Self.exists(current) else { throw SophonProtocolError.corrupt("存在冲突的续传记录，已保留现有文件") }
+            checkpoint = legacy
+        } else {
+            checkpoint = current
+        }
         if Self.exists(data) { try Self.requireRegular(data) }
         if Self.exists(checkpoint) { try Self.requireRegular(checkpoint) }
         return (key, data, checkpoint)
@@ -202,14 +217,24 @@ nonisolated struct SophonResumeCache {
     func checkpoint(at url: URL, key: String, count: Int, dataExists: Bool) throws -> Checkpoint {
         try validateAncestors()
         let byteCount = (count + 7) / 8
+        let initial = Checkpoint(format: Self.formatVersion, key: key, bits: Data(count: byteCount))
         guard Self.exists(url) else {
             guard !dataExists else { throw SophonProtocolError.corrupt("续传缓存数据缺少归属记录") }
-            let initial = Checkpoint(format: Self.formatVersion, key: key, bits: Data(count: byteCount))
-            try createCheckpoint(initial, at: url)
+            let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+            guard fd >= 0 else { throw Self.posixError(at: url) }
+            guard Darwin.close(fd) == 0 else { throw Self.posixError(at: url) }
+            try Self.synchronizeDirectory(url.deletingLastPathComponent())
             return initial
         }
         try Self.requireRegular(url)
         let attrs = try manager.attributesOfItem(atPath: url.path)
+        // An empty marker is used both for an initial checkpoint and after a
+        // filling the file. Existing bytes are only candidates until verified
+        // against the manifest by the downloader or the fresh-install commit.
+        if url.pathExtension == "resume", (attrs[.size] as? NSNumber)?.intValue == 0 {
+            return Checkpoint(format: Self.formatVersion, key: key,
+                              bits: Data(repeating: dataExists ? 0xff : 0, count: byteCount))
+        }
         guard ((attrs[.size] as? NSNumber)?.intValue ?? Int.max) <= byteCount * 4 + 2048 else {
             throw SophonProtocolError.corrupt("续传缓存记录无效")
         }
@@ -249,20 +274,32 @@ nonisolated struct SophonResumeCache {
         try JSONEncoder().encode(checkpoint).write(to: url, options: .atomic)
     }
 
-    /// Install a fully written initial ownership record without replacing any
-    /// existing path, including a dangling symbolic link.
-    private func createCheckpoint(_ checkpoint: Checkpoint, at url: URL) throws {
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".checkpoint-\(UUID().uuidString).tmp")
-        let descriptor = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-        guard descriptor >= 0 else { throw SophonProtocolError.corrupt("无法创建续传记录") }
-        defer { _ = Darwin.unlink(temporary.path) }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        do {
-            try handle.write(contentsOf: JSONEncoder().encode(checkpoint))
-            try handle.synchronize()
-            try handle.close()
-        } catch { try? handle.close(); throw error }
-        guard Darwin.link(temporary.path, url.path) == 0 else { throw SophonProtocolError.corrupt("续传记录已存在或无法安全创建") }
+    /// A completed bitmap can cost an entire allocation unit per game asset
+    /// on exFAT. Keep its directory entry as the ownership marker. The old
+    /// bitmap and the compact form are both safe to reopen across a crash.
+    func compactCompleted(_ url: URL) throws {
+        guard url.pathExtension == "resume" else { return }
+        try validateAncestors()
+        let fd = Darwin.open(url.path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw Self.posixError(at: url) }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw Self.posixError(at: url) }
+        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {
+            throw SophonProtocolError.corrupt("续传缓存文件不是可安全写入的独立文件")
+        }
+        if info.st_size > 0, ftruncate(fd, 0) != 0 { throw Self.posixError(at: url) }
+    }
+
+    private static func posixError(at url: URL) -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
+    }
+
+    static func synchronizeDirectory(_ directory: URL) throws {
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw posixError(at: directory) }
+        defer { Darwin.close(fd) }
+        guard Darwin.fsync(fd) == 0 else { throw posixError(at: directory) }
     }
 
     /// Remove only files explicitly named by the validated context manifest.
@@ -273,7 +310,12 @@ nonisolated struct SophonResumeCache {
         let directory = context.appendingPathComponent("files", isDirectory: true)
         try Self.requireDirectory(directory)
         for key in ownedKeys {
-            for suffix in [".data", ".json"] {
+            let legacy = directory.appendingPathComponent(key + ".json")
+            let current = directory.appendingPathComponent(key + ".resume")
+            guard !(Self.exists(legacy) && Self.exists(current)) else {
+                throw SophonProtocolError.corrupt("存在冲突的续传记录，已保留现有文件")
+            }
+            for suffix in [".data", ".json", ".resume"] {
                 let url = directory.appendingPathComponent(key + suffix)
                 if Self.exists(url) {
                     try Self.requireRegular(url)
@@ -301,7 +343,7 @@ nonisolated struct SophonResumeCache {
     }
 
     static func hash(_ value: String) -> String {
-        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: Data(value.utf8)).lowercaseHexString
     }
     private func validateAncestors() throws {
         try Self.requireDirectory(root)

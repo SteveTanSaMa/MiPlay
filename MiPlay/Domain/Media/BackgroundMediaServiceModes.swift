@@ -57,8 +57,6 @@ extension BackgroundMediaService {
         ))
         guard isCurrentLoad(for: gameId, generation: operationID) else { return }
         mediaStates[gameId] = .loading
-        themeImagePaths.removeValue(forKey: gameId)
-        backgroundStillImagePaths.removeValue(forKey: gameId)
 
         let mode = backgroundModes[gameId] ?? .dynamic
 
@@ -80,13 +78,14 @@ extension BackgroundMediaService {
                         try await reconcileBackgroundCache(
                             gameId: gameId,
                             currentBackgrounds: backgrounds,
-                            persisted: persisted
+                            persisted: persisted,
+                            generation: operationID
                         )
                     } catch {
                         // 归档失败时不能继续下载覆盖旧资源或提交新指纹。
                         await logWriter.error("背景缓存维护失败: \(error.localizedDescription)", module: "BackgroundMediaService")
                         guard isCurrentLoad(for: gameId, generation: operationID) else { return }
-                        mediaStates[gameId] = .failed("背景缓存维护失败")
+                        mediaStates[gameId] = .failed(L10n.text("背景缓存维护失败"))
                         return
                     }
                     guard isCurrentLoad(for: gameId, generation: operationID) else { return }
@@ -107,7 +106,7 @@ extension BackgroundMediaService {
                     module: "BackgroundMediaService"
                 )
                 guard isCurrentLoad(for: gameId, generation: operationID) else { return }
-                mediaStates[gameId] = .failed("API 不可用")
+                mediaStates[gameId] = .failed(L10n.text("API 不可用"))
                 return
             }
         }
@@ -197,12 +196,12 @@ extension BackgroundMediaService {
             let entries = try await fetchGameBackgrounds()
             guard isCurrentLoad(for: gameId, generation: generation) else { return }
             guard let backgrounds = findBackgrounds(in: entries, for: gameId) else {
-                mediaStates[gameId] = .failed("未找到游戏素材信息")
+                mediaStates[gameId] = .failed(L10n.text("未找到游戏素材信息"))
                 return
             }
 
             guard let current = resolveCurrentBackground(from: backgrounds) else {
-                mediaStates[gameId] = .failed("无可用背景素材")
+                mediaStates[gameId] = .failed(L10n.text("无可用背景素材"))
                 return
             }
             guard (current.video?.url ?? "").isEmpty == false else {
@@ -266,7 +265,7 @@ extension BackgroundMediaService {
         } catch {
             await logWriter.error("HoyoPlay API 请求失败: \(error.localizedDescription)", module: "BackgroundMediaService")
             guard isCurrentLoad(for: gameId, generation: generation) else { return }
-            mediaStates[gameId] = .failed("API 不可用")
+            mediaStates[gameId] = .failed(L10n.text("API 不可用"))
         }
     }
 
@@ -277,7 +276,7 @@ extension BackgroundMediaService {
             let entries = try await fetchGameBackgrounds()
             guard isCurrentLoad(for: gameId, generation: generation) else { return }
             guard let backgrounds = findBackgrounds(in: entries, for: gameId) else {
-                mediaStates[gameId] = .failed("未找到游戏素材信息")
+                mediaStates[gameId] = .failed(L10n.text("未找到游戏素材信息"))
                 return
             }
 
@@ -286,7 +285,7 @@ extension BackgroundMediaService {
         } catch {
             await logWriter.error("HoyoPlay API 请求失败: \(error.localizedDescription)", module: "BackgroundMediaService")
             guard isCurrentLoad(for: gameId, generation: generation) else { return }
-            mediaStates[gameId] = .failed("API 不可用")
+            mediaStates[gameId] = .failed(L10n.text("API 不可用"))
         }
     }
 
@@ -299,7 +298,7 @@ extension BackgroundMediaService {
         guard let bgEntry = resolveCurrentBackground(from: backgrounds),
               let bgURLStr = bgEntry.background?.url,
               !bgURLStr.isEmpty else {
-            mediaStates[gameId] = .failed("无可用背景素材")
+            mediaStates[gameId] = .failed(L10n.text("无可用背景素材"))
             return
         }
 
@@ -317,10 +316,12 @@ extension BackgroundMediaService {
     internal func loadCustomMedia(for gameId: String) async {
         guard let customPath = customImagePaths[gameId],
               FileManager.default.fileExists(atPath: customPath) else {
-            mediaStates[gameId] = .failed("自定义图片路径无效")
+            mediaStates[gameId] = .failed(L10n.text("自定义图片路径无效"))
             return
         }
-        mediaStates[gameId] = .ready(localPath: customPath, isVideo: false)
+        themeImagePaths[gameId] = nil
+        backgroundStillImagePaths[gameId] = customPath
+        publishMedia(for: gameId, path: customPath, isVideo: false)
     }
 
     // MARK: - Helpers
@@ -382,29 +383,24 @@ extension BackgroundMediaService {
                                  generation: UUID? = nil) async {
         guard let image = await loadOriginalImage(from: bg.theme?.url, gameId: gameId,
                                                  backgroundId: backgroundId, type: .theme, generation: generation),
-              isCurrentLoad(for: gameId, generation: generation) else { return }
+              isCurrentLoad(for: gameId, generation: generation),
+              lastCachedBackgroundIds[gameId] == backgroundId else { return }
         themeImagePaths[gameId] = image.path
     }
 
     /// 检查 theme 缓存（从缓存读取，不触发网络请求）
     /// Source: ADR 019 — 接受 backgroundId，使用子目录缓存
-    internal func tryLoadThemeFromCache(for gameId: String, backgroundId: String,
-                                        generation: UUID? = nil) async {
-        if let image = await cachedImageURL(for: gameId, backgroundId: backgroundId, type: .theme) {
-            guard isCurrentLoad(for: gameId, generation: generation) else { return }
-            themeImagePaths[gameId] = image.path
-        }
-    }
-
     /// Publish only the selected group's complete still image while the
     /// scheduled operation keeps downloading/transcoding its video.
     internal func presentBackgroundStillIfAvailable(for gameId: String, backgroundId: String,
                                                     generation: UUID? = nil) async {
         guard let image = await cachedImageURL(for: gameId, backgroundId: backgroundId, type: .background) else { return }
-        await tryLoadThemeFromCache(for: gameId, backgroundId: backgroundId, generation: generation)
+        let theme = await cachedImageURL(for: gameId, backgroundId: backgroundId, type: .theme)
         guard isCurrentLoad(for: gameId, generation: generation) else { return }
         backgroundStillImagePaths[gameId] = image.path
-        mediaStates[gameId] = .ready(localPath: image.path, isVideo: false)
+        themeImagePaths[gameId] = theme?.path
+        publishMedia(for: gameId, path: image.path, isVideo: false)
+        await recordPresentedGroup(for: gameId, backgroundID: backgroundId, generation: generation)
     }
 
     /// Conversion can outlive a mode change or API refresh. Isolate its input
@@ -437,7 +433,7 @@ extension BackgroundMediaService {
     /// 展示已加载的媒体（动态模式优先视频，静态图片优先 WebP、兼容 PNG）
     /// Source: ADR 019 — 接受 backgroundId，使用子目录缓存，成功后持久化
     internal func presentLoadedMedia(for gameId: String, backgroundId: String? = nil,
-                                     generation: UUID? = nil) async {
+                                     generation: UUID? = nil, persistSelection: Bool = true) async {
         guard isCurrentLoad(for: gameId, generation: generation) else { return }
         let useVideo = (backgroundModes[gameId] ?? .dynamic) == .dynamic
         guard let bgId = backgroundId else {
@@ -447,14 +443,20 @@ extension BackgroundMediaService {
             if useVideo, await mediaCacheManager.hasCachedFile(for: mp4Key) {
                 let path = await mediaCacheManager.cachedFileURL(for: mp4Key).path
                 guard isCurrentLoad(for: gameId, generation: generation) else { return }
-                mediaStates[gameId] = .ready(localPath: path, isVideo: true)
+                let still = await mediaCacheManager.cachedFileURL(for: bgKey).path
+                guard isCurrentLoad(for: gameId, generation: generation) else { return }
+                backgroundStillImagePaths[gameId] = FileManager.default.fileExists(atPath: still) ? still : nil
+                themeImagePaths[gameId] = nil
+                publishMedia(for: gameId, path: path, isVideo: true)
             } else if await mediaCacheManager.hasCachedFile(for: bgKey) {
                 let path = await mediaCacheManager.cachedFileURL(for: bgKey).path
                 guard isCurrentLoad(for: gameId, generation: generation) else { return }
-                mediaStates[gameId] = .ready(localPath: path, isVideo: false)
-            } else {
+                backgroundStillImagePaths[gameId] = path
+                themeImagePaths[gameId] = nil
+                publishMedia(for: gameId, path: path, isVideo: false)
+            } else if persistSelection {
                 guard isCurrentLoad(for: gameId, generation: generation) else { return }
-                mediaStates[gameId] = .failed("所有素材加载失败")
+                mediaStates[gameId] = .failed(L10n.text("所有素材加载失败"))
             }
             return
         }
@@ -463,28 +465,30 @@ extension BackgroundMediaService {
         let backgroundImage = await cachedImageURL(for: gameId, backgroundId: bgId, type: .background)
         let cachedVideoIsValid = await hasSubCache(for: gameId, backgroundId: bgId, type: .video, ext: "mp4")
         let hasVideo = useVideo && cachedVideoIsValid
-        await tryLoadThemeFromCache(for: gameId, backgroundId: bgId, generation: generation)
+        let theme = await cachedImageURL(for: gameId, backgroundId: bgId, type: .theme)
         guard isCurrentLoad(for: gameId, generation: generation) else { return }
-
-        if let backgroundImage {
-            backgroundStillImagePaths[gameId] = backgroundImage.path
-        }
-
-        if hasVideo {
-            mediaStates[gameId] = .ready(localPath: mp4Sub.path, isVideo: true)
-        } else if let backgroundImage {
-            mediaStates[gameId] = .ready(localPath: backgroundImage.path, isVideo: false)
-        } else {
-            mediaStates[gameId] = .failed("所有素材加载失败")
+        guard let path = hasVideo ? mp4Sub.path : backgroundImage?.path else {
+            if persistSelection { mediaStates[gameId] = .failed(L10n.text("所有素材加载失败")) }
             return
         }
+        backgroundStillImagePaths[gameId] = backgroundImage?.path
+        themeImagePaths[gameId] = theme?.path
+        publishMedia(for: gameId, path: path, isVideo: hasVideo)
+        if persistSelection {
+            await recordPresentedGroup(for: gameId, backgroundID: bgId, generation: generation)
+        }
+    }
 
-        // 持久化 lastCachedBackgroundId
-        lastCachedBackgroundIds[gameId] = bgId
+    private func recordPresentedGroup(for gameId: String, backgroundID: String, generation: UUID?) async {
         do {
-            try await persistenceStore.updateAppData { appData in
-                appData.lastCachedBackgroundIds[gameId] = bgId
+            if lastCachedBackgroundIds[gameId] != backgroundID {
+                try await persistenceStore.updateAppData { appData in
+                    appData.lastCachedBackgroundIds[gameId] = backgroundID
+                }
+                guard isCurrentLoad(for: gameId, generation: generation) else { return }
+                lastCachedBackgroundIds[gameId] = backgroundID
             }
+            await discardPreservedBackground(for: gameId)
         } catch {
             await logWriter.warning("背景 ID 持久化失败: \(error.localizedDescription)", module: "BackgroundMediaService")
         }

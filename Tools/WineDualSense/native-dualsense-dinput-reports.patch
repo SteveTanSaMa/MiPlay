@@ -1,0 +1,84 @@
+--- a/dlls/dinput/device.c
++++ b/dlls/dinput/device.c
+@@ -832,6 +832,7 @@
+     case (DWORD_PTR)DIPROP_INSTANCENAME:
+     case (DWORD_PTR)DIPROP_KEYNAME:
+     case (DWORD_PTR)DIPROP_PRODUCTNAME:
++    case (DWORD_PTR)DIPROP_GETPORTDISPLAYNAME:
+     case (DWORD_PTR)DIPROP_TYPENAME:
+     case (DWORD_PTR)DIPROP_USERNAME:
+         if (header->dwSize != sizeof(DIPROPSTRING)) return DIERR_INVALIDPARAM;
+@@ -874,6 +875,7 @@
+     case (DWORD_PTR)DIPROP_VIDPID:
+     case (DWORD_PTR)DIPROP_JOYSTICKID:
+     case (DWORD_PTR)DIPROP_GUIDANDPATH:
++    case (DWORD_PTR)DIPROP_GETPORTDISPLAYNAME:
+     case (DWORD_PTR)DIPROP_BUFFERSIZE:
+     case (DWORD_PTR)DIPROP_FFGAIN:
+     case (DWORD_PTR)DIPROP_TYPENAME:
+@@ -1097,6 +1099,10 @@
+ 
+     switch (LOWORD( guid ))
+     {
++    /* DirectInput returns S_FALSE for this property even on success. */
++    case (DWORD_PTR)DIPROP_GETPORTDISPLAYNAME:
++        return S_FALSE;
++
+     case (DWORD_PTR)DIPROP_PRODUCTNAME:
+     case (DWORD_PTR)DIPROP_INSTANCENAME:
+     case (DWORD_PTR)DIPROP_VIDPID:
+--- a/dlls/dinput/joystick_hid.c
++++ b/dlls/dinput/joystick_hid.c
+@@ -1232,6 +1232,33 @@
+     return DIENUM_CONTINUE;
+ }
+ 
++/* Keep the native Bluetooth report available to other HID clients. DirectInput
++ * consumes the basic report described by the same device, even after another
++ * client has requested the full protocol and winebus stops its global fixup. */
++static BOOL dualsense_fixup_dinput_report( USHORT vid, USHORT pid, ULONG report_len,
++                                         BYTE state_report_id, BYTE *report, ULONG count )
++{
++    BYTE basic[10];
++
++    if (vid != 0x054c || (pid != 0x0ce6 && pid != 0x0df2) ||
++        report_len != 78 || count != 78 || state_report_id != 1 || !report || report[0] != 0x31)
++        return FALSE;
++
++    basic[0] = 1;
++    basic[1] = report[2];  /* left stick X */
++    basic[2] = report[3];  /* left stick Y */
++    basic[3] = report[4];  /* right stick X */
++    basic[4] = report[5];  /* right stick Y */
++    basic[5] = report[9];  /* hat and face buttons */
++    basic[6] = report[10]; /* shoulders, triggers, menu and stick buttons */
++    basic[7] = report[11]; /* PS and touchpad buttons */
++    basic[8] = report[6];  /* left trigger */
++    basic[9] = report[7];  /* right trigger */
++    memcpy( report, basic, sizeof(basic) );
++    memset( report + sizeof(basic), 0, report_len - sizeof(basic) );
++    return TRUE;
++}
++
+ static HRESULT hid_joystick_read( IDirectInputDevice8W *iface )
+ {
+     static const DIPROPHEADER filter =
+@@ -1270,6 +1297,8 @@
+             }
+         }
+ 
++        dualsense_fixup_dinput_report( impl->attrs.VendorID, impl->attrs.ProductID, report_len,
++                                      impl->base.device_state_report_id, (BYTE *)report_buf, count );
+         count = impl->usages_count;
+         memset( impl->usages_buf, 0, count * sizeof(*impl->usages_buf) );
+         status = HidP_GetUsagesEx( HidP_Input, 0, impl->usages_buf, &count,
+--- a/include/dinput.h
++++ b/include/dinput.h
+@@ -916,6 +916,7 @@
+ #define DIPROP_INSTANCENAME     MAKEDIPROP(13)
+ #define DIPROP_PRODUCTNAME      MAKEDIPROP(14)
+ #define DIPROP_JOYSTICKID       MAKEDIPROP(15)
++#define DIPROP_GETPORTDISPLAYNAME MAKEDIPROP(16)
+ 
+ #define DIPROP_PHYSICALRANGE    MAKEDIPROP(18)
+ #define DIPROP_LOGICALRANGE     MAKEDIPROP(19)

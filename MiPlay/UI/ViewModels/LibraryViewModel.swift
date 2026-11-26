@@ -14,6 +14,8 @@ import SwiftUI
 @MainActor
 @Observable
 public final class LibraryViewModel {
+    let toastCenter = ToastCenter()
+
     // MARK: - Published State
     /// 所有游戏列表
     private(set) var games: [Game] = []
@@ -29,30 +31,89 @@ public final class LibraryViewModel {
     /// a running launch or cancellation target to another game's panel.
     private var launchProgressByGame: [String: LaunchProgress] = [:]
     private var launchTaskIDsByGame: [String: ScheduledTaskID] = [:]
+    private var launchAttempts: [String: ScheduledTask] = [:]
+    private var integrityTasks: [String: ScheduledTask] = [:]
+    private var directoryReauthorizations: Set<String> = []
     public var launchProgress: LaunchProgress? {
         selectedGameId.flatMap { launchProgressByGame[$0] }
     }
     /// 游戏库是否已初始化
     private(set) var isInitialized = false
-    /// 启动准备阶段（Wine 与背景素材并行 → 就绪）。首帧即为 `.preparingWine`，
-    /// 全屏遮罩据此覆盖整个准备过程。
+    @ObservationIgnored private var startupInitialization: Task<Void, Never>?
+    private(set) var startupLogLines: [StartupLogLine] = []
+    @ObservationIgnored private var startupTaskSteps: [UUID: StartupLogStep] = [:]
+    @ObservationIgnored private var startupBackgroundPath: String?
+    private enum StartupLogStep: String {
+        case settings, library, backgroundCache, wine, background, version, predownload
+    }
+    /// 启动准备阶段（恢复本地状态，准备 Wine，再进入主界面）。
     private(set) var startupPhase: StartupPhase = .preparingWine
-    /// 全屏遮罩上的说明文字（如「正在准备背景素材…（1/3）」）。
+    /// 开屏上的准备说明。
     private(set) var startupDetail: String?
-    /// 全屏遮罩的进度（0…1；nil 表示不确定进度）。
+    /// 启动准备进度（0…1；nil 表示不确定进度）。
     private(set) var startupProgress: Double?
-    /// 启动准备失败原因（非 nil 时遮罩展示"重试"入口，且不放行到主页）。
-    private(set) var startupFailure: String?
+    private(set) var startupOperationState: OperationProgressPresentation.State = .working
+    private(set) var startupWineTransfer: TaskDownloadProgress?
+    private(set) var isRetryingStartup = false
+    private var startupWineTaskID: ScheduledTaskID?
+    /// 启动准备失败原因，非 nil 时开屏提供重试。
+    private var startupFailureMessage: (() -> String)?
+    var startupFailure: String? { startupFailureMessage?() }
     public var activeTaskId: ScheduledTaskID? {
         selectedGameId.flatMap { launchTaskIDsByGame[$0] }
     }
     private(set) var recoveryRecords: [RecoveryRecord] = []
     private(set) var recoveryRequired: String?
+    private var gamesWithPendingRecovery: Set<String> = []
+    private var recoveryRetriesInProgress: Set<String> = []
     private(set) var gameDownloadTasks: [String: ScheduledTask] = [:]
-    private(set) var gameDownloadProgress: [String: TaskDownloadProgress] = [:]
-    private(set) var gamePredownloadVersions: [String: String] = [:]
+    // The task stream and progress stream arrive independently. Keep byte counts
+    // tied to their originating task and phase when a new snapshot is displayed.
+    private(set) var gameDownloadProgress: [String: TaskProgress] = [:]
+    private var predownloadOffers: [String: PredownloadOffer] = [:]
+    private struct PredownloadSource: Hashable {
+        let gameID: String
+        let version: String
+        let bookmark: Data
+
+        init?(_ game: Game) {
+            guard game.state != .notInstalled, game.type.definition.contentCapabilities.sophonPredownload,
+                  let version = game.version ?? game.lastMetadata?.localEvidence.gameVersion, !version.isEmpty,
+                  let bookmark = game.location?.bookmarkData, !bookmark.isEmpty else { return nil }
+            self.gameID = game.id
+            self.version = version
+            self.bookmark = bookmark
+        }
+    }
+
+    private struct PredownloadOffer {
+        let source: PredownloadSource
+        let version: String?
+    }
+
+    var gamePredownloadVersions: [String: String] {
+        var versions: [String: String] = [:]
+        for game in games {
+            versions[game.id] = availablePredownloadVersion(for: game)
+        }
+        return versions
+    }
+
+    var unstartedPredownloadVersions: [String: String] {
+        gamePredownloadVersions.filter { gameID, version in
+            guard canStartPredownload(for: gameID) else { return false }
+            guard let task = gameDownloadTasks[gameID], task.type == .gamePredownload,
+                  task.context["predownloadVersion"] == version else { return true }
+            return !canResumeGameDownload(for: gameID)
+                && !GameDownloadPresentation.resultConfirmed(for: task, game: games.first { $0.id == gameID })
+        }
+    }
+
     private var gameDownloadSubmissions: Set<String> = []
-    private var predownloadChecks: Set<String> = []
+    @ObservationIgnored private var downloadPauseRequests: Set<ScheduledTaskID> = []
+    @ObservationIgnored private var announcedPredownloads: Set<ScheduledTaskID> = []
+    @ObservationIgnored private var announcedPredownloadOffers: [String: Set<String>] = [:]
+    @ObservationIgnored private var predownloadChecks: Set<PredownloadSource> = []
 
     /// 官方游戏图标缓存路径（`GameIcons/<GameType>.icns`）。
     /// 侧栏（`GameSelectionRailView`）与打包的游戏 `.app` 共用同一份缓存。
@@ -68,57 +129,97 @@ public final class LibraryViewModel {
 
     /// 主按钮状态
     public var primaryButtonState: PrimaryButtonState {
-        guard let game = selectedGame else { return .disabled("请选择游戏") }
-        if gameDownloadSubmissions.contains(game.id) || (GameDownloadPresentation.isActive(gameDownloadTasks[game.id]) && gameDownloadTasks[game.id]?.type != .gamePredownload) {
-            return .disabled(gameDownloadTasks[game.id]?.type == .gameInstall ? "安装中…" : "更新中…")
+        primaryButtonState(placeholder: nil)
+    }
+
+    func primaryButtonState(placeholder: GameType?) -> PrimaryButtonState {
+        if isPreparingStartup {
+            return .disabled(L10n.text("正在准备…"))
         }
-        if GameDownloadPresentation.isActive(gameDownloadTasks[game.id]), gameDownloadTasks[game.id]?.type == .gamePredownload,
-           game.state == .updateAvailable || game.state == .gameUpdating {
-            return .disabled("预下载中…")
+        let game = selectedGame
+        guard let gameID = game?.id ?? placeholder?.rawValue else { return .disabled(L10n.text("请选择游戏")) }
+        if directoryReauthorizations.contains(gameID) { return .disabled(L10n.text("正在处理…")) }
+        if launchProgress != nil {
+            switch launchAttempts[gameID]?.phaseDescription {
+            case "正在校验或修复文件", "正在修复游戏文件": return .inProgress(L10n.text("恢复中"))
+            default: return .inProgress(L10n.text("启动中…"))
+            }
         }
-        if recoveryRecords.contains(where: { $0.gameID == game.id && $0.resolvedAt == nil }) {
-            return .disabled("需要恢复")
-        }
-        if game.state == .gameUpdating {
-            return .enabled(label: "继续更新", action: .recoverGame)
-        }
-        if canResumeGameDownload(for: game.id), gameDownloadTasks[game.id]?.type != .gamePredownload {
-            return .enabled(label: gameDownloadTasks[game.id]?.type == .gameInstall ? "继续安装" : "继续更新", action: .resumeDownload)
+        if GameDownloadPresentation.isActive(integrityTasks[gameID]) {
+            return .disabled(L10n.text("正在校验或修复文件"))
         }
 
-        switch game.state {
-        case .notInstalled:
-            return .enabled(label: "定位游戏", action: .locate)
-        case .installed:
-            return .enabled(label: "启动游戏", action: .launch)
-        case .updateAvailable:
-            guard game.type.definition.contentCapabilities.sophonUpdate else {
-                return .disabled("暂不支持更新")
+        let task = gameDownloadTasks[gameID]
+        let hasContentTask = GameDownloadPresentation.isActive(task)
+        if game == nil || game?.state == .notInstalled,
+           (task?.type == .gameInstall && hasContentTask || gameDownloadSubmissions.contains(gameID)) {
+            if let task, task.type == .gameInstall, hasContentTask {
+                return .disabled(task.state == .pending ? L10n.text("等待执行") : L10n.text(task.phaseDescription))
             }
-            return GameDownloadPresentation.supportsChinaUpdate(game)
-                ? .enabled(label: "下载更新", action: .update)
-                : .disabled("仅支持国服官方客户端更新")
-        case .launchFailed:
-            return .enabled(label: "启动游戏", action: .launch)
+            return .disabled(L10n.text("正在准备…"))
+        }
+        if let record = selectedRecoveryRecord {
+            if recoveryRetriesInProgress.contains(record.id) {
+                return .inProgress(L10n.text("恢复中"))
+            }
+            if record.kind == "bookmarkRefresh", game?.state == .gameUpdating {
+                return hasContentTask || gameDownloadSubmissions.contains(gameID)
+                    ? .disabled(L10n.text("更新中…"))
+                    : .enabled(label: L10n.text("继续更新"), action: .recoverGame)
+            }
+            if record.kind == "bookmarkRefresh" {
+                return .enabled(label: L10n.text("重新授权目录…"), action: .reauthorizeDirectory)
+            }
+            if record.kind == "processExit" || record.kind == "restartReconciliation" {
+                return .enabled(label: L10n.text("重试恢复"), action: .retryRecovery)
+            }
+            return .disabled(L10n.text("需要恢复"))
+        }
+        if let game, [.notInstalled, .installed, .updateAvailable, .launchFailed].contains(game.state) {
+            switch game.lastLaunchRecoveryKind {
+            case .directoryAuthorization: return .enabled(label: L10n.text("重新授权目录…"), action: .reauthorizeDirectory)
+            case .pendingUpdate: return .enabled(label: L10n.text("定位游戏"), action: .reauthorizeDirectory)
+            default: break
+            }
+        }
+        switch game?.state {
+        case .notInstalled, nil:
+            if let task, task.type == .gameInstall, task.state == .cancelled || task.state == .failed {
+                if canResumeGameDownload(for: gameID) {
+                    return .enabled(label: GameDownloadPresentation.resumeButtonLabel(for: task), action: .resumeDownload)
+                }
+                return .enabled(label: L10n.text("选择安装目录"), action: .chooseInstallationDirectory)
+            }
+            return .enabled(label: L10n.text("定位游戏"), action: .locate)
+        case .installed, .updateAvailable, .launchFailed:
+            return .enabled(label: L10n.text("启动游戏"), action: .launch)
         case .gameUpdating:
-            return .enabled(label: "继续更新", action: .recoverGame)
+            if hasContentTask || gameDownloadSubmissions.contains(gameID) {
+                return .disabled(L10n.text("更新中…"))
+            }
+            return .enabled(label: L10n.text("继续更新"), action: .recoverGame)
         case .launching:
-            return .disabled("启动中…")
+            return .inProgress(L10n.text("启动中…"))
         case .running:
-            return .disabled("正在运行")
+            return .disabled(L10n.text("正在运行"))
         }
     }
 
-    /// 背景素材状态（由 BackgroundMediaService 提供）
-    internal var backgroundMediaState: BackgroundMediaService.MediaState = .notLoaded
-    /// Theme 装饰图本地路径
-    private(set) var backgroundThemePath: String?
-    /// 三款游戏的视频路径字典
-    private(set) var videoPaths: [GameType: String] = [:]
-    /// 三款游戏的图片路径字典
-    private(set) var imagePaths: [GameType: String] = [:]
-    /// 三款游戏的完整媒体数据字典
-    private(set) var backgroundMedia: [GameType: BackgroundMedia] = [:]
+    internal var backgroundMedia: [GameType: BackgroundMedia] {
+        guard let service = backgroundMediaService else { return [:] }
+        var media: [GameType: BackgroundMedia] = [:]
+        for type in GameType.allCases {
+            let gameID = type.rawValue
+            if case .ready(let path, let isVideo) = service.presentedMediaStates[gameID] {
+                media[type] = BackgroundMedia(
+                    imagePath: isVideo ? service.getBackgroundStillImagePath(for: gameID) ?? path : path,
+                    videoPath: isVideo && service.getBackgroundMode(for: gameID) == .dynamic ? path : nil,
+                    themePath: service.getThemeImagePath(for: gameID)
+                )
+            }
+        }
+        return media
+    }
 
     // MARK: - Dependencies
 
@@ -129,12 +230,12 @@ public final class LibraryViewModel {
     private let taskScheduler: TaskScheduler
     private let logWriter: LogWriter
     /// Wine 基础安装与迁移种子的决策者。启动准备的 Wine 阶段由它驱动；
-    /// nil（测试或未接线）时只等待背景素材准备。
+    /// nil（测试或未接线）时跳过 Wine 准备。
     private let wineVersionManager: WineVersionManager?
     /// 官方游戏图标获取（best-effort）。nil（测试或未接线）时跳过图标补齐，
     /// 仍会读取本地已有缓存。
     private let gameIconProvider: GameIconProvider?
-    private let predownloadLookup: (@Sendable (GameType) async throws -> String?)?
+    private let predownloadLookup: (@Sendable (GameType, String?) async throws -> String?)?
     private var taskObservation: Task<Void, Never>?
     private var progressObservation: Task<Void, Never>?
     private var registryObservation: Task<Void, Never>?
@@ -150,6 +251,7 @@ public final class LibraryViewModel {
     /// changes do not generate a burst of official API requests.
     internal static let foregroundUpdateRefreshInterval: Duration = .seconds(300)
     private(set) var lastAutomaticVersionRefresh: ContinuousClock.Instant?
+    @ObservationIgnored private var lastAutomaticPredownloadRefresh: ContinuousClock.Instant?
     private var versionCheckSubmissions: Set<String> = []
     private var postInstallDiscoveryTaskIDs: Set<ScheduledTaskID> = []
     /// 已自动尝试过恢复的记录（每个记录每会话只自动重试一次，失败则保留手动入口）。
@@ -164,7 +266,7 @@ public final class LibraryViewModel {
         logWriter: LogWriter,
         wineVersionManager: WineVersionManager? = nil,
         gameIconProvider: GameIconProvider? = nil,
-        predownloadLookup: (@Sendable (GameType) async throws -> String?)? = nil
+        predownloadLookup: (@Sendable (GameType, String?) async throws -> String?)? = nil
     ) {
         self.gameRegistry = gameRegistry
         self.launchOrchestrator = launchOrchestrator
@@ -179,68 +281,106 @@ public final class LibraryViewModel {
 
     // MARK: - Startup preparation
 
-    /// Wine 与素材并行准备；只等待可显示的背景，视频转码继续在后台完成。
+    /// 主操作的就绪状态由 Wine 决定。
     public enum StartupPhase: Sendable, Equatable {
         case preparingWine
-        case preparingMedia
         case ready
     }
 
     // MARK: - Initialization
 
-    /// 初始化视图模型。全屏遮罩等待 Wine 就绪及背景图片可显示，
-    /// 素材任务仍由调度器管理到视频转码结束，终态事件自动切换视频。
+    /// 初始化视图模型并恢复本地背景。远程素材刷新无需等待。
     public func initialize() async {
         guard !isInitialized else { return }
+        if let startupInitialization {
+            await startupInitialization.value
+            return
+        }
+        // Closing one window must not cancel the preparation shared by the app.
+        let initialization = Task { await initializeLibrary() }
+        startupInitialization = initialization
+        await initialization.value
+        startupInitialization = nil
+    }
+
+    private func initializeLibrary() async {
         isLoading = true
         startupPhase = .preparingWine
-        startupDetail = "正在恢复游戏与任务状态…"
+        startupDetail = "Restoring the game library and tasks"
         startupProgress = nil
+        startupOperationState = .working
 
         // A recovery error must not be replaced with a default user setting.
+        reportStartup(.settings, .running, "Reading startup settings")
         do {
             try await loadLibraryPreferences()
+            reportStartup(.settings, .succeeded, "Startup settings loaded")
         } catch is CancellationError {
             isLoading = false
             return
         } catch {
+            reportStartup(.settings, .failed, "Could not read startup settings")
             selectedGameId = nil
             errorMessage = error.localizedDescription
         }
-        backgroundMediaState = .loading
+        let startupGame = selectedGameId.flatMap(GameType.init(rawValue:)) ?? .genshinImpact
+        let startupGameID = startupGame.rawValue
+        if let mediaService = backgroundMediaService {
+            reportStartup(.backgroundCache, .running, "Checking the local background cache")
+            await mediaService.loadSettings()
+            await mediaService.restoreCachedMedia(preferredGameID: selectedGameId)
+            startupBackgroundPath = presentedBackgroundPath(for: startupGameID)
+            reportStartup(.backgroundCache, .succeeded,
+                          startupBackgroundPath == nil ? "No cached background found" : "Cached background restored")
+        }
 
+        reportStartup(.library, .running, "Restoring the game library")
         await gameRegistry.initialize()
         await taskScheduler.initialize()
         await startRegistryObservation()
         await startTaskObservation()
         await refreshGames()
         await restoreGameDownloadProjections()
-        startupDetail = "正在检查 Wine 环境…"
+        let libraryState = await gameRegistry.currentSnapshot().state
+        if libraryState == .loaded {
+            reportStartup(.library, .succeeded, "Game library restored")
+        } else {
+            reportStartup(.library, .failed, "Could not restore the game library")
+        }
+        startupDetail = "Checking the Wine environment"
         // Wine readiness is independent of version checks and media task
         // submission. Do not put their persistence/network work in its way.
         async let wineReady = prepareWineEnvironment()
-        lastAutomaticVersionRefresh = ContinuousClock.now
-        await scheduleAutomaticVersionChecks()
+        let refreshTime = ContinuousClock.now
+        lastAutomaticVersionRefresh = refreshTime
+        lastAutomaticPredownloadRefresh = refreshTime
+        await scheduleAutomaticVersionChecks(startupGameID: startupGameID)
         for game in games where game.location?.bookmarkData != nil && game.state != .notInstalled {
-            Task { await refreshPredownloadAvailability(for: game.type) }
+            Task { await refreshPredownloadAvailability(for: game.type, reportAtStartup: game.id == startupGameID) }
         }
         // 官方图标与启动准备并行（best-effort，不阻塞任何阶段）。
+        refreshGameIconURLs()
         Task { await refreshGameIcons() }
 
         // 调度器独立管理素材后台任务，不占 Wine runtime / prefix 的资源锁。
         // 提前提交，让下载与转码覆盖 Wine 下载、解压和配置的等待时间。
-        let mediaTaskIDs = await startBackgroundMediaPreparation()
+        if let mediaService = backgroundMediaService {
+            let message = mediaService.getBackgroundMode(for: startupGameID) == .custom
+                ? "Loading the custom background" : "Checking for background updates"
+            reportStartup(.background, .background, message)
+            Task { [weak self] in await self?.scheduleBackgroundMediaRefresh(startupGameID: startupGameID) }
+        }
         guard await wineReady else {
-            // Wine 失败时保留遮罩；素材任务继续填充缓存，重试复用进行中的任务。
+            reportStartup(.wine, .failed, "Wine environment setup failed")
+            // Wine 失败时在开屏提供重试，素材任务继续填充缓存供重试复用。
             isLoading = false
             isInitialized = true
             return
         }
 
-        // 图片已就绪即可放行；尚未完成的视频下载/转码保留在后台。
-        startupPhase = .preparingMedia
-        await finishBackgroundMediaPreparation(mediaTaskIDs)
-
+        if wineVersionManager != nil {
+            reportStartup(.wine, .succeeded, "Wine environment ready")
+        }
         startupPhase = .ready
         startupDetail = nil
         startupProgress = nil
@@ -253,21 +393,24 @@ public final class LibraryViewModel {
         }
     }
 
-    /// 准备界面上的「重试」：并行准备，复用正在运行的素材任务与缓存。
+    /// 重试 Wine 环境准备。
     public func retryStartupPreparation() async {
-        guard isInitialized else { return }
-        startupFailure = nil
+        guard startupFailureDetail != nil else { return }
+        isRetryingStartup = true
+        defer { isRetryingStartup = false }
+        startupFailureMessage = nil
         startupPhase = .preparingWine
-        startupDetail = "正在重试…"
+        startupDetail = "Retrying Wine setup"
         startupProgress = nil
+        startupOperationState = .working
 
-        async let wineReady = prepareWineEnvironment()
-        let mediaTaskIDs = await startBackgroundMediaPreparation()
-        guard await wineReady else { return }
+        guard await prepareWineEnvironment() else {
+            reportStartup(.wine, .failed, "Wine environment setup failed")
+            return
+        }
 
-        startupPhase = .preparingMedia
-        await finishBackgroundMediaPreparation(mediaTaskIDs)
-
+        reportStartup(.wine, .succeeded, "Wine environment ready")
+        startupFailureMessage = nil
         startupPhase = .ready
         startupDetail = nil
         startupProgress = nil
@@ -277,21 +420,27 @@ public final class LibraryViewModel {
 
     /// 阶段 1：确保基础 Wine 与迁移种子就绪；游戏独立环境首次启动时创建。
     /// 已就绪时立即返回；否则提交（或复用）Wine 环境准备任务并等待其进入终态，
-    /// 期间把任务的阶段与进度投影到全屏遮罩。
-    /// - Returns: 环境是否可用（false 时调用方应停在准备界面）。
+    /// 期间把任务的阶段与进度投影到开屏。
+    /// - Returns: 环境是否可用（false 时开屏提供重试）。
     private func prepareWineEnvironment() async -> Bool {
         guard let wineVersionManager else { return true }
+        reportStartup(.wine, .running, isRetryingStartup ? "Retrying Wine setup" : "Checking the Wine environment")
         await wineVersionManager.initialize()
 
+        Task { await wineVersionManager.pruneInactiveRuntimes() }
+        if await wineVersionManager.wineRuntimeVariant().isExperimental { return true }
         if case .ready = await wineVersionManager.checkStartupReadiness() {
             return true
         }
 
         // The setup task first recovers any existing local installation. Keep
         // repairs under the scheduler and do not silently repeat a failed one.
-        startupDetail = "正在准备 Wine 运行时…"
+        startupWineTransfer = nil
+        startupDetail = "Preparing the Wine runtime"
         do {
             let taskID = try await wineSetupTaskID()
+            startupWineTaskID = taskID
+            defer { startupWineTaskID = nil }
             await waitForTask(taskID) { task in
                 self.projectStartupWineProgress(task)
             }
@@ -300,17 +449,15 @@ public final class LibraryViewModel {
                 "Wine 环境准备任务无法提交: \(error.localizedDescription)",
                 module: "LibraryViewModel"
             )
-            startupFailure = "Wine 环境准备任务无法提交：\(error.localizedDescription)"
-            startupDetail = startupFailure
+            startupFailureMessage = { L10n.text("Wine 环境准备任务无法提交：%@", error.localizedDescription) }
             return false
         }
 
         // 任务终态 + 结果复核：任务报告完成但运行时仍不可用同样算失败。
         guard case .ready = await wineVersionManager.checkStartupReadiness() else {
-            let detail = startupFailure ?? "Wine 基础环境未就绪"
-            startupFailure = detail
-            startupDetail = detail
-            await logWriter.error("Wine 环境准备失败: \(detail)", module: "LibraryViewModel")
+            let message = startupFailureMessage ?? { L10n.text("Wine 基础环境未就绪") }
+            startupFailureMessage = message
+            await logWriter.error("Wine 环境准备失败: \(message())", module: "LibraryViewModel")
             return false
         }
         return true
@@ -329,56 +476,88 @@ public final class LibraryViewModel {
     }
 
     private func projectStartupWineProgress(_ task: ScheduledTask) {
+        startupOperationState = OperationProgressPresentation.state(for: task)
+        if task.state != .running || task.phaseDescription != "正在下载 Wine" { startupWineTransfer = nil }
         switch task.state {
         case .pending, .running:
             startupProgress = task.progress
-            startupDetail = task.error ?? task.recovery ?? task.phaseDescription
+            switch task.phaseDescription {
+            case "正在确认已有 MiPlay Wine": startupDetail = "Checking the existing MiPlay Wine runtime"
+            case "正在读取固定 Wine 版本信息", "正在获取 Wine 版本信息": startupDetail = "Checking the Wine version"
+            case "正在下载 Wine": startupDetail = "Downloading Wine"
+            case "正在校验下载归档": startupDetail = "Verifying the Wine archive"
+            case "正在解压 Wine": startupDetail = "Extracting Wine"
+            case "正在提交 Wine 安装": startupDetail = "Installing Wine"
+            case "Wine 文件已安装，正在确认记录": startupDetail = "Checking the Wine installation"
+            default: startupDetail = "Preparing the Wine runtime"
+            }
         case .completed:
-            startupProgress = 1
-            startupDetail = "Wine 环境已就绪"
+            startupProgress = nil
+            startupOperationState = .working
+            startupDetail = "Checking the Wine environment"
         case .failed:
             startupProgress = nil
             let detail = task.error ?? task.recovery ?? "Wine 环境准备失败"
-            startupFailure = detail
-            startupDetail = detail
+            startupFailureMessage = { L10n.text(detail) }
         case .cancelled:
             startupProgress = nil
-            startupFailure = "Wine 环境准备已取消"
-            startupDetail = startupFailure
+            startupFailureMessage = { L10n.text("Wine 环境准备已取消") }
         }
     }
 
-    /// 只提交后台任务，不等待完成，也不覆盖 Wine 在遮罩上的进度。
-    private func startBackgroundMediaPreparation() async -> Set<ScheduledTaskID> {
-        guard let mediaService = backgroundMediaService else { return [] }
-        await mediaService.loadSettings()
+    /// 提交后台素材任务，与 Wine 准备并行。
+    private func scheduleBackgroundMediaRefresh(startupGameID: String) async {
+        guard backgroundMediaService != nil else { return }
         // 恢复任务可能早于当前 ViewModel 创建，先从调度器事实补齐引用。
         for task in await taskScheduler.allTaskSnapshots()
         where task.type == .backgroundMediaLoad && (task.state == .pending || task.state == .running) {
             if let gameID = task.gameId { backgroundMediaTaskIDs[gameID] = task.id }
         }
-        var taskIDs = Set<ScheduledTaskID>()
         for gameType in GameType.allCases {
-            await enqueueBackgroundMediaLoad(for: gameType.rawValue)
-            if let taskID = backgroundMediaTaskIDs[gameType.rawValue] {
-                taskIDs.insert(taskID)
-            }
+            await enqueueBackgroundMediaLoad(for: gameType.rawValue, reportAtStartup: gameType.rawValue == startupGameID)
         }
-        // 使用本次任务 ID 的独立快照：任务终态会清理字典，但不能丢失首图等待条件。
-        return taskIDs
     }
 
-    private func finishBackgroundMediaPreparation(_ taskIDs: Set<ScheduledTaskID>) async {
-        guard let mediaService = backgroundMediaService else { return }
-        if !taskIDs.isEmpty {
-            await waitForStartupMediaPresentation(taskIDs)
-        }
+    private func reportStartup(_ step: StartupLogStep, _ status: StartupLogLine.Status, _ message: String) {
+        startupLogLines.append(StartupLogLine(id: startupLogLines.count, step: step.rawValue, message: message, status: status))
+    }
 
-        // 刷新当前选中游戏的首图；后台视频任务结束后由事件流刷新。
-        if let sid = selectedGameId {
-            backgroundMediaState = mediaService.getMediaState(for: sid)
-            backgroundThemePath = mediaService.getThemeImagePath(for: sid)
-            refreshMediaPaths()
+    private func presentedBackgroundPath(for gameID: String) -> String? {
+        guard case .ready(let path, _) = backgroundMediaService?.presentedMediaStates[gameID] else { return nil }
+        return path
+    }
+
+    private func observeStartupTask(_ task: ScheduledTask, step: StartupLogStep) async {
+        startupTaskSteps[task.intentID] = step
+        if let current = try? await taskScheduler.taskSnapshot(id: task.id) {
+            projectStartupTaskResult(current, persistence: .committed)
+        }
+    }
+
+    private func projectStartupTaskResult(_ task: ScheduledTask, persistence: TaskEvent.PersistenceMarker) {
+        guard persistence != .memoryOnly,
+              (task.state != .pending && task.state != .running) || persistence == .recoveryRequired,
+              let step = startupTaskSteps.removeValue(forKey: task.intentID) else { return }
+        let completed = task.state == .completed && persistence == .committed
+        switch step {
+        case .background:
+            let currentPath = task.gameId.flatMap { presentedBackgroundPath(for: $0) }
+            if completed, task.outcome == "mediaReady" {
+                let changed = startupBackgroundPath != nil && currentPath != nil && startupBackgroundPath != currentPath
+                reportStartup(.background, .succeeded, changed ? "New background loaded" : "Background ready")
+            } else if currentPath != nil {
+                reportStartup(.background, .failed, "Background check failed. Keeping the current background")
+            } else {
+                reportStartup(.background, .failed, "Could not load the background")
+            }
+        case .version:
+            if completed {
+                reportStartup(.version, .succeeded, task.outcome == "updateAvailable" ? "Game update available" : "Game is up to date")
+            } else {
+                reportStartup(.version, .failed, "Could not check for game updates")
+            }
+        default:
+            break
         }
     }
 
@@ -396,70 +575,46 @@ public final class LibraryViewModel {
         }
     }
 
-    /// 首张图片（或已缓存视频）就绪即满足启动条件，不能为了视频转码
-    /// 继续遮住主页。失败/取消同样结束等待，但不取消仍在运行的素材任务。
-    internal func waitForStartupMediaPresentation(_ taskIDs: Set<ScheduledTaskID>) async {
-        let total = taskIDs.count
-        guard total > 0 else { return }
-        var pending = taskIDs
-        let deadline = ContinuousClock.now + .seconds(1200)
-        while !pending.isEmpty, ContinuousClock.now < deadline, !Task.isCancelled {
-            for taskID in pending {
-                guard let task = try? await taskScheduler.taskSnapshot(id: taskID) else {
-                    pending.remove(taskID)
-                    continue
-                }
-                if let gameID = task.gameId,
-                   case .ready = backgroundMediaService?.getMediaState(for: gameID) {
-                    pending.remove(taskID)
-                    continue
-                }
-                switch task.state {
-                case .pending, .running:
-                    break
-                case .completed, .failed, .cancelled:
-                    pending.remove(taskID)
-                }
-            }
-            let finished = total - pending.count
-            // 图片发布不是任务终态；在等待期间也要投影素材，保证遮罩
-            // 消失时已有静态背景。视频完成仍复用现有终态事件的刷新逻辑。
-            await refreshBackgroundMedia()
-            startupProgress = Double(finished) / Double(total)
-            startupDetail = "正在准备背景图片…（\(finished)/\(total)）"
-            if pending.isEmpty { break }
-            try? await Task.sleep(for: .milliseconds(400))
-        }
-        startupProgress = 1
-    }
 
     /// Runs the startup version check for already located games. The
     /// scheduler owns deduplication and persistence; this projection only
     /// retains task IDs so repeated state events cannot submit duplicates.
-    private func scheduleAutomaticVersionChecks() async {
+    private func scheduleAutomaticVersionChecks(startupGameID: String? = nil) async {
         for game in games where game.location?.bookmarkData != nil && game.state != .notInstalled && game.state != .gameUpdating {
-            await scheduleAutomaticVersionCheck(for: game.id)
+            await scheduleAutomaticVersionCheck(for: game.id, reportAtStartup: game.id == startupGameID)
         }
     }
 
     /// Location, installation, and foreground events can race. Reserve the
     /// game ID before awaiting the scheduler, then inspect its authoritative
     /// snapshots so a running or queued check is never submitted twice.
-    internal func scheduleAutomaticVersionCheck(for gameID: String) async {
+    internal func scheduleAutomaticVersionCheck(for gameID: String, reportAtStartup: Bool = false) async {
         guard let game = games.first(where: { $0.id == gameID }), game.location?.bookmarkData != nil,
               game.state != .notInstalled, game.state != .gameUpdating,
               versionCheckSubmissions.insert(gameID).inserted else { return }
         defer { versionCheckSubmissions.remove(gameID) }
         let snapshots = await taskScheduler.allTaskSnapshots()
-        guard !snapshots.contains(where: {
+        if reportAtStartup { reportStartup(.version, .background, "Checking for game updates") }
+        if let existing = snapshots.first(where: {
             $0.type == .versionCheck && $0.gameId == gameID && ($0.state == .pending || $0.state == .running)
-        }) else { return }
+        }) {
+            if reportAtStartup, existing.context["fileVerification"] != "true" {
+                await observeStartupTask(existing, step: .version)
+            }
+            return
+        }
+        let intentID = UUID()
+        if reportAtStartup { startupTaskSteps[intentID] = .version }
         do {
-            let receipt = try await taskScheduler.enqueueReceipt(type: .versionCheck, gameId: gameID)
+            let receipt = try await taskScheduler.enqueueReceipt(type: .versionCheck, gameId: gameID, intentID: intentID)
             versionCheckTaskIDs[gameID] = receipt.taskID
         } catch TaskScheduler.SchedulerError.conflict {
+            startupTaskSteps.removeValue(forKey: intentID)
             return
         } catch {
+            if startupTaskSteps.removeValue(forKey: intentID) != nil {
+                reportStartup(.version, .failed, "Could not check for game updates")
+            }
             await logWriter.warning(
                 "自动版本检查未提交（\(game.type.displayName)）: \(error.localizedDescription)",
                 module: "LibraryViewModel"
@@ -472,18 +627,46 @@ public final class LibraryViewModel {
     /// refreshed independently without interrupting any download task.
     public func refreshUpdatesOnActivation(now: ContinuousClock.Instant = ContinuousClock.now) async {
         guard isInitialized else { return }
-        if let previous = lastAutomaticVersionRefresh,
-           previous.duration(to: now) < Self.foregroundUpdateRefreshInterval { return }
-        lastAutomaticVersionRefresh = now
-        await scheduleAutomaticVersionChecks()
-        for game in games where game.location?.bookmarkData != nil && game.state != .notInstalled && game.state != .gameUpdating {
-            await refreshPredownloadAvailability(for: game.type)
+        if lastAutomaticVersionRefresh.map({ $0.duration(to: now) >= Self.foregroundUpdateRefreshInterval }) ?? true {
+            lastAutomaticVersionRefresh = now
+            await scheduleAutomaticVersionChecks()
+        }
+        await refreshAutomaticPredownloads(now: now)
+    }
+
+    func pollPredownloadAvailability() async {
+        guard isInitialized, predownloadLookup != nil else { return }
+        let clock = ContinuousClock()
+        while !Task.isCancelled {
+            let next = (lastAutomaticPredownloadRefresh ?? clock.now).advanced(by: Self.foregroundUpdateRefreshInterval)
+            do { try await clock.sleep(until: next) }
+            catch { return }
+            await refreshAutomaticPredownloads(now: clock.now)
+        }
+    }
+
+    func refreshAutomaticPredownloads(now: ContinuousClock.Instant) async {
+        guard isInitialized, !Task.isCancelled, predownloadLookup != nil,
+              lastAutomaticPredownloadRefresh.map({ $0.duration(to: now) >= Self.foregroundUpdateRefreshInterval }) ?? true
+        else { return }
+        lastAutomaticPredownloadRefresh = now
+        await withTaskGroup(of: Void.self) { group in
+            for game in games where game.state != .gameUpdating && PredownloadSource(game) != nil {
+                group.addTask { await self.refreshPredownloadAvailability(for: game.type) }
+            }
         }
     }
 
     /// 刷新游戏列表
     public func refreshGames() async {
-        games = await gameRegistry.getAllGames()
+        let refreshedGames = await gameRegistry.getAllGames()
+        let previousGames = games
+        games = refreshedGames
+        if lastAutomaticPredownloadRefresh != nil {
+            for game in refreshedGames {
+                refreshPredownloadForChangedSource(game, previous: previousGames.first { $0.id == game.id })
+            }
+        }
         await refreshRecoveryRecords()
 
         // Validate selected game still exists
@@ -531,7 +714,7 @@ public final class LibraryViewModel {
                 if let saved {
                     self.gameRailOrder = GameRailOrder.normalized(saved.gameRailOrder)
                 }
-                self.errorMessage = "无法保存游戏图标顺序：\(error.localizedDescription)"
+                self.errorMessage = L10n.text("无法保存游戏图标顺序：%@", error.localizedDescription)
             }
         }
     }
@@ -568,95 +751,37 @@ public final class LibraryViewModel {
                 self.errorMessage = error.localizedDescription
             }
         }
-        if let mediaService = backgroundMediaService {
-            // 如果尚未加载过则触发加载，否则直接读取缓存状态
-            let currentState = mediaService.getMediaState(for: id)
-            if case .notLoaded = currentState {
-                selectionMediaTask = Task { [weak self] in
-                    guard let self else { return }
-                    await enqueueBackgroundMediaLoad(for: id)
-                    guard !Task.isCancelled, self.selectionGeneration == generation, self.selectedGameId == id else { return }
-                    backgroundMediaState = mediaService.getMediaState(for: id)
-                    backgroundThemePath = mediaService.getThemeImagePath(for: id)
-                    refreshMediaPaths()
-                }
-            } else {
-                backgroundMediaState = currentState
-                backgroundThemePath = mediaService.getThemeImagePath(for: id)
-                refreshMediaPaths()
-            }
-        }
-    }
-
-    /// 刷新背景素材状态
-    public func refreshBackgroundMedia() async {
-        guard let gameId = selectedGameId, let mediaService = backgroundMediaService else { return }
-        backgroundMediaState = mediaService.getMediaState(for: gameId)
-        backgroundThemePath = mediaService.getThemeImagePath(for: gameId)
-        refreshMediaPaths()
-    }
-
-    /// 刷新三款游戏的路径字典 + 完整媒体数据
-    private func refreshMediaPaths() {
-        guard let service = backgroundMediaService else { return }
-        var videos: [GameType: String] = [:]
-        var images: [GameType: String] = [:]
-        var media: [GameType: BackgroundMedia] = [:]
-        for type in GameType.allCases {
-            let state = service.getMediaState(for: type.rawValue)
-            let themePath = service.getThemeImagePath(for: type.rawValue)
-            if case .ready(let path, let isVideo) = state {
-                if isVideo {
-                    videos[type] = path
-                    // The still image stays under the video layer so a missing
-                    // frame or failed playback never leaves a black background.
-                    let stillPath = service.getBackgroundStillImagePath(for: type.rawValue) ?? path
-                    media[type] = BackgroundMedia(imagePath: stillPath, videoPath: path, themePath: themePath)
-                } else {
-                    images[type] = path
-                    media[type] = BackgroundMedia(imagePath: path, themePath: themePath)
-                }
-            }
-        }
-        videoPaths = videos
-        imagePaths = images
-        backgroundMedia = media
+        selectionMediaTask = Task { [weak self] in await self?.preloadMedia(for: id) }
     }
 
     /// 悬停预加载背景素材（仅在 notLoaded 状态触发）
     public func preloadMedia(for gameId: String) async {
-        guard let mediaService = backgroundMediaService else { return }
+        guard isInitialized, !Task.isCancelled, let mediaService = backgroundMediaService else { return }
         if case .notLoaded = mediaService.getMediaState(for: gameId) {
             await enqueueBackgroundMediaLoad(for: gameId)
         }
     }
 
-    /// 为占位游戏类型加载背景素材（库中无此游戏时使用）
-    public func loadMediaForPlaceholder(type: GameType) async {
-        guard let mediaService = backgroundMediaService else { return }
-        let gameId = type.rawValue
-        await enqueueBackgroundMediaLoad(for: gameId)
-        backgroundMediaState = mediaService.getMediaState(for: gameId)
-        backgroundThemePath = mediaService.getThemeImagePath(for: gameId)
-        refreshMediaPaths()
-    }
-
 
     // MARK: - Actions
 
-    private func enqueueBackgroundMediaLoad(for gameId: String) async {
-        if case .loading = backgroundMediaService?.getMediaState(for: gameId) {
-            return
-        }
+    private func enqueueBackgroundMediaLoad(for gameId: String, reportAtStartup: Bool = false) async {
         if let taskID = backgroundMediaTaskIDs[gameId],
            let task = try? await taskScheduler.taskSnapshot(id: taskID),
            task.state == .pending || task.state == .running {
+            if reportAtStartup { await observeStartupTask(task, step: .background) }
             return
         }
+        if case .loading = backgroundMediaService?.getMediaState(for: gameId) {
+            return
+        }
+        let intentID = UUID()
+        if reportAtStartup { startupTaskSteps[intentID] = .background }
         do {
             let receipt = try await taskScheduler.enqueueReceipt(
                 type: .backgroundMediaLoad,
-                gameId: gameId
+                gameId: gameId,
+                intentID: intentID
             )
             backgroundMediaTaskIDs[gameId] = receipt.taskID
         } catch {
@@ -664,20 +789,23 @@ public final class LibraryViewModel {
             // between the state check and enqueue. The existing task is the
             // authoritative operation and does not need a second UI error.
             if case TaskScheduler.SchedulerError.conflict = error {
+                startupTaskSteps.removeValue(forKey: intentID)
                 return
             }
-            errorMessage = error.localizedDescription
+            if startupTaskSteps.removeValue(forKey: intentID) != nil {
+                reportStartup(.background, .failed, "Could not load the background")
+            }
+            await logWriter.warning("背景刷新任务无法提交: \(error.localizedDescription)", module: "LibraryViewModel")
         }
     }
 
     /// 处理主按钮操作
     public func performPrimaryAction(requestUpdateDirectory: ((Game) async -> URL?)? = nil) async {
-        guard let game = selectedGame else { return }
-        guard case .enabled(_, let action) = primaryButtonState else { return }
+        guard let action = primaryButtonState.action, let game = selectedGame else { return }
 
         switch action {
-        case .locate:
-            // View 层已通过 onPrimaryAction 闭包直接调用 locateGame(type:)
+        case .locate, .reauthorizeDirectory, .chooseInstallationDirectory:
+            // 目录选择器由视图打开。
             break
         case .launch:
             // Review Issue: P1-007 — 启动请求通过 TaskScheduler 提交
@@ -688,6 +816,12 @@ public final class LibraryViewModel {
             await resumeGameDownload(for: game.id)
         case .recoverGame:
             await recoverGameFiles(for: game.id, requestUpdateDirectory: requestUpdateDirectory)
+        case .predownload:
+            await startPredownload(for: game.id)
+        case .retryRecovery:
+            if let record = selectedRecoveryRecord {
+                await retryProcessExitRecovery(recordID: record.id)
+            }
         }
     }
 
@@ -698,9 +832,10 @@ public final class LibraryViewModel {
         defer { gameDownloadSubmissions.remove(gameID) }
         do {
             try Task.checkCancellation()
-            if let requestUpdateDirectory, !hasUpdateDirectoryAccess(game) {
+            let needsRenewal = await gameRegistry.pendingRecoveryRecords(gameID: gameID).contains { $0.kind == "bookmarkRefresh" }
+            if let requestUpdateDirectory, needsRenewal || !hasUpdateDirectoryAccess(game) {
                 guard GameDownloadPresentation.canReauthorizeDirectory(for: game, task: gameDownloadTasks[gameID]) else {
-                    errorMessage = "找不到原游戏目录，无法继续更新。"
+                    errorMessage = L10n.text("找不到原游戏目录，无法继续更新。")
                     return
                 }
                 guard let selectedURL = await requestUpdateDirectory(game) else { return }
@@ -727,67 +862,117 @@ public final class LibraryViewModel {
 
     /// Discover future releases without touching the installed game or blocking launch.
     public func refreshPredownloadAvailability(for type: GameType) async {
-        guard type.definition.contentCapabilities.sophonPredownload else {
-            gamePredownloadVersions.removeValue(forKey: type.rawValue)
-            return
+        await refreshPredownloadAvailability(for: type, reportAtStartup: false)
+    }
+
+    private func refreshPredownloadAvailability(for type: GameType, reportAtStartup: Bool) async {
+        guard !Task.isCancelled, let predownloadLookup,
+              let game = games.first(where: { $0.id == type.rawValue }), let source = PredownloadSource(game),
+              predownloadChecks.insert(source).inserted else { return }
+        defer { predownloadChecks.remove(source) }
+        if reportAtStartup {
+            reportStartup(.predownload, .background, "Checking for pre-downloads")
         }
-        guard let predownloadLookup, !predownloadChecks.contains(type.rawValue) else { return }
-        predownloadChecks.insert(type.rawValue)
-        defer { predownloadChecks.remove(type.rawValue) }
         do {
-            gamePredownloadVersions[type.rawValue] = try await predownloadLookup(type)
+            let version = try await predownloadLookup(type, source.version)
+            guard !Task.isCancelled, games.first(where: { $0.id == source.gameID }).flatMap(PredownloadSource.init) == source
+            else { return }
+            predownloadOffers[source.gameID] = PredownloadOffer(source: source, version: version)
+            if reportAtStartup {
+                if let target = availablePredownloadVersion(for: game) {
+                    reportStartup(.predownload, .succeeded, "Pre-download \(target) available")
+                } else {
+                    reportStartup(.predownload, .succeeded, "No pre-download for the installed version")
+                }
+            }
         } catch {
+            guard !Task.isCancelled else { return }
+            if reportAtStartup, games.first(where: { $0.id == source.gameID }).flatMap(PredownloadSource.init) == source {
+                reportStartup(.predownload, .failed, "Could not check for pre-downloads")
+            }
             await logWriter.warning("预下载信息检查失败: \(error.localizedDescription)", module: "LibraryViewModel")
         }
     }
 
+    private func refreshPredownloadForChangedSource(_ game: Game, previous: Game?) {
+        guard predownloadLookup != nil, let source = PredownloadSource(game),
+              source != previous.flatMap(PredownloadSource.init) else { return }
+        Task { [weak self] in await self?.refreshPredownloadAvailability(for: game.type) }
+    }
+
     public func availablePredownloadVersion(for gameID: String) -> String? {
-        guard let game = games.first(where: { $0.id == gameID }),
-              game.type.definition.contentCapabilities.sophonPredownload,
-              let target = gamePredownloadVersions[gameID], !target.isEmpty else { return nil }
-        if let current = game.version ?? game.lastMetadata?.localEvidence.gameVersion, !current.isEmpty,
-           (try? SophonMetadataClient.compareVersions(target, current)) != .orderedDescending { return nil }
+        games.first(where: { $0.id == gameID }).flatMap { availablePredownloadVersion(for: $0) }
+    }
+
+    private func availablePredownloadVersion(for game: Game) -> String? {
+        guard let source = PredownloadSource(game),
+              let offer = predownloadOffers[game.id], offer.source == source,
+              let target = offer.version,
+              (try? SophonMetadataClient.compareVersions(target, source.version)) == .orderedDescending else { return nil }
         return target
+    }
+
+    func announcePredownloadOffers() {
+        let versions = unstartedPredownloadVersions
+        for type in gameRailOrder {
+            let gameID = type.rawValue
+            guard let version = versions[gameID],
+                  announcedPredownloadOffers[gameID, default: []].insert(version).inserted else { continue }
+            toastCenter.show(L10n.text("可预下载 %@", version), detail: type.displayName)
+        }
     }
 
     public func canStartPredownload(for gameID: String) -> Bool {
         guard let game = games.first(where: { $0.id == gameID }),
               availablePredownloadVersion(for: gameID) != nil,
               !gameDownloadSubmissions.contains(gameID),
+              !gamesWithPendingRecovery.contains(gameID),
               !recoveryRecords.contains(where: { $0.gameID == gameID && $0.resolvedAt == nil }),
               GameDownloadPresentation.canPredownload(game, task: gameDownloadTasks[gameID]) else { return false }
         let previous = gameDownloadTasks[gameID]
-        return previous?.type == .gamePredownload || !GameDownloadPresentation.canResume(previous, for: game)
+        return previous?.type == .gamePredownload || !GameDownloadPresentation.canResume(previous, for: game, using: gameRegistry.fileSystemRepository)
     }
 
     public func startPredownload(for gameID: String, confirmedMainland: Bool = false,
                                  confirmedLocationBookmark: Data? = nil) async {
         guard canStartPredownload(for: gameID), let version = availablePredownloadVersion(for: gameID),
               let game = await gameRegistry.getGame(by: gameID),
+              canStartPredownload(for: gameID), availablePredownloadVersion(for: game) == version,
               GameDownloadPresentation.canPredownload(game, task: gameDownloadTasks[gameID]) else { return }
         guard GameDownloadPresentation.mainlandEligibility(for: game) != .requiresConfirmation || confirmedMainland else {
-            errorMessage = "此游戏目录的区服尚未确认，请先确认它属于国服官方客户端。"
+            errorMessage = L10n.text("此游戏目录的区服尚未确认，请先确认它属于国服官方客户端。")
             return
         }
         gameDownloadSubmissions.insert(gameID)
         defer { gameDownloadSubmissions.remove(gameID) }
         do {
             guard let bookmark = game.location?.bookmarkData, let path = game.location?.lastKnownPath, !path.isEmpty else {
-                throw GameRegistry.RegistrationError.permissionRequired("预下载需要已授权的游戏目录，请重新定位。")
+                throw GameRegistry.RegistrationError.permissionRequired(L10n.text("预下载需要已授权的游戏目录，请重新定位。"))
             }
             var context = ["predownloadVersion": version, "predownloadLocationBookmark": bookmark.base64EncodedString(), "predownloadLocationPath": path]
             if confirmedMainland {
                 context.merge(try GameDownloadPresentation.mainlandConfirmationContext(for: game, bookmark: confirmedLocationBookmark)) { _, fresh in fresh }
             }
             let receipt = try await taskScheduler.enqueueReceipt(type: .gamePredownload, gameId: gameID, context: context)
-            gameDownloadProgress.removeValue(forKey: gameID)
             await projectGameDownload(try await taskScheduler.taskSnapshot(id: receipt.taskID))
         } catch { errorMessage = error.localizedDescription }
     }
 
     public func canResumeGameDownload(for gameID: String) -> Bool {
         guard let game = games.first(where: { $0.id == gameID }), !gameDownloadSubmissions.contains(gameID) else { return false }
-        return GameDownloadPresentation.canResume(gameDownloadTasks[gameID], for: game)
+        return canResumeGameDownload(gameDownloadTasks[gameID], for: game)
+    }
+
+    private func canResumeGameDownload(_ task: ScheduledTask?, for game: Game) -> Bool {
+        guard GameDownloadPresentation.canResume(task, for: game, using: gameRegistry.fileSystemRepository) else { return false }
+        guard let task, task.type == .gamePredownload else { return true }
+        guard let target = task.context["predownloadVersion"] else { return false }
+        guard let source = PredownloadSource(game) else { return true }
+        guard (try? SophonMetadataClient.compareVersions(target, source.version)) == .orderedDescending else { return false }
+        // A failed lookup leaves the last confirmed offer available. A successful
+        // response can supersede the task or confirm that the offer is gone.
+        guard let offer = predownloadOffers[game.id], offer.source == source else { return true }
+        return offer.version == target
     }
 
     /// An installation always starts from an explicitly selected, writable
@@ -813,7 +998,7 @@ public final class LibraryViewModel {
         gameDownloadSubmissions.insert(gameID)
         defer { gameDownloadSubmissions.remove(gameID) }
         guard selectedURL.startAccessingSecurityScopedResource() else {
-            errorMessage = "无法取得所选安装目录的访问权限，请重新选择目录。"
+            errorMessage = L10n.text("无法取得所选安装目录的访问权限，请重新选择目录。")
             return
         }
         defer { selectedURL.stopAccessingSecurityScopedResource() }
@@ -821,18 +1006,17 @@ public final class LibraryViewModel {
             let repository = gameRegistry.fileSystemRepository
             let location = try repository.makeGameLocation(gameID: gameID, for: selectedURL, scope: .readWrite)
             guard let bookmark = location.bookmarkData else {
-                throw GameRegistry.RegistrationError.permissionRequired("安装目录书签未创建")
+                throw GameRegistry.RegistrationError.permissionRequired(L10n.text("安装目录书签未创建"))
             }
             let game = try await ensureGameRegistered(type: type)
             guard game.state == .notInstalled else {
-                throw GameRegistry.RegistrationError.recoveryRequired("游戏状态已变化，请重新选择操作。")
+                throw GameRegistry.RegistrationError.recoveryRequired(L10n.text("游戏状态已变化，请重新选择操作。"))
             }
             await refreshGames()
             let receipt = try await taskScheduler.enqueueReceipt(
                 type: .gameInstall, gameId: gameID,
                 context: ["installBookmark": bookmark.base64EncodedString(), "installPath": selectedURL.path]
             )
-            gameDownloadProgress.removeValue(forKey: gameID)
             await projectGameDownload(try await taskScheduler.taskSnapshot(id: receipt.taskID))
         } catch {
             errorMessage = error.localizedDescription
@@ -842,66 +1026,71 @@ public final class LibraryViewModel {
     public func resumeGameDownload(for gameID: String, confirmedMainland: Bool = false, confirmedLocationBookmark: Data? = nil) async {
         guard canResumeGameDownload(for: gameID),
               let previous = gameDownloadTasks[gameID], let game = await gameRegistry.getGame(by: gameID),
-              !gameDownloadSubmissions.contains(gameID) else {
-            errorMessage = "当前没有可继续的游戏下载任务。"
+              !gameDownloadSubmissions.contains(gameID), gameDownloadTasks[gameID]?.id == previous.id,
+              canResumeGameDownload(previous, for: game) else {
+            errorMessage = L10n.text("当前没有可继续的游戏下载任务。")
             return
         }
         if (previous.type == .gameUpdate || previous.type == .gamePredownload),
            GameDownloadPresentation.mainlandEligibility(for: game) == .requiresConfirmation, !confirmedMainland {
-            errorMessage = "此游戏目录的区服尚未确认，继续更新前请再次确认国服身份。"
+            errorMessage = L10n.text("此游戏目录的区服尚未确认，继续更新前请再次确认国服身份。")
             return
         }
         gameDownloadSubmissions.insert(gameID)
         defer { gameDownloadSubmissions.remove(gameID) }
         do {
-            var context = previous.context
+            let context: [String: String]
             if previous.type == .gameInstall {
                 let repository = gameRegistry.fileSystemRepository
                 context = try GameDownloadPresentation.refreshedInstallContext(from: previous, game: game, repository: repository)
             } else {
-                context.removeValue(forKey: "confirmedMainland")
-                context.removeValue(forKey: "confirmedLocationBookmark")
-                if confirmedMainland {
-                    context.merge(try GameDownloadPresentation.mainlandConfirmationContext(for: game, bookmark: confirmedLocationBookmark)) { _, fresh in fresh }
-                }
-                guard GameDownloadPresentation.canResume(previous, for: game) else {
-                    throw GameRegistry.RegistrationError.permissionRequired("当前游戏目录的区服或状态已变化，请重新检查。")
-                }
+                context = try GameDownloadPresentation.resumedUpdateContext(from: previous, game: game, confirmedMainland: confirmedMainland,
+                                                                            confirmationBookmark: confirmedLocationBookmark, repository: gameRegistry.fileSystemRepository)
             }
             let receipt = try await taskScheduler.enqueueReceipt(type: previous.type, gameId: gameID, context: context)
-            gameDownloadProgress.removeValue(forKey: gameID)
             await projectGameDownload(try await taskScheduler.taskSnapshot(id: receipt.taskID))
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
+    func canStartGameUpdate(for gameID: String) -> Bool {
+        guard let game = games.first(where: { $0.id == gameID }),
+              !gameDownloadSubmissions.contains(gameID),
+              !recoveryRecords.contains(where: { $0.gameID == gameID && $0.resolvedAt == nil }) else { return false }
+        return GameDownloadPresentation.hasAvailableUpdate(game)
+            && GameDownloadPresentation.canSubmitUpdate(for: game, task: gameDownloadTasks[gameID])
+    }
+
     /// 从主窗口提交真实的游戏内容更新；书签与区服由调度器再次验证。
     public func updateGame(game selectedGame: Game, confirmedMainland: Bool = false, confirmedLocationBookmark: Data? = nil) async {
         guard let game = await gameRegistry.getGame(by: selectedGame.id) else {
-            errorMessage = "游戏不存在，请重新选择游戏。"
+            errorMessage = L10n.text("游戏不存在，请重新选择游戏。")
             return
         }
-        guard game.state == .updateAvailable || game.state == .gameUpdating,
+        guard canStartGameUpdate(for: game.id), GameDownloadPresentation.hasAvailableUpdate(game),
               GameDownloadPresentation.canSubmitUpdate(for: game, task: gameDownloadTasks[game.id]) else {
-            errorMessage = "仅支持已确认版本的国服官方客户端更新。"
+            errorMessage = L10n.text("仅支持已确认版本的国服官方客户端更新。")
             return
         }
         guard GameDownloadPresentation.mainlandEligibility(for: game) != .requiresConfirmation || confirmedMainland else {
-            errorMessage = "此游戏目录的区服尚未确认，请先确认它属于国服官方客户端。"
+            errorMessage = L10n.text("此游戏目录的区服尚未确认，请先确认它属于国服官方客户端。")
             return
         }
         guard !gameDownloadSubmissions.contains(game.id), !GameDownloadPresentation.isActive(gameDownloadTasks[game.id]) else { return }
         gameDownloadSubmissions.insert(game.id)
         defer { gameDownloadSubmissions.remove(game.id) }
         do {
-            let context = confirmedMainland
-                ? try GameDownloadPresentation.mainlandConfirmationContext(for: game, bookmark: confirmedLocationBookmark) : [:]
+            let context = try GameDownloadPresentation.updateDownloadContext(for: selectedGame, confirmedMainland: confirmedMainland,
+                                                                            confirmationBookmark: confirmedLocationBookmark)
+            guard let location = game.location,
+                  GameFileSystemRepository.matchesUpdateDownloadTarget(context, location: location, using: gameRegistry.fileSystemRepository) else {
+                throw GameRegistry.RegistrationError.permissionRequired(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+            }
             let receipt = try await taskScheduler.enqueueReceipt(
                 type: .gameUpdate, gameId: game.id,
                 context: context
             )
-            gameDownloadProgress.removeValue(forKey: game.id)
             await projectGameDownload(try await taskScheduler.taskSnapshot(id: receipt.taskID))
         } catch {
             errorMessage = error.localizedDescription
@@ -910,10 +1099,15 @@ public final class LibraryViewModel {
     }
 
     public func cancelGameDownload(for gameID: String) async {
-        guard let task = gameDownloadTasks[gameID], GameDownloadPresentation.isActive(task) else { return }
+        guard let task = gameDownloadTasks[gameID], GameDownloadPresentation.canPause(task),
+              downloadPauseRequests.insert(task.id).inserted else { return }
         do {
             try await taskScheduler.cancel(taskId: task.id)
+            if let snapshot = try? await taskScheduler.taskSnapshot(id: task.id), !GameDownloadPresentation.isActive(snapshot) {
+                await projectGameDownload(snapshot)
+            }
         } catch {
+            downloadPauseRequests.remove(task.id)
             errorMessage = error.localizedDescription
         }
     }
@@ -929,18 +1123,36 @@ public final class LibraryViewModel {
 
     internal func projectGameDownload(_ task: ScheduledTask) async {
         guard let gameID = task.gameId else { return }
-        guard GameDownloadPresentation.shouldProject(task, replacing: gameDownloadTasks[gameID]) else { return }
+        let isActive = GameDownloadPresentation.isActive(task)
+        let previous = gameDownloadTasks[gameID]
+        guard GameDownloadPresentation.shouldProject(task, replacing: previous) else {
+            if !isActive { downloadPauseRequests.remove(task.id) }
+            return
+        }
+        // Cancelling a queued task can produce a terminal snapshot at the
+        // same revision as an already-buffered pending event.
+        if isActive, previous?.id == task.id, !GameDownloadPresentation.isActive(previous) { return }
+        if let measurement = gameDownloadProgress[gameID], measurement.taskId != task.id {
+            gameDownloadProgress.removeValue(forKey: gameID)
+        }
         gameDownloadTasks[gameID] = task
-        guard !GameDownloadPresentation.isActive(task) else { return }
-        gameDownloadProgress.removeValue(forKey: gameID)
+        guard !isActive else { return }
         await refreshGames()
+        let game = games.first(where: { $0.id == gameID })
+        // A terminal result can arrive on either stream or the immediate
+        // snapshot read. Consume the request only when publishing feedback.
+        let requestedPause = downloadPauseRequests.remove(task.id) != nil
         if task.state == .completed {
-            if !GameDownloadPresentation.resultConfirmed(for: task, game: games.first(where: { $0.id == gameID })) {
-                errorMessage = "游戏下载任务已结束，但安装版本与目录尚未确认。"
+            if !GameDownloadPresentation.resultConfirmed(for: task, game: game) {
+                errorMessage = L10n.text("游戏下载任务已结束，但安装版本与目录尚未确认。")
+            } else if task.type == .gamePredownload, let version = task.context["predownloadVersion"], !version.isEmpty,
+                      announcedPredownloads.insert(task.id).inserted {
+                toastCenter.show(L10n.text("预下载完成（%@）", version), detail: game?.type.displayName, kind: .success)
             } else if task.type == .gameInstall || task.type == .gameUpdate {
                 // Terminal snapshots can arrive on both event streams. Run
                 // discovery once per completed operation, after registration.
                 if postInstallDiscoveryTaskIDs.insert(task.id).inserted {
+                    toastCenter.show(L10n.text(task.phaseDescription), detail: game?.type.displayName, kind: .success)
                     Task { [weak self] in
                         guard let self else { return }
                         await self.scheduleAutomaticVersionCheck(for: gameID)
@@ -952,15 +1164,27 @@ public final class LibraryViewModel {
                     }
                 }
             }
-        } else if task.state == .failed, selectedGameId == gameID {
-            errorMessage = task.error ?? task.recovery ?? "游戏下载未完成"
+        } else if task.state == .cancelled, requestedPause {
+            switch task.outcome {
+            case "cancelledBeforeStart", "downloadInterrupted", "recoveryInterrupted":
+                toastCenter.show(L10n.text(task.phaseDescription), detail: game?.type.displayName)
+            default:
+                break
+            }
+        } else if task.state == .failed {
+            if previous?.id != task.id || previous?.state != .failed {
+                toastCenter.show(L10n.text("游戏下载未完成"), detail: game?.type.displayName, kind: .warning)
+            }
+            if task.type == .gamePredownload, let game {
+                Task { [weak self] in await self?.refreshPredownloadAvailability(for: game.type) }
+            }
         }
     }
 
     /// 启动游戏 — P1-007: 通过 TaskScheduler.enqueue(.gameLaunch) 提交
     public func launchGame(game: Game) async {
-        guard launchProgressByGame[game.id] == nil else { return }
-        launchProgressByGame[game.id] = LaunchProgress(phase: "已提交，等待执行", progress: nil)
+        guard launchProgressByGame[game.id] == nil, !directoryReauthorizations.contains(game.id) else { return }
+        launchProgressByGame[game.id] = LaunchProgress(phase: "已提交，等待执行", progress: nil, state: .queued)
 
         do {
             let taskID = try await taskScheduler.enqueue(type: .gameLaunch, gameId: game.id)
@@ -972,8 +1196,9 @@ public final class LibraryViewModel {
             }
         } catch {
             launchProgressByGame[game.id] = nil
-            if selectedGameId == game.id { errorMessage = error.localizedDescription }
             await refreshGames()
+            await logWriter.warning("启动任务无法提交: \(error.localizedDescription)", module: "LibraryViewModel")
+            toastCenter.show(L10n.text("启动未完成"), detail: game.type.displayName, kind: .warning)
         }
     }
 
@@ -1016,7 +1241,7 @@ public final class LibraryViewModel {
         if let game = await gameRegistry.getGame(by: type) { return game }
         let snapshot = await gameRegistry.currentSnapshot()
         guard case .loaded = snapshot.state else {
-            throw GameRegistry.RegistrationError.recoveryRequired("游戏库尚未就绪，无法添加游戏。")
+            throw GameRegistry.RegistrationError.recoveryRequired(L10n.text("游戏库尚未就绪，无法添加游戏。"))
         }
         do {
             return try await gameRegistry.addGame(type: type, installPath: nil)
@@ -1039,9 +1264,9 @@ public final class LibraryViewModel {
             if let path = path, !path.isEmpty, game.state == .notInstalled {
                 let validationResult = await gameRegistry.validateGamePath(gameType: type, path: path)
                 if case .executableNotFound(let execPath) = validationResult {
-                    errorMessage = "未找到游戏文件：在所选目录中未找到 \(URL(fileURLWithPath: execPath).lastPathComponent)。请确认选择了正确的游戏安装目录。"
+                    errorMessage = L10n.text("未找到游戏文件：在所选目录中未找到 %@。请确认选择了正确的游戏安装目录。", URL(fileURLWithPath: execPath).lastPathComponent)
                 } else if case .pathNotAccessible = validationResult {
-                    errorMessage = "无法访问所选目录，请检查路径是否有效"
+                    errorMessage = L10n.text("无法访问所选目录，请检查路径是否有效")
                 }
             }
         } catch {
@@ -1051,15 +1276,15 @@ public final class LibraryViewModel {
 
     // MARK: - 官方游戏图标
 
-    /// 纯函数：列出图标缓存里已存在的条目（不触网，可测试）。
+    /// 列出可读取的本地图标缓存。
     nonisolated static func cachedGameIconURLs(assetRootURL: URL) -> [GameType: URL] {
         var urls: [GameType: URL] = [:]
         for type in GameType.allCases {
-            let url = LaunchCompatibilityEnvironment.iconCacheURL(
+            let url = GameIconAssets.cacheURL(
                 for: type,
                 assetRootURL: assetRootURL
             )
-            if FileManager.default.fileExists(atPath: url.path) {
+            if GameIconAssets.isUsable(url) {
                 urls[type] = url
             }
         }
@@ -1101,6 +1326,8 @@ public final class LibraryViewModel {
     }
 
     public func retryProcessExitRecovery(recordID: String) async {
+        guard recoveryRetriesInProgress.insert(recordID).inserted else { return }
+        defer { recoveryRetriesInProgress.remove(recordID) }
         do {
             try await launchOrchestrator.retryProcessExitRecovery(recordID: recordID)
             recoveryRequired = nil
@@ -1149,9 +1376,17 @@ public final class LibraryViewModel {
         guard event.sequence > lastRegistryEventSequence else { return }
         lastRegistryEventSequence = event.sequence
         if let index = games.firstIndex(where: { $0.id == event.game.id }) {
+            let previous = games[index]
             games[index] = event.game
+            if lastAutomaticPredownloadRefresh != nil {
+                refreshPredownloadForChangedSource(event.game, previous: previous)
+            }
         } else if isInitialized {
             games.append(event.game)
+            refreshPredownloadForChangedSource(event.game, previous: nil)
+        }
+        if event.processExitFailure != nil {
+            toastCenter.show(L10n.text("游戏意外退出"), detail: event.game.type.displayName, kind: .warning)
         }
         if event.game.id == selectedGameId {
             await refreshRecoveryRecords()
@@ -1166,35 +1401,32 @@ public final class LibraryViewModel {
         if task.type == .gameInstall || task.type == .gameUpdate || task.type == .gamePredownload {
             guard let gameID = task.gameId,
                   GameDownloadPresentation.shouldProject(task, replacing: gameDownloadTasks[gameID]) else { return }
-            if GameDownloadPresentation.isActive(task) {
-                gameDownloadProgress[gameID] = progress.download
+            let active = GameDownloadPresentation.isActive(task)
+            if active && progress.phase == L10n.text(task.phaseDescription) {
+                gameDownloadProgress[gameID] = progress
             }
             await projectGameDownload(task)
             return
         }
         if task.type == .wineRuntimeSetup {
-            // 启动准备第一阶段：进度事件直达遮罩（无需等待 400ms 轮询）。
-            guard startupPhase == .preparingWine, startupFailure == nil else { return }
-            startupProgress = progress.progress
-            if !progress.phase.isEmpty { startupDetail = progress.phase }
-            return
-        }
-        if task.type == .backgroundMediaLoad {
-            if task.gameId == selectedGameId {
-                backgroundMediaState = backgroundMediaService?.getMediaState(for: task.gameId ?? "") ?? .notLoaded
+            // 进度事件直达开屏（无需等待 400ms 轮询）。
+            guard task.id == startupWineTaskID, startupFailureMessage == nil else { return }
+            projectStartupWineProgress(task)
+            if task.state == .running, task.phaseDescription == "正在下载 Wine",
+               progress.phase == L10n.text(task.phaseDescription) {
+                startupWineTransfer = progress.download
             }
             return
         }
-        guard task.type == .gameLaunch, let gameID = task.gameId else { return }
-        guard task.state == .pending || task.state == .running else {
-            await project(task)
+        if task.type == .backgroundMediaLoad {
             return
         }
-        launchTaskIDsByGame[gameID] = task.id
-        launchProgressByGame[gameID] = LaunchProgress(phase: progress.phase, progress: progress.progress)
+        if task.type == .integrityVerification || task.type == .gameRepair { projectRecoveryIntegrity(task) }
+        if task.type == .gameLaunch { await project(task) }
     }
 
     private func consume(_ event: TaskEvent) async {
+        projectStartupTaskResult(event.snapshot, persistence: event.persistence)
         if event.snapshot.type == .gameInstall || event.snapshot.type == .gameUpdate || event.snapshot.type == .gamePredownload {
             await projectGameDownload(event.snapshot)
             return
@@ -1212,17 +1444,10 @@ public final class LibraryViewModel {
             backgroundMediaTaskIDs[gameID] = event.snapshot.state == .pending || event.snapshot.state == .running
                 ? event.snapshot.id
                 : nil
-            if event.snapshot.state == .completed || event.snapshot.state == .failed || event.snapshot.state == .cancelled {
-                guard let mediaService = backgroundMediaService else { return }
-                let state = mediaService.getMediaState(for: gameID)
-                if gameID == selectedGameId {
-                    backgroundMediaState = state
-                    backgroundThemePath = mediaService.getThemeImagePath(for: gameID)
-                }
-                // The projection covers all three games: a finished load for a
-                // non-selected game must materialize as well.
-                refreshMediaPaths()
-            }
+            return
+        }
+        if event.snapshot.type == .integrityVerification || event.snapshot.type == .gameRepair {
+            projectRecoveryIntegrity(event.snapshot)
             return
         }
         guard event.snapshot.type == .gameLaunch else { return }
@@ -1238,30 +1463,45 @@ public final class LibraryViewModel {
 
     internal func project(_ snapshot: ScheduledTask) async {
         guard snapshot.type == .gameLaunch, let gameID = snapshot.gameId else { return }
+        let previous = launchAttempts[gameID]
+        guard GameDownloadPresentation.shouldProject(snapshot, replacing: previous) else { return }
+        if let previous, previous.id == snapshot.id, !GameDownloadPresentation.isActive(previous),
+           GameDownloadPresentation.isActive(snapshot) || (previous.state == snapshot.state && previous.revision == snapshot.revision) {
+            return
+        }
+        launchAttempts[gameID] = snapshot
         launchTaskIDsByGame[gameID] = snapshot.id
-        launchProgressByGame[gameID] = LaunchProgress(
-            phase: snapshot.phaseDescription,
-            progress: snapshot.progress
-        )
+        launchProgressByGame[gameID] = LaunchProgress(task: snapshot)
         switch snapshot.state {
         case .failed:
-            if selectedGameId == gameID {
-                errorMessage = snapshot.error ?? "启动未完成"
-                recoveryRequired = snapshot.recovery
-            }
             launchProgressByGame[gameID] = nil
             await refreshGames()
+            let kind = snapshot.outcome.flatMap(LaunchRecoveryKind.init(rawValue:))
+            let title: String
+            switch kind {
+            case .gameFiles: title = L10n.text("无法自动修复游戏文件")
+            case .directoryAuthorization: title = L10n.text("游戏目录权限未确认")
+            case .pendingUpdate: title = L10n.text("当前更新尚未完成")
+            case .diskSpace: title = L10n.text("磁盘空间不足")
+            case .cleanup: title = L10n.text("启动清理未确认")
+            default: title = L10n.text("启动未完成")
+            }
+            toastCenter.show(title, detail: games.first { $0.id == gameID }?.type.displayName, kind: .warning)
         case .completed:
             guard snapshot.outcome != nil else {
-                if selectedGameId == gameID { errorMessage = "任务已结束，但结果无法确认" }
+                if selectedGameId == gameID { errorMessage = L10n.text("任务已结束，但结果无法确认") }
                 launchProgressByGame[gameID] = nil
                 return
             }
             launchProgressByGame[gameID] = nil
             await refreshGames()
+            if snapshot.outcome == "filesVerified" || snapshot.outcome == "filesRepaired" {
+                let title = snapshot.outcome == "filesRepaired" ? "游戏文件已修复" : "完整性校验通过"
+                toastCenter.show(L10n.text(title), detail: games.first { $0.id == gameID }?.type.displayName, kind: .success)
+            }
         case .cancelled:
             guard snapshot.outcome == "cleanupVerified" else {
-                if selectedGameId == gameID { errorMessage = snapshot.error ?? "取消清理未确认" }
+                if selectedGameId == gameID { errorMessage = snapshot.error ?? L10n.text("取消清理未确认") }
                 launchProgressByGame[gameID] = nil
                 return
             }
@@ -1272,8 +1512,36 @@ public final class LibraryViewModel {
         }
     }
 
+    private func projectRecoveryIntegrity(_ task: ScheduledTask) {
+        guard let gameID = task.gameId else { return }
+        let previous = integrityTasks[gameID]
+        guard GameDownloadPresentation.shouldProject(task, replacing: previous) else { return }
+        if previous?.id == task.id, !GameDownloadPresentation.isActive(previous),
+           GameDownloadPresentation.isActive(task) { return }
+        integrityTasks[gameID] = task
+    }
+
+    func reauthorizeGameDirectory(_ game: Game, selectedURL: URL) async {
+        guard selectedGame?.id == game.id, selectedGame?.location == game.location,
+              primaryButtonState.action == .reauthorizeDirectory,
+              directoryReauthorizations.insert(game.id).inserted else { return }
+        defer { directoryReauthorizations.remove(game.id) }
+        do {
+            _ = try await gameRegistry.locateGame(type: game.type, selectedURL: selectedURL)
+            await refreshGames()
+            Task { await scheduleAutomaticVersionCheck(for: game.id) }
+            Task { await refreshGameIcons() }
+        } catch {
+            toastCenter.show(L10n.text("游戏目录权限未确认"), detail: game.type.displayName, kind: .warning)
+        }
+    }
+
     private func refreshRecoveryRecords() async {
-        recoveryRecords = await gameRegistry.pendingRecoveryRecords(gameID: selectedGameId)
+        let selection = selectedGameId
+        let generation = selectionGeneration
+        let records = await gameRegistry.pendingRecoveryRecords(gameID: selection)
+        guard selection == selectedGameId, generation == selectionGeneration else { return }
+        recoveryRecords = records
         recoveryRequired = recoveryRecords.first?.detail
         await autoRecoverPendingRecords()
     }
@@ -1282,8 +1550,10 @@ public final class LibraryViewModel {
     /// 只处理进程退出类事实（processExit / restartReconciliation）；
     /// 每个记录每会话自动尝试一次，失败则保留记录与手动重试入口。
     private func autoRecoverPendingRecords() async {
-        let pending = await gameRegistry.pendingRecoveryRecords(gameID: nil).filter {
-            $0.resolvedAt == nil && ($0.kind == "processExit" || $0.kind == "restartReconciliation")
+        let unresolved = await gameRegistry.pendingRecoveryRecords(gameID: nil)
+        gamesWithPendingRecovery = Set(unresolved.compactMap(\.gameID))
+        let pending = unresolved.filter {
+            $0.kind == "processExit" || $0.kind == "restartReconciliation"
         }
         guard !pending.isEmpty else { return }
         var resolvedAny = false
@@ -1292,6 +1562,8 @@ public final class LibraryViewModel {
             // Defer only this game's recovery while its launch owns the prefix.
             // Another game's launch must not block an independent recovery.
             if let gameID = record.gameID, launchProgressByGame[gameID] != nil { continue }
+            guard recoveryRetriesInProgress.insert(record.id).inserted else { continue }
+            defer { recoveryRetriesInProgress.remove(record.id) }
             autoRecoveryAttemptedRecordIDs.insert(record.id)
             do {
                 try await launchOrchestrator.retryProcessExitRecovery(recordID: record.id)

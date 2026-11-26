@@ -29,10 +29,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 主窗口与设置窗口引用（设置工具窗口在建立后注册）。
     private weak var mainWindow: NSWindow?
     private weak var settingsWindow: NSWindow?
+    private var dockAppearanceObservation: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if !UnitTestHost.isEnabled() {
+            let application = NSApplication.shared
+            Self.updateDockIcon(for: application)
+            dockAppearanceObservation = application.observe(\.effectiveAppearance, options: [.new]) { @Sendable _, _ in
+                Task { @MainActor in
+                    AppDelegate.updateDockIcon(for: NSApplication.shared)
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateLocalizedTitles(_:)), name: L10n.languageDidChange, object: nil
+        )
         guard let mainWindow = NSApp.windows.first(where: { !($0 is NSPanel) }) else { return }
         registerMainWindow(mainWindow)
+    }
+
+    @MainActor
+    private static func updateDockIcon(for application: NSApplication) {
+        let isDark = application.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let iconName: NSImage.Name = isDark ? "DockIconDark" : "DockIconLight"
+        if let icon = NSImage(named: iconName) {
+            application.applicationIconImage = icon
+        }
     }
 
     /// 由主窗口视图注册，监听焦点通知，避免覆盖 SwiftUI 的窗口委托。
@@ -63,7 +85,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.becomesKeyOnlyIfNeeded = false
         }
         window.level = .normal
+        window.title = L10n.text("设置")
         settingsWindow = window
+    }
+
+    // SwiftUI's native title and menu item can outlive the views that supplied their text.
+    @objc private func updateLocalizedTitles(_ notification: Notification) {
+        settingsWindow?.title = L10n.text("设置")
+        let item = NSApp.mainMenu?.items.first?.submenu?.items.first {
+            $0.keyEquivalent == "," && $0.keyEquivalentModifierMask == .command
+        }
+        item?.title = L10n.text("设置…")
     }
 
     /// 菜单和 ⌘, 共用切换逻辑；关闭后仍可再次打开工具窗口。
@@ -229,7 +261,9 @@ struct MiPlayApp: App {
             wineVersionManager: wineVersionMgr,
             // 官方游戏图标（侧栏显示 + 游戏 .app 打包）由视图模型在启动准备时补齐
             gameIconProvider: gameIconProvider,
-            predownloadLookup: { try await SophonMetadataClient().fetchPreDownloadVersion(for: $0) }
+            predownloadLookup: { game, sourceVersion in
+                try await SophonMetadataClient().fetchPreDownloadVersion(for: game, from: sourceVersion)
+            }
         )
         self.settingsViewModel = SettingsViewModel(
             systemDetector: system,
@@ -277,9 +311,10 @@ struct MiPlayApp: App {
         // Source: ADR 020 — 设置独立窗口，⌘, 由 SettingsCommands 切换打开/关闭。
         // A utility panel accepts key focus without ever becoming main, so
         // native glass stays active throughout opening/closing Settings.
-        UtilityWindow("设置", id: AppWindowID.settings) {
+        UtilityWindow(L10n.text("设置"), id: AppWindowID.settings) {
             SettingsWindowScene(
                 settingsViewModel: settingsViewModel,
+                gameIconURLs: libraryViewModel.gameIconURLs,
                 registerWindow: appDelegate.registerSettingsWindow
             )
         }
@@ -297,7 +332,7 @@ private struct SettingsCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
-            Button("设置…") {
+            Button(L10n.text("设置…")) {
                 appDelegate.toggleSettings { openWindow(id: AppWindowID.settings) }
             }
             .keyboardShortcut(",", modifiers: .command)

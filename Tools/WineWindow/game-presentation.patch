@@ -1,0 +1,230 @@
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index ec8bd50..5aee667 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -340,7 +340,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
+ 
+             // Application menu
+             submenu = [[[NSMenu alloc] initWithTitle:WineLocalizedString(STRING_MENU_WINE)] autorelease];
+-            bundleName = [[NSBundle mainBundle] objectForInfoDictionaryKey:(NSString*)kCFBundleNameKey];
++            bundleName = miplay_game_name ? (NSString *)miplay_game_name :
++                         [[NSBundle mainBundle] objectForInfoDictionaryKey:(NSString*)kCFBundleNameKey];
+ 
+             if ([bundleName length])
+                 title = [NSString stringWithFormat:WineLocalizedString(STRING_MENU_ITEM_HIDE_APPNAME), bundleName];
+@@ -2917,6 +2918,27 @@ int macdrv_clip_cursor(CGRect r)
+     return ret;
+ }
+ 
++/* Use the same padded rounded shape for cached artwork and PE resources. */
++static NSImage *miplay_app_icon(NSImage *source)
++{
++    if (![source isValid]) return nil;
++
++    NSSize size = [source size];
++    if (size.width <= 0 || size.height <= 0) return nil;
++
++    NSRect content = NSMakeRect(50, 50, 412, 412);
++    CGFloat scale = MAX(content.size.width / size.width, content.size.height / size.height);
++    NSRect artwork = NSMakeRect(NSMidX(content) - size.width * scale / 2,
++                                NSMidY(content) - size.height * scale / 2,
++                                size.width * scale, size.height * scale);
++    NSImage *icon = [[[NSImage alloc] initWithSize:NSMakeSize(512, 512)] autorelease];
++    [icon lockFocus];
++    [[NSBezierPath bezierPathWithRoundedRect:content xRadius:88 yRadius:88] addClip];
++    [source drawInRect:artwork fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
++    [icon unlockFocus];
++    return icon;
++}
++
+ /***********************************************************************
+  *              macdrv_set_application_icon
+  *
+@@ -2934,6 +2956,24 @@ void macdrv_set_application_icon(CFArrayRef images, CFURLRef urlRef)
+         // CrossOver Hack 13440: Get the icon from the passed-in URL if no images
+         WineApplicationController* controller = [WineApplicationController sharedController];
+         NSImage* image = nil;
++        if (miplay_game_icon_url)
++            image = [[[NSImage alloc] initWithContentsOfURL:(NSURL *)miplay_game_icon_url] autorelease];
++        if (miplay_game_name)
++        {
++            if (![image isValid] && !imageArray && url)
++                image = [[[NSImage alloc] initWithContentsOfURL:url] autorelease];
++            if (![image isValid])
++            {
++                [controller setApplicationIconFromCGImageArray:imageArray];
++                image = controller.applicationIcon;
++            }
++            if ((image = miplay_app_icon(image)))
++            {
++                controller.applicationIcon = image;
++                [NSApp setApplicationIconImage:image];
++            }
++            return;
++        }
+         if (!imageArray && url)
+             image = [[[NSImage alloc] initWithContentsOfURL:url] autorelease];
+         if (imageArray || ![image isValid])
+diff --git a/dlls/winemac.drv/cocoa_main.m b/dlls/winemac.drv/cocoa_main.m
+index 869b3c7..d462051 100644
+--- a/dlls/winemac.drv/cocoa_main.m
++++ b/dlls/winemac.drv/cocoa_main.m
+@@ -70,6 +70,8 @@ static void run_cocoa_app(void* info)
+     {
+         if (!NSApp)
+         {
++            if (miplay_game_name)
++                [[NSProcessInfo processInfo] setProcessName:(NSString *)miplay_game_name];
+             [WineApplication sharedApplication];
+             created_app = TRUE;
+         }
+diff --git a/dlls/winemac.drv/cocoa_window.h b/dlls/winemac.drv/cocoa_window.h
+index 9d35be8..9ff8d7d 100644
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -76,6 +76,7 @@
+     NSPoint dragWindowStartPosition;
+ 
+     NSTimeInterval lastDockIconSnapshot;
++    BOOL miplay_minimized_dock_icon;
+ 
+     BOOL allowKeyRepeats;
+ 
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index dee35ee..483df7b 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -2436,7 +2436,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+ 
+     - (void) checkEmptyShaped
+     {
+-        if (self.dockTile.contentView && ![self isEmptyShaped])
++        if (self.dockTile.contentView && !miplay_minimized_dock_icon && ![self isEmptyShaped])
+         {
+             self.dockTile.contentView = nil;
+             lastDockIconSnapshot = 0;
+@@ -3063,6 +3063,12 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+     {
+         WineApplicationController* controller = [WineApplicationController sharedController];
+ 
++        if (miplay_minimized_dock_icon)
++        {
++            self.dockTile.contentView = nil;
++            miplay_minimized_dock_icon = FALSE;
++        }
++
+         if (!ignore_windowDeminiaturize)
+             [self postDidUnminimizeEvent];
+         ignore_windowDeminiaturize = FALSE;
+@@ -3135,6 +3141,20 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+     {
+         macdrv_event* event;
+ 
++        if (miplay_game_name && !self.dockTile.contentView)
++        {
++            NSImage *icon = [NSApp applicationIconImage];
++            if ([icon isValid])
++            {
++                NSImageView *view = [[[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 256, 256)] autorelease];
++                view.imageScaling = NSImageScaleProportionallyUpOrDown;
++                view.image = icon;
++                self.dockTile.contentView = view;
++                miplay_minimized_dock_icon = TRUE;
++                [self.dockTile display];
++            }
++        }
++
+         if (fullscreen && [self isOnActiveSpace])
+             [[WineApplicationController sharedController] updateFullscreenWindows];
+ 
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 10b98fe..e06eb12 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -226,6 +226,10 @@ extern bool macdrv_using_input_method(void);
+ extern void macdrv_set_mouse_capture_window(macdrv_window window);
+ extern void macdrv_set_cocoa_retina_mode(bool new_mode);
+ 
++/* Optional MiPlay branding for the selected Windows executable only. */
++extern CFStringRef miplay_game_name __attribute__((visibility("hidden")));
++extern CFURLRef miplay_game_icon_url __attribute__((visibility("hidden")));
++
+ /* application model user IDs */
+ extern int macdrv_set_current_process_explicit_app_user_model_id(const UniChar *aumid, size_t length);
+ extern int macdrv_get_current_process_explicit_app_user_model_id(UniChar *buffer, size_t size);
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 0538d63..d38ebed 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -68,6 +68,46 @@ UINT64 regqueryvalueexa_callback = 0;
+ UINT64 regsetvalueexa_callback = 0;
+ 
+ CFDictionaryRef localized_strings;
++CFStringRef miplay_game_name;
++CFURLRef miplay_game_icon_url;
++
++static void setup_miplay_game_identity(void)
++{
++    const char *expected_path = getenv("MIPLAY_GUI_GAME_EXECUTABLE");
++    const char *name = getenv("MIPLAY_GUI_GAME_NAME");
++    const char *icon;
++    const PEB *peb;
++    const UNICODE_STRING *image;
++    const WCHAR *path;
++    CFIndex length;
++    CFStringRef expected, actual;
++    BOOL matches;
++
++    if (!expected_path || !*expected_path || !name || !*name) return;
++    if (!(peb = NtCurrentTeb()->Peb) || !peb->ProcessParameters) return;
++    image = &peb->ProcessParameters->ImagePathName;
++    path = image->Buffer;
++    length = image->Length / sizeof(WCHAR);
++    if (!path || !length) return;
++    /* Wine can keep an NT path prefix in ImagePathName. */
++    if (length >= 4 && path[0] == '\\' && path[3] == '\\' &&
++        ((path[1] == '?' && path[2] == '?') || (path[1] == '\\' && path[2] == '?')))
++    {
++        path += 4;
++        length -= 4;
++    }
++
++    expected = CFStringCreateWithCString(NULL, expected_path, kCFStringEncodingUTF8);
++    actual = CFStringCreateWithCharacters(NULL, path, length);
++    matches = expected && actual && CFStringCompare(expected, actual, kCFCompareCaseInsensitive) == kCFCompareEqualTo;
++    if (expected) CFRelease(expected);
++    if (actual) CFRelease(actual);
++    if (!matches) return;
++
++    miplay_game_name = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
++    if (miplay_game_name && (icon = getenv("MIPLAY_GUI_GAME_ICON")) && icon[0] == '/')
++        miplay_game_icon_url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)icon, strlen(icon), FALSE);
++}
+ 
+ 
+ /**************************************************************************
+@@ -459,6 +499,7 @@ static NTSTATUS macdrv_init(void *arg)
+     init_win_context();
+     setup_options();
+     load_strings(params->strings);
++    setup_miplay_game_identity();
+ 
+     macdrv_err_on = ERR_ON(macdrv);
+     if (macdrv_start_cocoa_app(NtGetTickCount()))
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 3f22451..d8d66fd 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -827,10 +827,10 @@ void activate_on_following_focus(void)
+ static void set_app_icon(void)
+ {
+     CFArrayRef images = create_app_icon_images();
+-    if (images)
++    if (images || miplay_game_icon_url)
+     {
+         macdrv_set_application_icon(images, NULL);
+-        CFRelease(images);
++        if (images) CFRelease(images);
+     }
+     else /* CrossOver Hack 13440: Find an icon from the CrossOver app bundle */
+     {

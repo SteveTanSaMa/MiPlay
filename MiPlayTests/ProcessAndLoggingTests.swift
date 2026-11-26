@@ -280,9 +280,10 @@ import Darwin
             let exit = launcher.exitResult(logURL: log, statusURL: status)
             XCTAssertEqual(exit.statusCode, -1, value)
             XCTAssertFalse(exit.terminatedBySignal, value)
-            XCTAssertFalse(GameExitDiagnostic.summary(
-                statusCode: exit.statusCode, terminatedBySignal: exit.terminatedBySignal, output: exit.output
-            ).contains("反作弊"))
+            XCTAssertEqual(
+                GameExitDiagnostic.summary(statusCode: exit.statusCode, terminatedBySignal: exit.terminatedBySignal, output: exit.output),
+                L10n.text("游戏进程已结束，但未取得有效退出状态，无法区分闪退与外部强制退出")
+            )
         }
     }
 
@@ -306,18 +307,43 @@ import Darwin
         XCTAssertEqual(killedChild.output, "this session only")
     }
 
+    func testRawGameOutputKeepsTheLatestLaunchSeparateByRegion() throws {
+        let support = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let logs = support.appendingPathComponent("Logs", isDirectory: true)
+        let cn = try XCTUnwrap(ApplicationLauncher.GameOutputLog(
+            context: GameLogContext(gameID: "GenshinImpact", gameType: .genshinImpact, region: .cn), logs: logs))
+        let global = try XCTUnwrap(ApplicationLauncher.GameOutputLog(
+            context: GameLogContext(gameID: "GenshinImpact", gameType: .genshinImpact, region: .global), logs: logs))
+        XCTAssertTrue(cn.prepareForLaunch())
+        XCTAssertTrue(global.prepareForLaunch())
+        XCTAssertEqual(cn.finishDirectOutput("direct Wine output"), "direct Wine output")
+        XCTAssertEqual(try String(contentsOf: logs.appendingPathComponent("GenshinImpact/cn/launch.log"), encoding: .utf8),
+                       "direct Wine output")
+        try Data("game child output".utf8).write(to: global.url)
+        XCTAssertEqual(global.finishDirectOutput("helper output"), "game child output\nhelper output")
+        XCTAssertEqual(try String(contentsOf: logs.appendingPathComponent("GenshinImpact/global/launch.log"), encoding: .utf8),
+                       "game child output\nhelper output")
+
+        XCTAssertTrue(cn.prepareForLaunch())
+        XCTAssertEqual(try Data(contentsOf: cn.url), Data())
+        XCTAssertEqual(try String(contentsOf: global.url, encoding: .utf8), "game child output\nhelper output")
+        let mode = try FileManager.default.attributesOfItem(atPath: global.url.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600)
+    }
+
     func testDriverNamesAndOrdinaryExitNumbersDoNotProveAnticheatFailure() {
         for output in ["loaded HoYoKProtect.sys", "WDFLDR.SYS", "err:graphics: failed initialization", "HoYoKProtect.sys\nunrelated operation failed"] {
             let summary = GameExitDiagnostic.summary(statusCode: 5, terminatedBySignal: false, output: output)
-            XCTAssertFalse(summary.contains("反作弊"), output)
+            let expected = L10n.text("%@；具体原因请查看本次启动日志", L10n.text("游戏进程异常退出（退出码 %@）", "5"))
+            XCTAssertEqual(summary, expected, output)
         }
         // exit(137) 是退出码事实，不能仅按 128+9 反推 SIGKILL。
         let summary = GameExitDiagnostic.summary(statusCode: 137, terminatedBySignal: false, output: "")
-        XCTAssertTrue(summary.contains("退出码 137"))
+        XCTAssertTrue(summary.contains(L10n.text("游戏进程异常退出（退出码 %@）", "137")))
         XCTAssertFalse(summary.contains("SIGKILL"))
         let term = GameExitDiagnostic.summary(statusCode: SIGTERM, terminatedBySignal: true, output: "Library WDFLDR.SYS not found")
-        XCTAssertTrue(term.contains("SIGTERM"))
-        XCTAssertFalse(term.contains("反作弊"))
+        XCTAssertEqual(term, L10n.text("游戏进程收到终止信号（%@）；无法确认是否由用户发起", "SIGTERM"))
     }
 
     func testGameLauncherWritesKilledChildStatusForCurrentSession() async throws {
@@ -344,6 +370,42 @@ import Darwin
         XCTAssertFalse(exit.output.contains("WDFLDR"))
     }
 
+    func testDirectGameLauncherStatusPreservesSignalsAndNormalExitCodes() async throws {
+        let launcherURL = try XCTUnwrap(Bundle.main.url(forResource: "GameLauncher", withExtension: nil))
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = ProcessManager()
+        let scenarios: [(command: String, code: Int32, signaled: Bool)] = [
+            ("kill -9 $$", SIGKILL, true), ("kill -15 $$", SIGTERM, true),
+            ("exit 137", 137, false), ("exit 143", 143, false)
+        ]
+        var observedDirectories = Set<URL>()
+        for scenario in scenarios {
+            let directory: URL
+            do {
+                let status = ApplicationLauncher.DirectHelperStatus(temporaryRoot: root)
+                let statusURL = try XCTUnwrap(status.statusURL)
+                directory = statusURL.deletingLastPathComponent()
+                XCTAssertTrue(observedDirectories.insert(directory).inserted)
+                let beforeLaunch = status.exitResult(output: "")
+                XCTAssertEqual(beforeLaunch.statusCode, -1)
+                XCTAssertFalse(beforeLaunch.terminatedBySignal)
+
+                let processID = try await manager.launch(executablePath: launcherURL.path,
+                    arguments: ["/bin/sh", "-c", "printf 'current child'; \(scenario.command)"],
+                    environment: ["MIPLAY_LAUNCH_STATUS": statusURL.path], captureOutput: true)
+                let wrapper = try await manager.waitForTermination(processID: processID, timeout: 5)
+                XCTAssertEqual(wrapper.statusCode, scenario.signaled ? 128 + scenario.code : scenario.code)
+                XCTAssertFalse(wrapper.terminatedBySignal)
+                let result = status.exitResult(output: wrapper.output)
+                XCTAssertEqual(result.statusCode, scenario.code)
+                XCTAssertEqual(result.terminatedBySignal, scenario.signaled)
+                XCTAssertEqual(result.output, "current child")
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        }
+    }
+
     func testActualKilledChildIsNotDiagnosedAsAnticheatFailure() async throws {
         let manager = ProcessManager()
         let processID = try await manager.launch(
@@ -357,9 +419,7 @@ import Darwin
         let diagnosis = LaunchOrchestrator.LaunchError.processExited(
             exitCode: exit.statusCode, signal: exit.statusCode, output: exit.output
         ).localizedDescription
-        XCTAssertTrue(diagnosis.contains("被强制终止"))
-        XCTAssertTrue(diagnosis.contains("无法确认发起方"))
-        XCTAssertFalse(diagnosis.contains("反作弊"))
+        XCTAssertEqual(diagnosis, L10n.text("游戏进程被强制终止（SIGKILL）；可能是手动强制退出或系统终止，无法确认发起方"))
     }
 
     func testProcessManagerCollectsOutputAndExitStatus() async throws {
@@ -391,6 +451,29 @@ import Darwin
         XCTAssertEqual(result.statusCode, 0)
         XCTAssertEqual(result.output.filter { $0 == "A" }.count, 65536)
         XCTAssertEqual(result.output.filter { $0 == "B" }.count, 65536)
+    }
+
+    func testProcessManagerCompletesWhileDescendantRetainsOutputPipes() async throws {
+        let manager = ProcessManager()
+        let processID = try await manager.launch(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "sleep 8 & printf 'descendant:%s\\n' \"$!\"; printf parent-out; printf parent-err >&2; exit 7"],
+            captureOutput: true
+        )
+        let result = try await manager.waitForTermination(processID: processID, timeout: 5)
+        let child = result.output.split(separator: "\n").first
+            .flatMap { $0.hasPrefix("descendant:") ? Int32($0.dropFirst("descendant:".count)) : nil }
+        defer { if let child { _ = kill(child, SIGTERM) } }
+
+        XCTAssertEqual(result.statusCode, 7)
+        XCTAssertFalse(result.terminatedBySignal)
+        XCTAssertTrue(result.output.contains("parent-out"))
+        XCTAssertTrue(result.output.contains("parent-err"))
+        let childPID = try XCTUnwrap(child)
+        var childInfo = proc_bsdinfo()
+        let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        XCTAssertEqual(proc_pidinfo(childPID, PROC_PIDTBSDINFO, 0, &childInfo, infoSize), infoSize)
+        XCTAssertNotEqual(childInfo.pbi_status, UInt32(SZOMB), "The owned shell should finish before its descendant")
     }
 
     func testProcessManagerReportsNonZeroExit() async throws {
@@ -483,8 +566,10 @@ import Darwin
         let fileSystem = GameFileSystemRepository(appSupportDirectory: root)
         let logger = LogWriter(fileSystemRepository: fileSystem)
         let secret = "token-secret-(UUID().uuidString)"
+        let since = Date()
 
         await logger.record(.init(
+            timestamp: since.addingTimeInterval(-60),
             level: .error,
             module: "ProcessManager",
             eventName: "process.failure",
@@ -497,6 +582,12 @@ import Darwin
             messageCode: "process.failure",
             fields: [
                 "wineAudioDriverApplied": "true",
+                "wineWindowDriverApplied": "true",
+                "wineExitModuleApplied": "true",
+                "graphicsBackend": "gptk",
+                "directX12Requested": "true",
+                "directX12ArgumentApplied": "true",
+                "automaticReliefRequested": "true",
                 "reasonCode": "https://example.com/download?token=\(secret) /Users/private/\(secret)",
                 "path": "/Users/private/\(secret)",
                 "token": secret
@@ -516,9 +607,41 @@ import Darwin
         let exported = try await logger.exportLogs()
         XCTAssertTrue(exported.contains("process.failure"))
         XCTAssertTrue(exported.contains("\"wineAudioDriverApplied\":\"true\""))
+        XCTAssertTrue(exported.contains("\"wineWindowDriverApplied\":\"true\""))
+        XCTAssertTrue(exported.contains("\"wineExitModuleApplied\":\"true\""))
+        XCTAssertTrue(exported.contains("\"graphicsBackend\":\"gptk\""))
+        XCTAssertTrue(exported.contains("\"directX12Requested\":\"true\""))
+        XCTAssertTrue(exported.contains("\"directX12ArgumentApplied\":\"true\""))
+        XCTAssertTrue(exported.contains("\"automaticReliefRequested\":\"true\""))
         XCTAssertFalse(exported.contains(secret))
         XCTAssertFalse(exported.contains("/Users/private"))
         XCTAssertEqual(exported.split(whereSeparator: \.isNewline).count, 1)
+
+        await logger.record(.init(level: .error, module: "ProcessManager", eventName: "process.other_game",
+                                  gameID: "otherGame", phase: "termination", result: "failed", messageCode: "process.other_game"))
+        await logger.record(.init(level: .error, module: "ProcessManager", eventName: "process.latest_attempt",
+                                  gameID: "genshinImpact", phase: "termination", result: "failed", messageCode: "process.latest_attempt"))
+        let scoped = try await logger.exportLogs(forGameID: "genshinImpact", since: since)
+        XCTAssertTrue(scoped.contains("process.latest_attempt"))
+        XCTAssertFalse(scoped.contains("process.other_game"))
+        XCTAssertFalse(scoped.contains("process.failure"))
+    }
+
+    func testWineForgeRestoreProvenanceSurvivesLogSanitization() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logger = LogWriter(fileSystemRepository: GameFileSystemRepository(appSupportDirectory: root))
+        let tag = WineRuntimeVariant.wine1122X86_64.runtimeTag
+        await logger.record(.init(
+            level: .info, module: "WineExperimentalRuntimeManager", eventName: "wine.storage",
+            wineTag: tag, phase: "restore", result: "completed", messageCode: "wine.storage.restored",
+            fields: ["archiveKind": "cdc"]
+        ))
+        _ = try await logger.flush()
+        let exported = try await logger.exportLogs()
+        XCTAssertTrue(exported.contains(#""archiveKind":"cdc""#))
+        XCTAssertTrue(exported.contains(#""module":"WineExperimentalRuntimeManager""#))
+        XCTAssertTrue(exported.contains("\"wineTag\":\"\(tag)\""))
     }
 
     func testLegacyLogEntryDoesNotPersistFreeText() async throws {
@@ -621,7 +744,7 @@ import Darwin
         }
         _ = try await logger.flush()
 
-        let logDirectory = await fileSystem.logDirectory()
+        let logDirectory = await fileSystem.logDirectory().appendingPathComponent("App", isDirectory: true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: logDirectory.appendingPathComponent("miplay.log.1").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: logDirectory.appendingPathComponent("miplay.log.4").path))
         let exported = try await logger.exportLogs()
@@ -633,6 +756,101 @@ import Darwin
             return event.sequence
         }
         XCTAssertEqual(sequences, Array(1...40))
+    }
+
+    func testStructuredLogsSeparateGamesAndRegionsAndExportLegacyFiles() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = GameFileSystemRepository(appSupportDirectory: root)
+        let logger = LogWriter(fileSystemRepository: repository)
+        let logs = await repository.logDirectory()
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let genshin = GameType.genshinImpact.rawValue
+        let rail = GameType.honkaiStarRail.rawValue
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let legacy = LogWriter.LogEvent(timestamp: date, sequence: 99, level: .info, module: "General",
+                                        eventName: "legacy.session", gameID: genshin, phase: "test",
+                                        result: "completed", messageCode: "legacy.session")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var legacyData = try encoder.encode(legacy)
+        legacyData.append(0x0A)
+        let legacyURL = logs.appendingPathComponent("miplay.log.1")
+        try legacyData.write(to: legacyURL)
+
+        let cn = GameLogContext(gameID: genshin, gameType: .genshinImpact, region: .cn)
+        let global = GameLogContext(gameID: genshin, gameType: .genshinImpact, region: .global)
+        let secondGame = GameLogContext(gameID: rail, gameType: .honkaiStarRail, region: .cn)
+        for (scope, eventName) in [(cn, "cn.session"), (global, "global.session"), (secondGame, "rail.session")] {
+            await GameLogContext.$current.withValue(scope) {
+                // A legacy call within the task inherits its game's scope.
+                await logger.record(.init(timestamp: date.addingTimeInterval(60), level: .info,
+                                          module: "General", eventName: eventName, phase: "test",
+                                          result: "completed", messageCode: eventName))
+            }
+        }
+        await logger.record(.init(level: .info, module: "General", eventName: "unknown.session", gameID: rail,
+                                  phase: "test", result: "completed", messageCode: "unknown.session"))
+        await logger.record(.init(level: .info, module: "General", eventName: "app.session", gameID: "..",
+                                  phase: "test", result: "completed", messageCode: "app.session"))
+        _ = try await logger.flush()
+
+        for (scope, eventName) in [(cn, "cn.session"), (global, "global.session"), (secondGame, "rail.session")] {
+            let url = scope.directory(in: logs).appendingPathComponent("miplay.log")
+            let content = try String(contentsOf: url, encoding: .utf8)
+            XCTAssertEqual(content.split(whereSeparator: \.isNewline).count, 1)
+            XCTAssertTrue(content.contains(eventName))
+        }
+        let unknown = logs.appendingPathComponent(rail).appendingPathComponent("unknown/miplay.log")
+        XCTAssertTrue(try String(contentsOf: unknown, encoding: .utf8).contains("unknown.session"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logs.appendingPathComponent("App/miplay.log").path))
+        XCTAssertEqual(try Data(contentsOf: legacyURL), legacyData)
+
+        let scoped = try await logger.exportLogs(forGameID: genshin)
+        XCTAssertEqual(scoped.split(whereSeparator: \.isNewline).count, 3)
+        XCTAssertTrue(scoped.split(whereSeparator: \.isNewline).first?.contains("legacy.session") == true)
+        XCTAssertTrue(scoped.contains("cn.session"))
+        XCTAssertTrue(scoped.contains("global.session"))
+        XCTAssertFalse(scoped.contains("rail.session"))
+
+        let rawLog = cn.directory(in: logs).appendingPathComponent("launch.log")
+        try Data("raw game output".utf8).write(to: rawLog)
+        let all = try await logger.exportLogs()
+        XCTAssertEqual(all.split(whereSeparator: \.isNewline).count, 6)
+        XCTAssertFalse(all.contains("raw game output"))
+        try await logger.clearLogs()
+        let cleared = try await logger.exportLogs()
+        XCTAssertEqual(cleared, "")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rawLog.path))
+    }
+
+    func testPartitionFlushRetriesOnlyTheDirectoryThatFailed() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = GameFileSystemRepository(appSupportDirectory: root)
+        let logger = LogWriter(fileSystemRepository: repository)
+        let directory = await repository.logDirectory()
+        let game = GameType.zenlessZoneZero
+        let blocked = directory.appendingPathComponent(game.rawValue).appendingPathComponent("global")
+        try FileManager.default.createDirectory(at: blocked.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: blocked)
+
+        for region: GameClientRegion in [.cn, .global] {
+            await logger.record(.init(level: .info, module: "General", eventName: "test.partition",
+                                      gameID: game.rawValue, gameType: game, gameRegion: region, phase: "test",
+                                      result: "completed", messageCode: "test.partition"))
+        }
+        do {
+            _ = try await logger.flush()
+            XCTFail("Expected the blocked partition to fail")
+        } catch LogWriter.LogWriterError.flushFailed {}
+        let pending = await logger.pendingEventsForTesting()
+        XCTAssertEqual(pending.map(\.gameRegion), [.global])
+        try FileManager.default.removeItem(at: blocked)
+        let retry = try await logger.flush()
+        XCTAssertEqual(retry.eventCount, 1)
+        let exported = try await logger.exportLogs(forGameID: game.rawValue)
+        XCTAssertEqual(exported.split(whereSeparator: \.isNewline).count, 2)
     }
 
     func testLogExportUsesSchedulerTerminalFact() async throws {

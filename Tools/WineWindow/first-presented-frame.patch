@@ -1,0 +1,92 @@
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -22,6 +22,16 @@
+ 
+ #include "config.h"
+ 
++#include <errno.h>
++#include <fcntl.h>
++#include <locale.h>
++#include <math.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <xlocale.h>
++
+ #import <AppKit/AppKit.h>
+ #import <QuartzCore/QuartzCore.h>
+ #import <objc/runtime.h>
+@@ -34,6 +44,61 @@
+ 
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
++/* All renderer backends obtain this layer through the same macdrv functions.
++ * Record only an actual presentation for the selected game's PE process. */
++static atomic_int miplay_first_frame_state;
++
++static bool miplay_write_first_frame(NSString *path, double presented_time)
++{
++    char message[256];
++    locale_t locale = newlocale(LC_NUMERIC_MASK, "C", NULL);
++    if (!locale) return false;
++    int length = snprintf_l(message, sizeof(message), locale,
++                            "MIPLAY_FIRST_FRAME pid=%d presented_time=%.9f\n",
++                            (int)getpid(), presented_time);
++    freelocale(locale);
++    if (length <= 0 || (size_t)length >= sizeof(message)) return false;
++
++    const char *filename = [path fileSystemRepresentation];
++    int fd = open(filename, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
++    if (fd < 0) return errno == EEXIST;
++
++    size_t offset = 0;
++    while (offset < (size_t)length)
++    {
++        ssize_t written = write(fd, message + offset, (size_t)length - offset);
++        if (written < 0 && errno == EINTR) continue;
++        if (written <= 0) break;
++        offset += (size_t)written;
++    }
++    bool success = offset == (size_t)length && fsync(fd) == 0;
++    close(fd);
++    if (!success) unlink(filename);
++    return success;
++}
++
++static void miplay_observe_first_frame(id<CAMetalDrawable> drawable)
++{
++    if (!drawable || !miplay_game_name || atomic_load_explicit(&miplay_first_frame_state, memory_order_relaxed))
++        return;
++    const char *filename = getenv("MIPLAY_FIRST_FRAME_PATH");
++    if (!filename || filename[0] != '/') return;
++    NSString *path = [NSString stringWithUTF8String:filename];
++    if (!path) return;
++
++    /* addPresentedHandler copies this block and retains its NSString capture.
++     * No layer, view or stack pointer is used after nextDrawable returns. */
++    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
++        double time = presented.presentedTime;
++        int expected = 0;
++        if (!isfinite(time) || time <= 0 ||
++            !atomic_compare_exchange_strong_explicit(&miplay_first_frame_state, &expected, 1,
++                                                     memory_order_relaxed, memory_order_relaxed))
++            return;
++        bool success = miplay_write_first_frame(path, time);
++        atomic_store_explicit(&miplay_first_frame_state, success ? 2 : 0, memory_order_relaxed);
++    }];
++}
+ 
+ @implementation WineMetalLayer
+ 
+@@ -67,7 +132,9 @@
+             }
+         }
+ 
+-        return [super nextDrawable];
++        id<CAMetalDrawable> drawable = [super nextDrawable];
++        miplay_observe_first_frame(drawable);
++        return drawable;
+     }
+ 
+ @end

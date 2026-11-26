@@ -1,0 +1,302 @@
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -84,6 +84,7 @@
+     AudioConverterRef converter;
+     AudioStreamBasicDescription dev_desc; /* audio unit format, not necessarily the same as fmt */
+     AudioDeviceID dev_id;
++    BOOL follows_default;
+ 
+     EDataFlow flow;
+     DWORD flags;
+@@ -201,6 +202,7 @@
+ 
+ static NTSTATUS unix_get_endpoint_ids(void *args)
+ {
++    static const WCHAR default_output[] = {'D','e','f','a','u','l','t',' ','O','u','t','p','u','t',0};
+     struct get_endpoint_ids_params *params = args;
+     unsigned int num_devices, i, needed, offset;
+     AudioDeviceID *devices, default_id;
+@@ -215,6 +217,7 @@
+     } *info;
+     OSStatus sc;
+     UniChar *ptr;
++    BOOL has_default_output;
+ 
+     params->num = 0;
+     params->default_idx = 0;
+@@ -283,6 +286,7 @@
+         if(sc != noErr){
+             WARN("Unable to get UID property for device %u: %x\n",
+                  (unsigned int)devices[i], (int)sc);
++            CFRelease(info[params->num].name);
+             continue;
+         }
+ 
+@@ -290,9 +294,25 @@
+     }
+     free(devices);
+ 
+-    offset = needed = sizeof(*endpoint) * params->num;
++    /* The empty device ID represents the default output independently of
++     * any physical device. Keep capture and explicit device IDs intact. */
++    has_default_output = params->flow == eRender && params->num;
++    offset = needed = sizeof(*endpoint) * (params->num + has_default_output);
+     endpoint = params->endpoints;
+ 
++    if(has_default_output){
++        needed += sizeof(default_output) + sizeof(WCHAR); /* aligned empty device ID */
++        if(needed <= params->size){
++            endpoint->name = offset;
++            memcpy((char *)params->endpoints + offset, default_output, sizeof(default_output));
++            offset += sizeof(default_output);
++            endpoint->device = offset;
++            memset((char *)params->endpoints + offset, 0, sizeof(WCHAR));
++            offset += sizeof(WCHAR);
++            endpoint++;
++        }
++    }
++
+     for(i = 0; i < params->num; i++){
+         const SIZE_T name_len = CFStringGetLength(info[i].name) + 1;
+         CFIndex device_len;
+@@ -320,9 +340,10 @@
+         }
+         CFRelease(info[i].name);
+         CFRelease(info[i].uid);
+-        if(info[i].id == default_id) params->default_idx = i;
++        if(!has_default_output && info[i].id == default_id) params->default_idx = i;
+     }
+     free(info);
++    params->num += has_default_output;
+ 
+     if(needed > params->size){
+         params->size = needed;
+@@ -556,7 +577,8 @@
+     return noErr;
+ }
+ 
+-static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid)
++static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid,
++                                           BOOL follows_default)
+ {
+     AudioComponentInstance unit;
+     AudioComponent comp;
+@@ -565,7 +587,8 @@
+ 
+     memset(&desc, 0, sizeof(desc));
+     desc.componentType = kAudioUnitType_Output;
+-    desc.componentSubType = kAudioUnitSubType_HALOutput;
++    desc.componentSubType = follows_default ? kAudioUnitSubType_DefaultOutput
++                                             : kAudioUnitSubType_HALOutput;
+     desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+ 
+     if(!(comp = AudioComponentFindNext(NULL, &desc))){
+@@ -579,6 +602,10 @@
+         return NULL;
+     }
+ 
++    /* DefaultOutput tracks the system selection. Setting CurrentDevice
++     * explicitly would bind this stream to the original hardware. */
++    if(follows_default) return unit;
++
+     if(dataflow == eCapture){
+         UInt32 enableio;
+ 
+@@ -662,6 +689,34 @@
+     return S_OK;
+ }
+ 
++static AudioDeviceID get_default_output(void)
++{
++    AudioDeviceID id = kAudioObjectUnknown;
++    UInt32 size = sizeof(id);
++    AudioObjectPropertyAddress addr = {
++        kAudioHardwarePropertyDefaultOutputDevice,
++        kAudioObjectPropertyScopeGlobal,
++        kAudioObjectPropertyElementMain
++    };
++
++    if(AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &id) != noErr)
++        return kAudioObjectUnknown;
++    return id;
++}
++
++static AudioDeviceID stream_device(const struct coreaudio_stream *stream)
++{
++    AudioDeviceID id;
++    UInt32 size = sizeof(id);
++
++    if(!stream->follows_default) return stream->dev_id;
++
++    if(AudioUnitGetProperty(stream->unit, kAudioOutputUnitProperty_CurrentDevice,
++                            kAudioUnitScope_Global, 0, &id, &size) == noErr)
++        return id;
++    return get_default_output();
++}
++
+ static AudioDeviceID dev_id_from_device(const char *device)
+ {
+     AudioDeviceID id;
+@@ -675,6 +730,8 @@
+         .mSelector = kAudioHardwarePropertyTranslateUIDToDevice,
+     };
+ 
++    if(!device[0]) return get_default_output();
++
+     uid = CFStringCreateWithCStringNoCopy(NULL, device, kCFStringEncodingUTF8, kCFAllocatorNull);
+ 
+     size = sizeof(id);
+@@ -1268,26 +1325,34 @@
+         goto end;
+     }
+ 
++    stream->follows_default = params->flow == eRender && params->share == AUDCLNT_SHAREMODE_SHARED
++                              && !params->device[0];
+     stream->dev_id = dev_id_from_device(params->device);
+     stream->flow = params->flow;
+     stream->flags = params->flags;
+     stream->share = params->share;
+ 
+-    if (FAILED(params->result = get_device_period_frame_range(stream->dev_id, stream->flow,
+-                                                              &min_period_frames,
+-                                                              &max_period_frames)))
+-        goto end;
++    /* The system owns the default route's buffer size. Don't change the
++     * hardware's frame size or bind stream creation to that setting. */
++    if (!stream->follows_default)
++    {
++        if (FAILED(params->result = get_device_period_frame_range(stream->dev_id, stream->flow,
++                                                                 &min_period_frames,
++                                                                 &max_period_frames)))
++            goto end;
+ 
+-    stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
++        stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
++        if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow,
++                                                                 stream->period_frames)))
++            goto end;
++    }
+     stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
+-    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
+-        goto end;
+ 
+     stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
+     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
+         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
+ 
+-    if(!(stream->unit = get_audiounit(stream->flow, stream->dev_id))){
++    if(!(stream->unit = get_audiounit(stream->flow, stream->dev_id, stream->follows_default))){
+         params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+         goto end;
+     }
+@@ -1434,7 +1499,13 @@
+     AudioComponentInstance unit, mixer_unit = NULL;
+     const AudioDeviceID dev_id = dev_id_from_device(params->device);
+ 
+-    unit = get_audiounit(params->flow, dev_id);
++    unit = get_audiounit(params->flow, dev_id, params->flow == eRender &&
++                        params->share == AUDCLNT_SHAREMODE_SHARED && !params->device[0]);
++    if (!unit)
++    {
++        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
++        return STATUS_SUCCESS;
++    }
+ 
+     converter = NULL;
+     params->result = ca_setup_audiounit(dev_id, params->flow, params->share, unit, params->fmt_in,
+@@ -1594,7 +1665,7 @@
+     return STATUS_SUCCESS;
+ }
+ 
+-static HRESULT ca_get_max_stream_latency(struct coreaudio_stream *stream, UInt32 *max)
++static HRESULT ca_get_max_stream_latency(EDataFlow flow, AudioDeviceID dev_id, UInt32 *max)
+ {
+     AudioObjectPropertyAddress addr;
+     AudioStreamID *ids;
+@@ -1602,11 +1673,11 @@
+     OSStatus sc;
+     int nstreams, i;
+ 
+-    addr.mScope = get_scope(stream->flow);
++    addr.mScope = get_scope(flow);
+     addr.mElement = 0;
+     addr.mSelector = kAudioDevicePropertyStreams;
+ 
+-    sc = AudioObjectGetPropertyDataSize(stream->dev_id, &addr, 0, NULL, &size);
++    sc = AudioObjectGetPropertyDataSize(dev_id, &addr, 0, NULL, &size);
+     if(sc != noErr){
+         WARN("Unable to get size for _Streams property: %x\n", (int)sc);
+         return osstatus_to_hresult(sc);
+@@ -1616,7 +1687,7 @@
+     if(!ids)
+         return E_OUTOFMEMORY;
+ 
+-    sc = AudioObjectGetPropertyData(stream->dev_id, &addr, 0, NULL, &size, ids);
++    sc = AudioObjectGetPropertyData(dev_id, &addr, 0, NULL, &size, ids);
+     if(sc != noErr){
+         WARN("Unable to get _Streams property: %x\n", (int)sc);
+         free(ids);
+@@ -1654,33 +1725,28 @@
+     AudioObjectPropertyAddress addr;
+     OSStatus sc;
+ 
+-    os_unfair_lock_lock(&stream->lock);
++    AudioDeviceID dev_id = stream_device(stream);
+ 
+     addr.mScope = get_scope(stream->flow);
+     addr.mSelector = kAudioDevicePropertyLatency;
+     addr.mElement = 0;
+ 
+     size = sizeof(latency);
+-    sc = AudioObjectGetPropertyData(stream->dev_id, &addr, 0, NULL, &size, &latency);
++    sc = AudioObjectGetPropertyData(dev_id, &addr, 0, NULL, &size, &latency);
+     if(sc != noErr){
+         WARN("Couldn't get _Latency property: %x\n", (int)sc);
+-        os_unfair_lock_unlock(&stream->lock);
+         params->result = osstatus_to_hresult(sc);
+         return STATUS_SUCCESS;
+     }
+ 
+-    params->result = ca_get_max_stream_latency(stream, &stream_latency);
+-    if(FAILED(params->result)){
+-        os_unfair_lock_unlock(&stream->lock);
+-        return STATUS_SUCCESS;
+-    }
++    params->result = ca_get_max_stream_latency(stream->flow, dev_id, &stream_latency);
++    if(FAILED(params->result)) return STATUS_SUCCESS;
+ 
+     latency += stream_latency;
+     /* pretend we process audio in Period chunks, so max latency includes
+      * the period time */
+     *params->latency = muldiv(latency, 10000000, stream->fmt->nSamplesPerSec) + stream->period;
+ 
+-    os_unfair_lock_unlock(&stream->lock);
+     params->result = S_OK;
+     return STATUS_SUCCESS;
+ }
+@@ -2138,6 +2204,7 @@
+ {
+     struct set_volumes_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
++    AudioDeviceID dev_id = stream_device(stream);
+     Float32 level = params->master_volume;
+     OSStatus sc;
+     UINT32 i;
+@@ -2147,7 +2214,7 @@
+         kAudioObjectPropertyElementMain
+     };
+ 
+-    sc = AudioObjectSetPropertyData(stream->dev_id, &prop_addr, 0, NULL, sizeof(float), &level);
++    sc = AudioObjectSetPropertyData(dev_id, &prop_addr, 0, NULL, sizeof(float), &level);
+     if (sc == noErr)
+         level = 1.0f;
+     else
+@@ -2158,7 +2225,7 @@
+ 
+         prop_addr.mElement = i;
+ 
+-        sc = AudioObjectSetPropertyData(stream->dev_id, &prop_addr, 0, NULL, sizeof(float), &vol);
++        sc = AudioObjectSetPropertyData(dev_id, &prop_addr, 0, NULL, sizeof(float), &vol);
+         if (sc != noErr) {
+             WARN("Couldn't set channel #%u volume: %x\n", i, (int)sc);
+         }

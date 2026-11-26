@@ -18,7 +18,7 @@ actor GraphicsComponentStore {
     nonisolated enum Failure: Error, LocalizedError, Sendable {
         case invalid(String)
         var errorDescription: String? {
-            switch self { case .invalid(let detail): return "图形组件无效：\(detail)" }
+            switch self { case .invalid(let detail): return L10n.text("图形组件无效：%@", String(describing: detail)) }
         }
     }
 
@@ -59,7 +59,7 @@ actor GraphicsComponentStore {
         try requireRealDirectory(directory)
         try requireRegularFile(selectionURL)
         let selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: selectionURL))
-        guard selection.schema == 1, isIdentifier(selection.id) else { throw Failure.invalid("当前版本记录损坏") }
+        guard selection.schema == 1, isIdentifier(selection.id) else { throw Failure.invalid(L10n.text("当前版本记录损坏")) }
         return try validatedComponent(id: selection.id, backend: backend)
     }
 
@@ -150,10 +150,10 @@ actor GraphicsComponentStore {
         let directory = backendDirectory(backend)
         try createRealDirectory(directory)
         let descriptor = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { throw Failure.invalid("无法打开组件目录") }
+        guard descriptor >= 0 else { throw Failure.invalid(L10n.text("无法打开组件目录")) }
         guard graphicsComponentFlock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
             Darwin.close(descriptor)
-            throw Failure.invalid("组件正在被另一个操作更新，请稍后重试")
+            throw Failure.invalid(L10n.text("组件正在被另一个操作更新，请稍后重试"))
         }
         return descriptor
     }
@@ -172,7 +172,7 @@ actor GraphicsComponentStore {
     }
 
     private func validatedComponent(id: String, backend: GraphicsBackend) throws -> Component {
-        guard isIdentifier(id) else { throw Failure.invalid("版本标识无效") }
+        guard isIdentifier(id) else { throw Failure.invalid(L10n.text("版本标识无效")) }
         try requireRealDirectory(rootURL)
         try requireRealDirectory(backendDirectory(backend))
         let directory = backendDirectory(backend).appendingPathComponent(id, isDirectory: true)
@@ -180,12 +180,12 @@ actor GraphicsComponentStore {
         let manifestURL = directory.appendingPathComponent(Self.manifestName)
         try requireRegularFile(manifestURL)
         let data = try Data(contentsOf: manifestURL)
-        guard data.count <= 4 * 1024 * 1024 else { throw Failure.invalid("组件清单过大") }
+        guard data.count <= 4 * 1024 * 1024 else { throw Failure.invalid(L10n.text("组件清单过大")) }
         let manifest = try JSONDecoder().decode(Manifest.self, from: data)
         guard manifest.schema == 1, manifest.backend == backend, manifest.id == id,
               try identifier(backend: backend, entries: manifest.entries) == id,
               try inventory(in: directory) == manifest.entries else {
-            throw Failure.invalid("组件清单或文件校验不一致，请重新导入")
+            throw Failure.invalid(L10n.text("组件清单或文件校验不一致，请重新导入"))
         }
         try validateBinaries(in: directory, backend: backend)
         return Component(backend: backend, id: id, displayName: manifest.displayName, directoryURL: directory)
@@ -226,7 +226,7 @@ actor GraphicsComponentStore {
     // Only known package roots plus one outer wrapper level are inspected.
     // Selecting a parent folder never starts an unrestricted recursive search.
     private func findSource(in requested: URL, backend: GraphicsBackend) throws -> URL {
-        guard requested.isFileURL else { throw Failure.invalid("请选择本地图形组件目录") }
+        guard requested.isFileURL else { throw Failure.invalid(L10n.text("请选择本地图形组件目录")) }
         let root = requested.standardizedFileURL
         try requireRealDirectory(root)
         let suffixes = ["", "redist/lib", "lib", "apple_gptk", "lib64/apple_gptk",
@@ -247,7 +247,7 @@ actor GraphicsComponentStore {
                 }
             }
         }
-        throw Failure.invalid(backend == .dxmt ? "未找到 DXMT 的 DLL 和 winemetal 组件" : "未找到 GPTK 的 redist/lib 或 apple_gptk 目录")
+        throw Failure.invalid(backend == .dxmt ? L10n.text("未找到 DXMT 的 DLL 和 winemetal 组件") : L10n.text("未找到 GPTK 的 redist/lib 或 apple_gptk 目录"))
     }
 
     private func copyDXMT(from source: URL, into destination: URL) throws {
@@ -263,7 +263,7 @@ actor GraphicsComponentStore {
         let vendorNames = ["nvapi64.dll", "nvngx.dll"]
         let vendorPresent = vendorNames.filter { exists(windows.appendingPathComponent($0)) }
         guard vendorPresent.isEmpty || vendorPresent.count == vendorNames.count else {
-            throw Failure.invalid("DXMT 的 nvapi64.dll 与 nvngx.dll 必须成对提供")
+            throw Failure.invalid(L10n.text("DXMT 的 nvapi64.dll 与 nvngx.dll 必须成对提供"))
         }
         for name in vendorPresent { try copyRegularFile(windows.appendingPathComponent(name), to: destination.appendingPathComponent(name)) }
         for name in ["VERSION", "LICENSE", "LICENSE.txt", "ASSET_MANIFEST.json"] where exists(source.appendingPathComponent(name)) {
@@ -295,7 +295,7 @@ actor GraphicsComponentStore {
             let bridge = unix.appendingPathComponent(bridgeName)
             let target = try fileManager.destinationOfSymbolicLink(atPath: bridge.path)
             guard !target.hasPrefix("/"), bridge.resolvingSymlinksInPath() == external.appendingPathComponent("libd3dshared.dylib").resolvingSymlinksInPath() else {
-                throw Failure.invalid("\(bridgeName) 必须链接到组件内 libd3dshared.dylib")
+                throw Failure.invalid(L10n.text("%@ 必须链接到组件内 libd3dshared.dylib", bridgeName))
             }
             try fileManager.createSymbolicLink(atPath: outputUnix.appendingPathComponent(bridgeName).path, withDestinationPath: target)
         }
@@ -327,7 +327,7 @@ actor GraphicsComponentStore {
             try requireMachO64(directory.appendingPathComponent("winemetal.so"))
             let optional = ["nvapi64.dll", "nvngx.dll"]
             let present = optional.filter { exists(directory.appendingPathComponent($0)) }
-            guard present.isEmpty || present.count == 2 else { throw Failure.invalid("DXMT NV 组件不完整") }
+            guard present.isEmpty || present.count == 2 else { throw Failure.invalid(L10n.text("DXMT NV 组件不完整")) }
             for name in present { try requirePE64(directory.appendingPathComponent(name)) }
         } else {
             let windows = directory.appendingPathComponent("wine/x86_64-windows", isDirectory: true)
@@ -340,13 +340,13 @@ actor GraphicsComponentStore {
                 let bridge = unix.appendingPathComponent(file.deletingPathExtension().lastPathComponent + ".so")
                 let target = try fileManager.destinationOfSymbolicLink(atPath: bridge.path)
                 guard !target.hasPrefix("/"), bridge.resolvingSymlinksInPath() == directory.appendingPathComponent("external/libd3dshared.dylib").resolvingSymlinksInPath() else {
-                    throw Failure.invalid("GPTK 的 Unix 桥链接缺失或越界")
+                    throw Failure.invalid(L10n.text("GPTK 的 Unix 桥链接缺失或越界"))
                 }
             }
             let framework = directory.appendingPathComponent("external/D3DMetal.framework", isDirectory: true)
             try requireRealDirectory(framework)
             let binary = framework.appendingPathComponent("D3DMetal").resolvingSymlinksInPath()
-            guard isContained(binary, in: framework.resolvingSymlinksInPath()) else { throw Failure.invalid("D3DMetal 框架链接越界") }
+            guard isContained(binary, in: framework.resolvingSymlinksInPath()) else { throw Failure.invalid(L10n.text("D3DMetal 框架链接越界")) }
             try requireMachO64(binary)
             try requireMachO64(directory.appendingPathComponent("external/libd3dshared.dylib"))
         }
@@ -362,11 +362,11 @@ actor GraphicsComponentStore {
             for item in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
                 try Task.checkCancellation()
                 visited += 1
-                guard visited <= 20_000, relative.split(separator: "/").count < 64 else { throw Failure.invalid("组件目录数量或层级过多") }
+                guard visited <= 20_000, relative.split(separator: "/").count < 64 else { throw Failure.invalid(L10n.text("组件目录数量或层级过多")) }
                 let path = relative.isEmpty ? item.lastPathComponent : relative + "/" + item.lastPathComponent
                 if relative.isEmpty, item.lastPathComponent == Self.manifestName, !frameworkOnly { continue }
                 var metadata = stat()
-                guard lstat(item.path, &metadata) == 0 else { throw Failure.invalid("无法读取 \(path)") }
+                guard lstat(item.path, &metadata) == 0 else { throw Failure.invalid(L10n.text("无法读取 %@", path)) }
                 switch metadata.st_mode & S_IFMT {
                 case S_IFDIR: try visit(item, relative: path)
                 case S_IFREG: entries.append(Entry(path: path, kind: "file", value: try fileDigest(item)))
@@ -380,12 +380,12 @@ actor GraphicsComponentStore {
                         && resolved == root.appendingPathComponent("external/libd3dshared.dylib").resolvingSymlinksInPath()
                     guard (frameworkLink || bridgeLink), !target.hasPrefix("/"), !target.isEmpty,
                           fileManager.fileExists(atPath: resolved.path) else {
-                        throw Failure.invalid("\(path) 的符号链接超出组件目录或已失效")
+                        throw Failure.invalid(L10n.text("%@ 的符号链接超出组件目录或已失效", path))
                     }
                     entries.append(Entry(path: path, kind: "link", value: target))
-                default: throw Failure.invalid("\(path) 不是普通文件或框架内链接")
+                default: throw Failure.invalid(L10n.text("%@ 不是普通文件或框架内链接", path))
                 }
-                guard entries.count < 20_000 else { throw Failure.invalid("组件文件数量过多") }
+                guard entries.count < 20_000 else { throw Failure.invalid(L10n.text("组件文件数量过多")) }
             }
         }
         try visit(root, relative: "")
@@ -411,7 +411,7 @@ actor GraphicsComponentStore {
     private func requireRegularFile(_ url: URL) throws {
         var metadata = stat()
         guard lstat(url.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG else {
-            throw Failure.invalid("\(url.lastPathComponent) 缺失或不是普通文件")
+            throw Failure.invalid(L10n.text("%@ 缺失或不是普通文件", url.lastPathComponent))
         }
     }
 
@@ -421,7 +421,7 @@ actor GraphicsComponentStore {
     }
 
     private func requireRealDirectory(_ url: URL) throws {
-        guard isRealDirectory(url) else { throw Failure.invalid("\(url.lastPathComponent) 缺失或不是普通目录") }
+        guard isRealDirectory(url) else { throw Failure.invalid(L10n.text("%@ 缺失或不是普通目录", url.lastPathComponent)) }
     }
 
     private func createRealDirectory(_ url: URL) throws {
@@ -450,16 +450,16 @@ actor GraphicsComponentStore {
         let size = try handle.seekToEnd()
         try handle.seek(toOffset: 0)
         let dos = try handle.read(upToCount: 64) ?? Data()
-        guard dos.count == 64, dos[0] == 0x4d, dos[1] == 0x5a else { throw Failure.invalid("\(url.lastPathComponent) 不是 PE DLL") }
+        guard dos.count == 64, dos[0] == 0x4d, dos[1] == 0x5a else { throw Failure.invalid(L10n.text("%@ 不是 PE DLL", url.lastPathComponent)) }
         let offset = readInteger(dos, at: 60, count: 4, little: true)
-        guard offset >= 64, offset <= size, size - offset >= 26 else { throw Failure.invalid("PE 头无效") }
+        guard offset >= 64, offset <= size, size - offset >= 26 else { throw Failure.invalid(L10n.text("PE 头无效")) }
         try handle.seek(toOffset: offset)
         let pe = try handle.read(upToCount: 26) ?? Data()
         guard pe.count == 26, Array(pe.prefix(4)) == [0x50, 0x45, 0, 0],
               readInteger(pe, at: 4, count: 2, little: true) == 0x8664,
               readInteger(pe, at: 20, count: 2, little: true) >= 2,
               readInteger(pe, at: 24, count: 2, little: true) == 0x20b else {
-            throw Failure.invalid("\(url.lastPathComponent) 必须为 x86_64 PE32+ DLL")
+            throw Failure.invalid(L10n.text("%@ 必须为 x86_64 PE32+ DLL", url.lastPathComponent))
         }
     }
 
@@ -476,17 +476,17 @@ actor GraphicsComponentStore {
             readInteger(data, at: 12, count: 4, little: true) == 6
         }
         if validThin(header) { return }
-        guard header.count >= 8 else { throw Failure.invalid("Mach-O 文件过短") }
+        guard header.count >= 8 else { throw Failure.invalid(L10n.text("Mach-O 文件过短")) }
         let magic = Array(header.prefix(4))
         let little = magic == [0xbe, 0xba, 0xfe, 0xca] || magic == [0xbf, 0xba, 0xfe, 0xca]
         let wide = magic == [0xca, 0xfe, 0xba, 0xbf] || magic == [0xbf, 0xba, 0xfe, 0xca]
-        guard little || magic == [0xca, 0xfe, 0xba, 0xbe] || wide else { throw Failure.invalid("\(url.lastPathComponent) 需要 x86_64 Mach-O 动态库") }
+        guard little || magic == [0xca, 0xfe, 0xba, 0xbe] || wide else { throw Failure.invalid(L10n.text("%@ 需要 x86_64 Mach-O 动态库", url.lastPathComponent)) }
         let count = readInteger(header, at: 4, count: 4, little: little)
-        guard count > 0, count <= 64 else { throw Failure.invalid("Mach-O 架构表无效") }
+        guard count > 0, count <= 64 else { throw Failure.invalid(L10n.text("Mach-O 架构表无效")) }
         let stride = wide ? 32 : 20
         try handle.seek(toOffset: 8)
         let table = try handle.read(upToCount: Int(count) * stride) ?? Data()
-        guard table.count == Int(count) * stride else { throw Failure.invalid("Mach-O 架构表不完整") }
+        guard table.count == Int(count) * stride else { throw Failure.invalid(L10n.text("Mach-O 架构表不完整")) }
         for index in 0..<Int(count) {
             let start = index * stride
             guard readInteger(table, at: start, count: 4, little: little) == 0x01000007 else { continue }
@@ -496,7 +496,7 @@ actor GraphicsComponentStore {
             try handle.seek(toOffset: offset)
             if validThin(try handle.read(upToCount: 32) ?? Data()) { return }
         }
-        throw Failure.invalid("\(url.lastPathComponent) 未包含有效 x86_64 动态库")
+        throw Failure.invalid(L10n.text("%@ 未包含有效 x86_64 动态库", url.lastPathComponent))
     }
 
     private func readInteger(_ data: Data, at offset: Int, count: Int, little: Bool) -> UInt64 {

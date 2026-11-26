@@ -4,58 +4,68 @@ import UniformTypeIdentifiers
 
 /// Component files and the selected versions are shared by every game.
 /// Per-game renderer and frame-generation preferences stay in the game pages.
-struct ComponentsSettingsSection: View {
+struct ComponentsSettingsView: View {
     let settingsViewModel: SettingsViewModel
 
     var body: some View {
-        Group {
+        Form {
             graphicsSection(for: .dxmt)
             graphicsSection(for: .gptk)
             lsfgSection
         }
+        .formStyle(SettingsFormStyle())
     }
 
     private func graphicsSection(for backend: GraphicsBackend) -> some View {
-        Section {
-            LabeledContent("版本") {
-                versionPicker(for: backend)
+        let destination = backend == .dxmt ? ComponentDownloadLinks.dxmt : ComponentDownloadLinks.gptk
+        let versionHelp = backend == .dxmt
+            ? L10n.text("导入解压后的 DXMT 组件文件夹。内置版本可在版本菜单中恢复；版本选择由所有游戏共用，下次启动生效")
+            : L10n.text("更改将在下次启动游戏时生效")
+        let downloadHelp = backend == .dxmt
+            ? destination.absoluteString
+            : L10n.text("从 Apple Developer 下载后导入 DMG 或组件文件夹。下载需要登录 Apple 账号")
+                + "\n" + destination.absoluteString
+
+        return Section {
+            LabeledContent(L10n.text("版本")) {
+                if settingsViewModel.graphicsComponentOperationBackend == backend,
+                   !settingsViewModel.isImportingGraphicsComponent, settingsViewModel.downloadingDXMTReleaseID == nil {
+                    OperationProgressView(title: L10n.text("正在切换版本"), fraction: nil)
+                } else {
+                    versionPicker(for: backend)
+                }
             }
             .settingsRowLayout()
+            .settingsHelp(versionHelp)
 
-            LabeledContent("下载") {
-                downloadLink(destination: backend == .dxmt ? ComponentDownloadLinks.dxmt : ComponentDownloadLinks.gptk,
-                             accessibilityLabel: "打开 \(backend.displayName) 下载页面")
+            LabeledContent(L10n.text("下载")) {
+                downloadLink(destination: destination,
+                             accessibilityLabel: L10n.text("打开 %@ 下载页面", backend.displayName))
             }
             .settingsRowLayout()
+            .settingsHelp(downloadHelp)
 
-            LabeledContent("导入") {
-                HStack(spacing: 10) {
-                    if settingsViewModel.isManagingGraphicsComponents,
-                       settingsViewModel.graphicsComponentOperationBackend == backend {
-                        ProgressView().controlSize(.small)
-                    }
-                    Button("选择…") { chooseComponent(for: backend) }
+            LabeledContent(L10n.text("导入")) {
+                if settingsViewModel.isImportingGraphicsComponent, settingsViewModel.graphicsComponentOperationBackend == backend {
+                    OperationProgressView(title: L10n.text("正在导入 %@", backend.displayName), fraction: nil)
+                } else {
+                    Button(L10n.text("选择…")) { chooseComponent(for: backend) }
                         .settingsActionButton()
-                        .accessibilityLabel("导入 \(backend.displayName) 组件")
+                        .accessibilityLabel(L10n.text("导入 %@ 组件", backend.displayName))
                         .disabled(settingsViewModel.isManagingGraphicsComponents)
                 }
             }
             .settingsRowLayout()
+            .settingsHelp(graphicsImportMessage(for: backend))
         } header: {
             Text(backend == .dxmt ? "DXMT" : "GPTK")
-        } footer: {
-            if backend == .dxmt {
-                Text("导入解压后的 DXMT 组件文件夹。内置版本可在版本菜单中恢复；版本选择由所有游戏共用，下次启动生效")
-            } else {
-                Text("从 Apple Developer 下载后导入 DMG 或组件文件夹。下载需要登录 Apple 账号")
-            }
         }
     }
 
     private func versionPicker(for backend: GraphicsBackend) -> some View {
         let versions = installedVersions(for: backend)
         let selected = settingsViewModel.selectedGraphicsComponents[backend]
-        return Picker("\(backend.displayName) 版本", selection: Binding<String?>(
+        return Picker(L10n.text("%@ 版本", backend.displayName), selection: Binding<String?>(
             get: { settingsViewModel.selectedGraphicsComponents[backend]?.id },
             set: { id in
                 guard let id else { return }
@@ -64,18 +74,18 @@ struct ComponentsSettingsSection: View {
         )) {
             if selected == nil {
                 Text(versions.isEmpty
-                     ? (settingsViewModel.isManagingGraphicsComponents ? "正在准备…" : "尚未导入")
-                     : "请选择版本")
+                     ? (settingsViewModel.isManagingGraphicsComponents ? L10n.text("正在准备…") : L10n.text("尚未导入"))
+                     : L10n.text("请选择版本"))
                     .tag(String?.none)
             }
             ForEach(versions, id: \.id) { component in
                 Text(component.id == settingsViewModel.bundledDXMTComponent?.id
-                     ? "\(component.displayName)（内置）" : component.displayName)
+                     ? L10n.text("%@（内置）", component.displayName) : component.displayName)
                     .tag(Optional(component.id))
             }
         }
         .settingsValuePicker()
-        .accessibilityLabel("\(backend.displayName) 版本")
+        .accessibilityLabel(L10n.text("%@ 版本", backend.displayName))
         .disabled(versions.isEmpty || settingsViewModel.isManagingGraphicsComponents)
     }
 
@@ -142,6 +152,12 @@ struct ComponentsSettingsSection: View {
         }
     }
 
+    private func graphicsImportMessage(for backend: GraphicsBackend) -> String {
+        backend == .gptk
+            ? L10n.text("选择 Game Porting Toolkit 的 .dmg 镜像或组件文件夹。")
+            : L10n.text("选择解压后的 DXMT 组件文件夹。")
+    }
+
     private func shaderVersionTitle(_ package: LSFGResources.ShaderPackage) -> String {
         let title = package.version ?? "文件未提供版本号"
         let duplicates = settingsViewModel.lsfgShaderPackages.filter { $0.version == package.version }.count > 1
@@ -155,7 +171,6 @@ struct ComponentsSettingsSection: View {
                 .truncationMode(.middle)
         }
         .foregroundStyle(Color.accentColor)
-        .help(destination.absoluteString)
         .focusEffectDisabled()
         .accessibilityLabel(accessibilityLabel)
     }
@@ -165,12 +180,10 @@ struct ComponentsSettingsSection: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = backend == .gptk
         panel.allowsMultipleSelection = false
-        panel.prompt = "导入"
+        panel.prompt = L10n.text("导入")
+        panel.message = graphicsImportMessage(for: backend)
         if backend == .gptk {
             panel.allowedContentTypes = [UTType(filenameExtension: "dmg") ?? .data]
-            panel.message = "选择 Game Porting Toolkit 的 .dmg 镜像或组件文件夹。"
-        } else {
-            panel.message = "选择解压后的 DXMT 组件文件夹。"
         }
         let completion: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }

@@ -21,9 +21,9 @@ public struct SystemEnvironmentDetector: Sendable {
         public var errorDescription: String? {
             switch self {
             case .pathNotReachable(let path):
-                return "路径不可达: \(path)"
+                return L10n.text("路径不可达: %@", String(describing: path))
             case .detectionFailed(let detail):
-                return "系统检测失败: \(detail)"
+                return L10n.text("系统检测失败: %@", String(describing: detail))
             }
         }
     }
@@ -189,22 +189,32 @@ public struct SystemEnvironmentDetector: Sendable {
         }
         defer { url.stopAccessingSecurityScopedResource() }
 
-        do {
-            let values = try url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
-            let free = values.volumeAvailableCapacityForImportantUsage ?? 0
-            let total = values.volumeTotalCapacity ?? 0
-            return (UInt64(free), UInt64(total))
-        } catch {
-            // Fallback to simpler API
-            do {
-                let attrs = try fileManager.attributesOfFileSystem(forPath: path)
-                let free = (attrs[.systemFreeSize] as? NSNumber)?.uint64Value ?? 0
-                let total = (attrs[.systemSize] as? NSNumber)?.uint64Value ?? 0
-                return (free, total)
-            } catch {
-                throw DetectionError.detectionFailed("磁盘空间检测失败: \(error.localizedDescription)")
-            }
+        if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                          .volumeAvailableCapacityKey, .volumeTotalCapacityKey]),
+           let space = volumeCapacity(important: values.volumeAvailableCapacityForImportantUsage,
+                                      available: values.volumeAvailableCapacity, total: values.volumeTotalCapacity) {
+            return space
         }
+        do {
+            let attrs = try fileManager.attributesOfFileSystem(forPath: path)
+            guard let free = (attrs[.systemFreeSize] as? NSNumber)?.intValue,
+                  let total = (attrs[.systemSize] as? NSNumber)?.intValue,
+                  let space = volumeCapacity(important: nil, available: free, total: total) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return space
+        } catch {
+            throw DetectionError.detectionFailed(L10n.text("磁盘空间检测失败: %@", String(describing: error.localizedDescription)))
+        }
+    }
+
+    // exFAT can report zero for important usage even when ordinary free space
+    // is available. A measured zero from the ordinary capacity is still valid.
+    nonisolated static func volumeCapacity(important: Int64?, available: Int?, total: Int?) -> (free: UInt64, total: UInt64)? {
+        guard let total, total > 0 else { return nil }
+        if let important, important > 0 { return (UInt64(important), UInt64(total)) }
+        guard let available, available >= 0 else { return nil }
+        return (UInt64(available), UInt64(total))
     }
 
     /// 检查磁盘空间是否充足（剩余空间 > 需要的空间 * 安全系数 1.5）

@@ -19,7 +19,7 @@ extension WineVersionManager {
         }
         guard BuiltInWineVersions.sourceDescriptor(for: selectedSourceID) != nil,
               BuiltInWineVersions.source(for: tag) != nil else {
-            return .error("Wine 来源或版本不在批准清单内")
+            return .error(L10n.text("Wine 来源或版本不在批准清单内"))
         }
 
         let versionsDir = await wineVersionsDirectory()
@@ -34,7 +34,7 @@ extension WineVersionManager {
         let wineBinary = canonicalRoot.appendingPathComponent("bin/wine")
         guard FileManager.default.fileExists(atPath: wineBinary.path),
               FileManager.default.isExecutableFile(atPath: wineBinary.path) else {
-            return .error("Wine binary 不存在或不可执行")
+            return .error(L10n.text("Wine binary 不存在或不可执行"))
         }
 
         if let wineRuntimeProvider {
@@ -43,15 +43,29 @@ extension WineVersionManager {
                     runtime: ManagedWineRuntime(tagName: tag, rootURL: canonicalRoot)
                 )
             } catch {
-                return .error("Wine runtime 检测失败: \(error.localizedDescription)")
+                return .error(L10n.text("Wine runtime 检测失败: %@", String(describing: error.localizedDescription)))
             }
         }
         return .ready(versionPath: canonicalRoot.path)
     }
 
-    /// Checks the managed migration seed without creating a game environment.
-    /// Private runtime/prefix preparation happens later under that game's lease.
+    /// Checks the selected source without creating a per-game environment.
     public func checkReadiness(for gameID: String) async -> Readiness {
+        let variant = await wineRuntimeVariant()
+        if variant.isExperimental {
+            let readiness: Readiness
+            do {
+                if let runtime = try await validatedExperimentalRuntime(for: variant) {
+                    readiness = .ready(versionPath: runtime.rootURL.path)
+                } else {
+                    readiness = .notDownloaded
+                }
+            } catch {
+                readiness = .error(error.localizedDescription)
+            }
+            await recordReadiness(readiness, gameID: gameID, wineTag: variant.runtimeTag)
+            return readiness
+        }
         let readiness = await checkReadiness()
         if case .prefixNotReady = readiness {
             let scoped = Readiness.prefixNotReady(gameID: gameID)
@@ -145,11 +159,11 @@ extension WineVersionManager {
                 $0.resolvedAt == nil
                     && ($0.target == Self.fixedRuntimeTag || $0.target == Self.sharedPrefixIdentity)
             }) {
-                throw VersionManagerError.recoveryRequired("固定 Wine runtime/shared prefix 存在未完成恢复事实")
+                throw VersionManagerError.recoveryRequired(L10n.text("固定 Wine runtime/shared prefix 存在未完成恢复事实"))
             }
         } catch let error as VersionManagerError { throw error }
         catch {
-            throw VersionManagerError.recoveryRequired("无法读取固定 Wine 恢复状态: \(error.localizedDescription)")
+            throw VersionManagerError.recoveryRequired(L10n.text("无法读取固定 Wine 恢复状态: %@", String(describing: error.localizedDescription)))
         }
     }
 
@@ -205,19 +219,11 @@ extension WineVersionManager {
 
     /// 获取目标 Game 生效版本的完整路径。
     internal func effectiveVersionPath(for gameID: String) async -> String? {
-        guard let tag = effectiveVersion(for: gameID),
-              Self.managedWineTags.contains(tag),
-              installedVersionTags.contains(tag) else { return nil }
-        let versionsDir = await wineVersionsDirectory()
-        let versionPath = versionsDir.appendingPathComponent(tag, isDirectory: true)
-            .resolvingSymlinksInPath().standardizedFileURL
-        let canonicalRoot = versionsDir.resolvingSymlinksInPath().standardizedFileURL
-        guard versionPath.path.hasPrefix(canonicalRoot.path + "/"),
-              Self.isDirectory(atPath: versionPath.path),
-              FileManager.default.isExecutableFile(atPath: versionPath.appendingPathComponent("bin/wine").path) else {
-            return nil
+        let variant = await wineRuntimeVariant()
+        if variant.isExperimental {
+            return (try? await validatedExperimentalRuntime(for: variant))?.rootURL.path
         }
-        return versionPath.path
+        return await getSelectedVersionPath()
     }
 
     // MARK: - 生效运行时路径（ADR-018 统一决策者）
@@ -232,9 +238,7 @@ extension WineVersionManager {
         return nil
     }
 
-    /// Returns the managed runtime identity for launch/preflight consumers.
-    /// This is the only production path from selection state to the runtime
-    /// provider; no caller needs to pass a user-controlled String path.
+    /// Returns the fixed runtime for setup and legacy shared-prefix recovery.
     public func validatedRuntime() async -> ManagedWineRuntime? {
         guard case .ready(let versionPath) = await checkReadiness(),
               let tag = selectedVersionTag else { return nil }
@@ -244,7 +248,10 @@ extension WineVersionManager {
     /// Returns the validated source for preflight. WineRuntimeProvider derives
     /// this game's isolated runtime from it only after acquiring the game lock.
     public func validatedRuntime(for gameID: String) async -> ManagedWineRuntime? {
-        _ = gameID
+        let variant = await wineRuntimeVariant()
+        if variant.isExperimental {
+            return try? await validatedExperimentalRuntime(for: variant)
+        }
         return await validatedRuntime()
     }
 
@@ -268,7 +275,7 @@ extension WineVersionManager {
         guard await validatedRuntime() != nil,
               await validatedSharedPrefix() != nil,
               let wineRuntimeProvider else {
-            throw VersionManagerError.recoveryRequired("固定 runtime/shared prefix 尚未就绪")
+            throw VersionManagerError.recoveryRequired(L10n.text("固定 runtime/shared prefix 尚未就绪"))
         }
         do {
             return try await wineRuntimeProvider.acquireSharedPrefixLease()

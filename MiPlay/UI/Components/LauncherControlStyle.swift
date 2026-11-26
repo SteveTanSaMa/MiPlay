@@ -2,6 +2,7 @@ import SwiftUI
 
 enum LauncherControlMetrics {
     static let actionSize = CGSize(width: 220, height: 64)
+    static let titleFont = Font.title2.weight(.semibold)
     static let hoverScale: CGFloat = 1.04
 }
 
@@ -9,24 +10,23 @@ enum LauncherControlMetrics {
 struct LauncherActionLabel: View {
     let title: String
     let symbol: String?
-    var isLoading = false
 
     var body: some View {
         HStack(spacing: 8) {
-            if isLoading {
-                ProgressView()
-                    .controlSize(.small)
-            }
             if let symbol {
                 Image(systemName: symbol)
                     .font(.title3.weight(.semibold))
+                    .modifier(AdaptiveForegroundProtection())
                     .accessibilityHidden(true)
             }
             Text(title)
-                .font(.title2.weight(.semibold))
-                .lineLimit(1)
+                .font(LauncherControlMetrics.titleFont)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+                .multilineTextAlignment(.center)
+                .modifier(AdaptiveForegroundProtection(isText: true))
         }
-        .modifier(AdaptiveForegroundProtection())
+        .padding(.horizontal, 10)
     }
 }
 
@@ -60,12 +60,17 @@ struct LauncherGlassControlSurface: ViewModifier {
 
 /// The primary action keeps a full hit region and a centered hover surface.
 struct LauncherGlassButtonStyle: ButtonStyle {
+    let size: CGSize
     @State private var isHovered = false
     @Environment(\.isEnabled) private var isEnabled
 
+    init(size: CGSize = LauncherControlMetrics.actionSize) {
+        self.size = size
+    }
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .modifier(LauncherGlassControlSurface(isHovered: isHovered))
+            .modifier(LauncherGlassControlSurface(size: size, isHovered: isHovered))
             .onHover { isHovered = $0 && isEnabled }
             .onChange(of: isEnabled) { _, enabled in
                 if !enabled { isHovered = false }

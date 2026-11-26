@@ -7,8 +7,111 @@
 // - 原神直启 + 云平台参数（强制退出菜单只出现游戏自身）；
 // - staging 跳过未变化的重复拷贝；
 // - 官方图标的区服判定。
+import CoreGraphics
+import CryptoKit
+import Darwin
+import ImageIO
 import XCTest
 @testable import MiPlay
+
+@MainActor extension MiPlayCoreTests {
+    func testGameMemoryDiagnosticsCreatesPrivateAutomaticSessionsPerGame() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let first = try GameMemoryDiagnostics.prepare(supportDirectory: root, gameType: .zenlessZoneZero,
+            sessionID: id, graphics: .init(backend: .gptk, useDirectX12: true))
+        let other = try GameMemoryDiagnostics.prepare(supportDirectory: root, gameType: .genshinImpact,
+            sessionID: id, graphics: .init())
+        XCTAssertNotEqual(first.directoryURL, other.directoryURL)
+        XCTAssertEqual(first.environment["MIPLAY_MEMORY_DIRECTORY"], first.directoryURL.path)
+        XCTAssertEqual(first.environment["MIPLAY_MEMORY_SESSION"], id.uuidString)
+        XCTAssertEqual(first.environment["MIPLAY_MEMORY_GAME_ID"], "ZenlessZoneZero")
+        XCTAssertEqual(first.environment["MIPLAY_MEMORY_BACKEND"], "gptk")
+        XCTAssertEqual(first.environment["MIPLAY_MEMORY_DX12"], "1")
+        XCTAssertEqual(first.environment["MIPLAY_MEMORY_AUTOMATIC"], "1")
+        XCTAssertEqual(other.environment["MIPLAY_MEMORY_DX12"], "0")
+        XCTAssertNil(first.environment["MIPLAY_MEMORY_EXPERIMENT"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.directoryURL.appendingPathComponent("relief.request").path))
+        let manifestURL = first.directoryURL.appendingPathComponent("launch.json")
+        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        XCTAssertEqual(manifest["schemaVersion"] as? Int, 1)
+        XCTAssertEqual(manifest["sessionID"] as? String, id.uuidString)
+        XCTAssertEqual(manifest["useDirectX12"] as? Bool, true)
+        XCTAssertEqual(manifest["automaticMemoryRelief"] as? Bool, true)
+        for (url, permissions) in [(first.directoryURL, 0o700), (manifestURL, 0o600)] {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, permissions)
+        }
+        XCTAssertThrowsError(try GameMemoryDiagnostics.prepare(supportDirectory: root, gameType: .zenlessZoneZero,
+            sessionID: id, graphics: .init()), "An existing session must never be reused or overwrite evidence")
+    }
+
+    func testGameMemoryDiagnosticsCanExplicitlyPrepareObservationOnly() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try GameMemoryDiagnostics.prepare(supportDirectory: root, gameType: .zenlessZoneZero,
+            sessionID: UUID(), graphics: .init(), automaticRelief: false)
+        XCTAssertFalse(session.automaticRelief)
+        XCTAssertEqual(session.environment["MIPLAY_MEMORY_AUTOMATIC"], "0")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data(contentsOf: session.directoryURL.appendingPathComponent("launch.json"))) as? [String: Any])
+        XCTAssertEqual(json["automaticMemoryRelief"] as? Bool, false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.directoryURL.appendingPathComponent("relief.request").path))
+    }
+
+    func testGameMemoryDiagnosticsRejectsRedirectedOrPublicDiagnosticsDirectory() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outside = root.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let diagnostics = root.appendingPathComponent("Diagnostics")
+        try FileManager.default.createSymbolicLink(at: diagnostics, withDestinationURL: outside)
+        XCTAssertThrowsError(try GameMemoryDiagnostics.prepare(supportDirectory: root, gameType: .zenlessZoneZero,
+            sessionID: UUID(), graphics: .init()))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
+        try FileManager.default.removeItem(at: diagnostics)
+        try FileManager.default.createDirectory(at: diagnostics, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: diagnostics.path)
+        XCTAssertThrowsError(try GameMemoryDiagnostics.prepare(supportDirectory: root, gameType: .zenlessZoneZero,
+            sessionID: UUID(), graphics: .init()))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: diagnostics.path).isEmpty)
+    }
+
+    func testGameMemoryDiagnosticsRetainsActiveSessionAndBoundsInactiveHistory() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = Date(timeIntervalSince1970: 1_000)
+        let active = try GameMemoryDiagnostics.prepare(supportDirectory: root, gameType: .zenlessZoneZero,
+            sessionID: UUID(), graphics: .init(), now: base)
+        let lock = open(active.directoryURL.appendingPathComponent("session.lock").path,
+                        O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(lock, 0)
+        guard lock >= 0 else { return }
+        defer { flock(lock, LOCK_UN); close(lock) }
+        XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+        let other = try GameMemoryDiagnostics.prepare(supportDirectory: root, gameType: .genshinImpact,
+            sessionID: UUID(), graphics: .init(), now: base)
+        var sessions: [GameMemoryDiagnostics.Session] = []
+        for offset in 1...9 {
+            sessions.append(try GameMemoryDiagnostics.prepare(supportDirectory: root, gameType: .zenlessZoneZero,
+                sessionID: UUID(), graphics: .init(), now: base.addingTimeInterval(Double(offset))))
+            if offset == 1, let legacy = sessions.last {
+                let file = legacy.directoryURL.appendingPathComponent("launch.json")
+                var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+                json.removeValue(forKey: "automaticMemoryRelief")
+                try JSONSerialization.data(withJSONObject: json).write(to: file)
+            }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: active.directoryURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.directoryURL.path))
+        let retained = sessions.filter { FileManager.default.fileExists(atPath: $0.directoryURL.path) }
+        XCTAssertEqual(retained.map(\.sessionID), Array(sessions.suffix(GameMemoryDiagnostics.retainedInactiveSessions + 1)).map(\.sessionID))
+        // Current preparation is excluded until its game process obtains the lock.
+        let names = try FileManager.default.contentsOfDirectory(atPath: active.directoryURL.deletingLastPathComponent().path)
+        XCTAssertEqual(names.count, GameMemoryDiagnostics.retainedInactiveSessions + 2)
+    }
+}
 
 private actor LSFGToolInvocationRecorder {
     struct Call: Sendable {
@@ -72,23 +175,50 @@ private actor LSFGToolInvocationRecorder {
         let polluted = ["PATH": "/usr/bin", "WINEPREFIX": "/fixture/prefix", "LANG": "zh_CN.UTF-8",
                         "MTL_DEBUG_LAYER": "1", "METAL_DEVICE_WRAPPER_TYPE": "1",
                         "DYLD_INSERT_LIBRARIES": "/old/injection.dylib", "LSFGM_MULTIPLIER": "4",
-                        "MIPLAY_LSFG_LIBRARY": "/old/relay.dylib", "DISABLE_LSFGM": "1"]
+                        "MIPLAY_LSFG_LIBRARY": "/old/relay.dylib", "DISABLE_LSFGM": "1",
+                        "MIPLAY_GAME_EXECUTABLE": "/old/game.exe", "MIPLAY_WAIT_WINESERVER": "/old/wineserver",
+                        "MIPLAY_FIRST_FRAME_PATH": "/old/first-frame",
+                        "MIPLAY_MEMORY_DIRECTORY": "/old/memory", "MIPLAY_MEMORY_EXPERIMENT": "1",
+                        "MIPLAY_MEMORY_AUTOMATIC": "1"]
         let off = try ApplicationLauncher.launchServicesEnvironment(ProcessManager.filteredChildEnvironment(base: polluted))
         XCTAssertEqual(off[ApplicationLauncher.runtimeVariableAllowlistKey], "", "Even LSFG/HUD off must override an inherited marker")
         XCTAssertEqual(off["WINEPREFIX"], "/fixture/prefix")
         XCTAssertNil(off["MTL_DEBUG_LAYER"])
         XCTAssertNil(off["MIPLAY_LSFG_LIBRARY"])
+        XCTAssertNil(off["MIPLAY_GAME_EXECUTABLE"])
+        XCTAssertNil(off["MIPLAY_WAIT_WINESERVER"])
+        XCTAssertNil(off["MIPLAY_FIRST_FRAME_PATH"])
+        XCTAssertNil(off["MIPLAY_MEMORY_DIRECTORY"])
+        XCTAssertNil(off["MIPLAY_MEMORY_EXPERIMENT"])
+        XCTAssertNil(off["MIPLAY_MEMORY_AUTOMATIC"])
 
         let prepared = ["MTL_HUD_ENABLED": "1", "LSFGM_METAL": "1", "LSFGM_MULTIPLIER": "2",
                         "MIPLAY_LSFG_LIBRARY": "/verified/lsfg.dylib", "DYLD_TEST_EXPLICIT_VALUE": "kept",
+                        "MIPLAY_GAME_EXECUTABLE": "/verified/game.exe", "MIPLAY_WAIT_WINESERVER": "/verified/wineserver",
+                        "MIPLAY_FIRST_FRAME_PATH": "/verified/first-frame", "MIPLAY_MEMORY_DIRECTORY": "/verified/memory",
+                        "MIPLAY_MEMORY_AUTOMATIC": "1",
                         "LANG": "zh_CN.UTF-8", "WINEPREFIX": "/fixture/prefix",
                         ApplicationLauncher.runtimeVariableAllowlistKey: "MTL_DEBUG_LAYER"]
         let configured = try ApplicationLauncher.launchServicesEnvironment(prepared)
         XCTAssertEqual(configured[ApplicationLauncher.runtimeVariableAllowlistKey],
-                       "DYLD_TEST_EXPLICIT_VALUE,LSFGM_METAL,LSFGM_MULTIPLIER,MIPLAY_LSFG_LIBRARY,MTL_HUD_ENABLED")
+                       "DYLD_TEST_EXPLICIT_VALUE,LSFGM_METAL,LSFGM_MULTIPLIER,MIPLAY_FIRST_FRAME_PATH,MIPLAY_GAME_EXECUTABLE,MIPLAY_LSFG_LIBRARY,MIPLAY_MEMORY_AUTOMATIC,MIPLAY_MEMORY_DIRECTORY,MIPLAY_WAIT_WINESERVER,MTL_HUD_ENABLED")
         for (key, value) in prepared where key != ApplicationLauncher.runtimeVariableAllowlistKey {
             XCTAssertEqual(configured[key], value)
         }
+        let inheritedRenderer = ["DYLD_LIBRARY_PATH": "/old/renderer", "MIPLAY_VKD3D_LIBRARY_PATH": "/old/relay",
+                                 "VK_DRIVER_FILES": "/old/icd", "VKD3D_CONFIG_FILE": "Z:/old/vkd3d.conf",
+                                 "DXVK_CONFIG_FILE": "Z:/old/dxvk.conf", "MVK_CONFIG_LOG_LEVEL": "2", "MallocSpaceEfficient": "1"]
+        let neutral = ProcessManager.filteredChildEnvironment(base: inheritedRenderer)
+        XCTAssertTrue(neutral.isEmpty)
+        let renderer = ["MIPLAY_VKD3D_LIBRARY_PATH": "/verified/renderer",
+                        "VK_DRIVER_FILES": "/verified/icd", "VKD3D_CONFIG_FILE": "Z:/verified/vkd3d.conf",
+                        "DXVK_CONFIG_FILE": "Z:/verified/dxvk.conf", "MallocSpaceEfficient": "0"]
+        let rendererLaunch = try ApplicationLauncher.launchServicesEnvironment(
+            renderer.merging(["DYLD_LIBRARY_PATH": "/unrelayed"]) { value, _ in value }
+        )
+        XCTAssertNil(rendererLaunch["DYLD_LIBRARY_PATH"])
+        XCTAssertEqual(rendererLaunch[ApplicationLauncher.runtimeVariableAllowlistKey], renderer.keys.sorted().joined(separator: ","))
+        for (key, value) in renderer { XCTAssertEqual(rendererLaunch[key], value) }
         for invalid in ["MTL_BAD,LSFGM_MULTIPLIER", "MTL_BAD=VALUE", "LSFGM_BAD\nKEY", "DYLD_BAD\0KEY", "METAL_非法",
                         "MIPLAY_LSFG_" + String(repeating: "A", count: 256)] {
             XCTAssertThrowsError(try ApplicationLauncher.launchServicesEnvironment([invalid: "1"]), invalid)
@@ -457,7 +587,7 @@ private actor LSFGToolInvocationRecorder {
         print("LSFG_LAUNCHSERVICES_EVIDENCE \(sessionRoot.path)")
         try await LSFGResources.importShaderPackage(from: URL(fileURLWithPath: shaderPath), into: support,
                                                     components: LSFGResources.componentDirectory)
-        let bundle = try XCTUnwrap(LaunchCompatibilityEnvironment.prepareAppBundle(
+        let bundle = try XCTUnwrap(GameAppRegistration.prepareAppBundle(
             gameType: .genshinImpact, assetRootURL: support.appendingPathComponent("RuntimeAssets")))
         let launcher = ApplicationLauncher(), processManager = ProcessManager()
         let base = ManagedWineLocale.environment(adding: [
@@ -581,7 +711,7 @@ private actor LSFGToolInvocationRecorder {
             let wine = bin.appendingPathComponent("wine")
             try """
             #!/bin/sh
-            printf '%s|%s|%s|%s|%s|%s|%s\\n' "$*" "$LANG" "$LC_ALL" "$LC_CTYPE" "$LC_MESSAGES" "$LANGUAGE" "$WINEPREFIX" >> \(GameLaunchPreparation.shellQuote(record.path))
+            printf '%s|%s|%s|%s|%s|%s|%s\\n' "$*" "$LANG" "$LC_ALL" "$LC_CTYPE" "$LC_MESSAGES" "$LANGUAGE" "$WINEPREFIX" >> \(shellQuote(record.path))
             case "$1" in
               --version) printf 'wine-fixture\\n' ;;
               wineboot) /bin/mkdir -p "$WINEPREFIX/drive_c" "$WINEPREFIX/dosdevices" ;;
@@ -685,7 +815,8 @@ private actor LSFGToolInvocationRecorder {
         XCTAssertFalse(genshin.cleansWebviewRegistry)
         XCTAssertFalse(genshin.requiresVendorExtensions)
         XCTAssertFalse(genshin.usesStarRailVendorRegistry)
-        XCTAssertFalse(genshin.usesStarRailNetworkWindow)
+        XCTAssertTrue(genshin.supportsNativeDualSenseHaptics)
+        XCTAssertFalse(genshin.requiresDInputCompatibility)
 
         let starRail = LaunchCompatibilityEnvironment.profile(for: .honkaiStarRail)
         XCTAssertEqual(starRail.route, .jadeite)
@@ -693,7 +824,8 @@ private actor LSFGToolInvocationRecorder {
         XCTAssertTrue(starRail.cleansWebviewRegistry)
         XCTAssertTrue(starRail.requiresVendorExtensions)
         XCTAssertTrue(starRail.usesStarRailVendorRegistry)
-        XCTAssertTrue(starRail.usesStarRailNetworkWindow)
+        XCTAssertFalse(starRail.supportsNativeDualSenseHaptics)
+        XCTAssertTrue(starRail.requiresDInputCompatibility)
 
         let zenless = LaunchCompatibilityEnvironment.profile(for: .zenlessZoneZero)
         XCTAssertEqual(zenless.route, .steamStub)
@@ -701,7 +833,8 @@ private actor LSFGToolInvocationRecorder {
         XCTAssertTrue(zenless.cleansWebviewRegistry)
         XCTAssertFalse(zenless.requiresVendorExtensions)
         XCTAssertFalse(zenless.usesStarRailVendorRegistry)
-        XCTAssertFalse(zenless.usesStarRailNetworkWindow)
+        XCTAssertTrue(zenless.supportsNativeDualSenseHaptics)
+        XCTAssertFalse(zenless.requiresDInputCompatibility)
     }
 
     func testYAAGLGameLaunchProfilesKeepGameSpecificSynchronization() {
@@ -750,29 +883,195 @@ private actor LSFGToolInvocationRecorder {
         XCTAssertEqual(GameLaunchPreparation.webviewRegistryKeys(for: .honkaiStarRail).count, 2)
     }
 
-    func testStarRailNetworkWindowRestoresOnlyOwnedLinesWithoutSystemHosts() async throws {
-        let root = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let hosts = root.appendingPathComponent("hosts fixture's file")
-        let original = "127.0.0.1 localhost\n0.0.0.0 globaldp-prod-cn01.bhsr.com # someone else\n"
-        try original.write(to: hosts, atomically: true, encoding: .utf8)
-        let script = GameLaunchPreparation.networkWindowScript(hostsPath: hosts.path, token: "TEST", duration: 0.3)
-        let manager = ProcessManager()
-        _ = try await manager.launchAndWait(executablePath: "/bin/sh", arguments: ["-c", script], timeout: 5)
-        XCTAssertTrue(try String(contentsOf: hosts, encoding: .utf8).contains("MiPlay-HSR-TEST"))
-        try await Task.sleep(for: .milliseconds(700))
-        let restored = try String(contentsOf: hosts, encoding: .utf8)
-        XCTAssertFalse(restored.contains("MiPlay-HSR-TEST"))
-        XCTAssertTrue(restored.contains(original))
+    func testZZZLaunchPreflightRecoversInterruptedVulkanStagingUnderExclusiveLease() async throws {
+        try XCTSkipUnless(WineRuntimeVariant.wine1122X86_64.isAvailable())
+        let gameRoot = try makeTemporaryDirectory()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: gameRoot) }
+        let relativePath = "ZenlessZoneZero_Data/Plugins/x86_64/vulkan-1.dll"
+        let dll = gameRoot.appendingPathComponent(relativePath)
+        let legacyBackup = dll.appendingPathExtension("bak")
+        let managedBackup = dll.appendingPathExtension("miplay-launch-bak")
+        try fm.createDirectory(at: dll.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let executable = Data("fixture game executable".utf8)
+        let official = Data("fixture Vulkan loader".utf8)
+        try executable.write(to: gameRoot.appendingPathComponent("ZenlessZoneZero.exe"))
+        try official.write(to: legacyBackup)
+        try Data("[General]\ngame_version=3.3.0\n".utf8).write(to: gameRoot.appendingPathComponent("config.ini"))
+        var manifest = Data()
+        for (name, bytes) in [("ZenlessZoneZero.exe", executable), (relativePath, official)] {
+            let entry = VersionChecker.PkgVersionEntry(remoteName: name, fileSize: Int64(bytes.count),
+                md5: Insecure.MD5.hash(data: bytes).lowercaseHexString)
+            manifest.append(try JSONEncoder().encode(entry))
+            manifest.append(0x0a)
+        }
+        try manifest.write(to: gameRoot.appendingPathComponent("pkg_version"))
+        let type = GameType.zenlessZoneZero
+        let location = GameLocation(gameID: type.rawValue, bookmarkData: Data([1]), lastKnownPath: gameRoot.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: type.rawValue, type: type, location: location, state: .installed, version: "3.3.0",
+                        lastLaunchDate: nil, solutionApplications: [])
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: gameRoot, isStale: false) }, refresh: { _, _ in Data([1]) },
+            startAccessing: { _ in true }, stopAccessing: { _ in }))
+        let fs = await fixture.registry.fileSystemRepository
+        let validator = PreLaunchValidator(fileSystemRepository: fs,
+            systemDetector: SystemEnvironmentDetector { _ in (free: UInt64.max, total: UInt64.max) },
+            wineRuntimeProvider: WineRuntimeProvider(processManager: ProcessManager(), fileSystemRepository: fs),
+            wineVersionManager: fixture.wineManager, integrityVerifier: FileIntegrityVerifier(fileSystemRepository: fs))
+        let renderer = GraphicsLaunchSettings(useDirectX12: true, runtimeVariant: .wine1122X86_64)
+
+        // A live reader must prevent renaming a file in the installation.
+        do {
+            let other = try XCTUnwrap(GameInstallationLease.acquireIfAvailable(at: gameRoot, access: .play))
+            let blocked = await validator.validateForLaunch(game: game, graphicsSettings: renderer)
+            XCTAssertFalse(blocked.result.isPassed)
+            XCTAssertFalse(fm.fileExists(atPath: dll.path))
+            XCTAssertEqual(try Data(contentsOf: legacyBackup), official)
+            withExtendedLifetime(other) {}
+        }
+        for backup in [legacyBackup, managedBackup] {
+            if backup == managedBackup { try fm.moveItem(at: dll, to: managedBackup) }
+            let attempt = await validator.validateForLaunch(game: game, graphicsSettings: renderer)
+            XCTAssertTrue(attempt.result.isPassed, attempt.result.errors.map(\.localizedDescription).joined(separator: "\n"))
+            XCTAssertEqual(attempt.lease?.access, .install)
+            XCTAssertEqual(try Data(contentsOf: dll), official)
+            XCTAssertFalse(fm.fileExists(atPath: backup.path))
+        }
+
+        // A different external backup must survive a valid launch. If the official DLL
+        // subsequently disappears, this backup must never satisfy integrity checking.
+        let foreign = Data(repeating: 0x42, count: official.count)
+        try foreign.write(to: legacyBackup)
+        do {
+            let attempt = await validator.validateForLaunch(game: game, graphicsSettings: renderer)
+            XCTAssertTrue(attempt.result.isPassed)
+            XCTAssertEqual(try Data(contentsOf: dll), official)
+            XCTAssertEqual(try Data(contentsOf: legacyBackup), foreign)
+        }
+        try fm.removeItem(at: dll)
+        let missing = await validator.validateForLaunch(game: game, graphicsSettings: renderer)
+        XCTAssertFalse(missing.result.isPassed)
+        XCTAssertTrue(missing.result.errors.contains { $0.localizedDescription.contains(relativePath) })
+        XCTAssertFalse(fm.fileExists(atPath: dll.path))
+        XCTAssertEqual(try Data(contentsOf: legacyBackup), foreign)
     }
 
-    func testStarRailAuthorizationScriptCompilesWithoutExecutingIt() async throws {
+    private func makeStarRailTemporaryFileFixture() throws -> (root: URL, game: URL, assets: URL, files: [URL]) {
         let root = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let source = root.appendingPathComponent("authorize.applescript")
-        try GameLaunchPreparation.networkAuthorizationScript(token: UUID().uuidString).write(to: source, atomically: true, encoding: .utf8)
-        _ = try await ProcessManager().launchAndWait(executablePath: "/usr/bin/osacompile", arguments: ["-o", root.appendingPathComponent("compiled.scpt").path, source.path], timeout: 10)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("compiled.scpt").path))
+        let game = root.appendingPathComponent("Star Rail")
+        let plugins = game.appendingPathComponent("StarRail_Data/Plugins/x86_64")
+        let assets = root.appendingPathComponent("assets")
+        try FileManager.default.createDirectory(at: plugins, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: assets.appendingPathComponent("jadeite"), withIntermediateDirectories: true)
+        for name in LaunchCompatibilityEnvironment.jadeiteFileNames {
+            try Data(name.utf8).write(to: assets.appendingPathComponent("jadeite/\(name)"))
+        }
+        let files = ["vulkan-1.dll", "unrelated.exe"].map { plugins.appendingPathComponent($0) }
+        var manifest = Data()
+        for file in files {
+            let bytes = Data("official \(file.lastPathComponent)".utf8)
+            try bytes.write(to: file)
+            let entry = VersionChecker.PkgVersionEntry(remoteName: "StarRail_Data/Plugins/x86_64/\(file.lastPathComponent)",
+                fileSize: Int64(bytes.count), md5: Insecure.MD5.hash(data: bytes).lowercaseHexString)
+            manifest.append(try JSONEncoder().encode(entry))
+            manifest.append(0x0a)
+        }
+        try manifest.write(to: game.appendingPathComponent("pkg_version"))
+        return (root, game, assets, files)
+    }
+
+    func testStarRailStagesVulkanAndRestoresWithoutReplacingConflictingFiles() throws {
+        let fixture = try makeStarRailTemporaryFileFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let originalBytes = try fixture.files.map { try Data(contentsOf: $0) }
+        let staging = LaunchCompatibilityEnvironment.stage(gameType: .honkaiStarRail, gameDirectory: fixture.game,
+            prefixURL: fixture.root.appendingPathComponent("prefix"), runtimeRootURL: fixture.root.appendingPathComponent("wine"),
+            assetRootURL: fixture.assets, stageRenderer: false)
+        XCTAssertTrue(LaunchCompatibilityEnvironment.missingRequiredLaunchAssets(for: .honkaiStarRail, staging: staging).isEmpty)
+        XCTAssertEqual(staging.stagedGameFiles.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.files[0].path))
+        XCTAssertEqual(try Data(contentsOf: fixture.files[1]), originalBytes[1])
+        let externalChange = Data("external replacement".utf8)
+        try externalChange.write(to: fixture.files[0])
+        let pending = LaunchCompatibilityEnvironment.restore(staging.stagedGameFiles)
+        XCTAssertEqual(pending.count, 1)
+        let pendingFile = try XCTUnwrap(pending.first)
+        XCTAssertEqual(try Data(contentsOf: fixture.files[0]), externalChange)
+        XCTAssertEqual(try Data(contentsOf: fixture.files[1]), originalBytes[1])
+        XCTAssertEqual(try Data(contentsOf: pendingFile.backupURL), originalBytes[0])
+        try FileManager.default.removeItem(at: fixture.files[0])
+        XCTAssertTrue(LaunchCompatibilityEnvironment.restore(pending).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: fixture.files[0]), originalBytes[0])
+    }
+
+    func testStarRailTemporaryFileCollisionPreservesPreviousBackupAndAllowsPartialRollback() throws {
+        let fixture = try makeStarRailTemporaryFileFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let backup = URL(fileURLWithPath: fixture.files[0].path + ".miplay-launch-bak")
+        let previous = Data("previous launch backup".utf8)
+        try previous.write(to: backup)
+        let original = try Data(contentsOf: fixture.files[0])
+        let staging = LaunchCompatibilityEnvironment.stage(gameType: .honkaiStarRail, gameDirectory: fixture.game,
+            prefixURL: fixture.root.appendingPathComponent("prefix"), runtimeRootURL: fixture.root.appendingPathComponent("wine"),
+            assetRootURL: fixture.assets, stageRenderer: false)
+        XCTAssertEqual(LaunchCompatibilityEnvironment.missingRequiredLaunchAssets(for: .honkaiStarRail, staging: staging),
+                       ["StarRail_Data/Plugins/x86_64/vulkan-1.dll"])
+        XCTAssertEqual(try Data(contentsOf: backup), previous)
+        XCTAssertEqual(try Data(contentsOf: fixture.files[0]), original)
+        XCTAssertTrue(staging.stagedGameFiles.isEmpty)
+        XCTAssertTrue(LaunchCompatibilityEnvironment.restore(staging.stagedGameFiles).isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.files[1].path))
+    }
+
+    func testStarRailPreflightRestoresVerifiedCurrentAndLegacyBackupsAndRejectsInvalidOnes() throws {
+        for suffix in [".miplay-launch-bak", ".yaagl-cx-bak", ".bak"] {
+            let fixture = try makeStarRailTemporaryFileFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let target = fixture.files[0]
+            let bytes = try Data(contentsOf: target)
+            let backup = URL(fileURLWithPath: target.path + suffix)
+            try FileManager.default.moveItem(at: target, to: backup)
+            let restored = try LaunchCompatibilityEnvironment.restoreGameFilesBeforeVerification(gameType: .honkaiStarRail,
+                                                                                                  gameDirectory: fixture.game)
+            XCTAssertTrue(restored)
+            XCTAssertEqual(try Data(contentsOf: target), bytes)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+            try FileManager.default.removeItem(at: target)
+            let invalid = Data(repeating: 0x41, count: bytes.count)
+            try invalid.write(to: backup)
+            XCTAssertThrowsError(try LaunchCompatibilityEnvironment.restoreGameFilesBeforeVerification(gameType: .honkaiStarRail,
+                                                                                                        gameDirectory: fixture.game))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+            XCTAssertEqual(try Data(contentsOf: backup), invalid)
+            try FileManager.default.removeItem(at: backup)
+            try FileManager.default.createSymbolicLink(at: backup, withDestinationURL: fixture.files[1])
+            XCTAssertThrowsError(try LaunchCompatibilityEnvironment.restoreGameFilesBeforeVerification(gameType: .honkaiStarRail,
+                                                                                                        gameDirectory: fixture.game))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        }
+    }
+
+    func testStarRailRejectsSymlinkedHelperDirectories() throws {
+        let fixture = try makeStarRailTemporaryFileFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let plugins = fixture.files[0].deletingLastPathComponent()
+        let external = fixture.root.appendingPathComponent("External Plugins")
+        try FileManager.default.moveItem(at: plugins, to: external)
+        try FileManager.default.createSymbolicLink(at: plugins, withDestinationURL: external)
+        let staging = LaunchCompatibilityEnvironment.stage(gameType: .honkaiStarRail, gameDirectory: fixture.game,
+            prefixURL: fixture.root.appendingPathComponent("prefix"), runtimeRootURL: fixture.root.appendingPathComponent("wine"),
+            assetRootURL: fixture.assets, stageRenderer: false)
+        XCTAssertEqual(LaunchCompatibilityEnvironment.missingRequiredLaunchAssets(for: .honkaiStarRail, staging: staging).count, 1)
+        XCTAssertTrue(staging.stagedGameFiles.isEmpty)
+        for file in fixture.files { XCTAssertTrue(FileManager.default.fileExists(atPath: file.path)) }
+        let original = external.appendingPathComponent("vulkan-1.dll")
+        let backup = external.appendingPathComponent("vulkan-1.dll.miplay-launch-bak")
+        try FileManager.default.moveItem(at: original, to: backup)
+        XCTAssertThrowsError(try LaunchCompatibilityEnvironment.restoreGameFilesBeforeVerification(gameType: .honkaiStarRail,
+                                                                                                    gameDirectory: fixture.game))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backup.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
     }
 
     func testStarRailVendorRegistryPreparationUsesManagedPrefixAndPropagatesFailure() async throws {
@@ -810,7 +1109,7 @@ private actor LSFGToolInvocationRecorder {
         let marker = root.appendingPathComponent("waited")
         let status = root.appendingPathComponent("status")
         try "#!/bin/sh\nexit 0\n".write(to: wine, atomically: true, encoding: .utf8)
-        try "#!/bin/sh\nsleep 0.3\nprintf '%s' \"$1\" > \(GameLaunchPreparation.shellQuote(marker.path))\n".write(to: server, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nsleep 0.3\nprintf '%s' \"$1\" > \(shellQuote(marker.path))\n".write(to: server, atomically: true, encoding: .utf8)
         for file in [wine, server] { try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path) }
         let process = ProcessManager()
         _ = try await process.launchAndWait(executablePath: helper.path, arguments: [wine.path, "fake-game"], environment: ["MIPLAY_WAIT_WINESERVER": server.path, "MIPLAY_LAUNCH_STATUS": status.path], timeout: 5)
@@ -987,14 +1286,15 @@ private actor LSFGToolInvocationRecorder {
     func testGameEnvironmentSettingsRegistryAndEnvironmentValues() {
         XCTAssertEqual(
             GameEnvironmentSettings(retinaMode: true, leftCommandIsCtrl: false).registryValues,
-            ["RetinaMode": "y", "LeftCommandIsCtrl": "n"]
+            ["RetinaMode": "y", "LeftCommandIsCtrl": "n", "AllowImmovableWindows": "n", "CursorClippingLocksWindows": "n"]
         )
         XCTAssertEqual(
             GameEnvironmentSettings(retinaMode: false, leftCommandIsCtrl: true).registryValues,
-            ["RetinaMode": "n", "LeftCommandIsCtrl": "y"]
+            ["RetinaMode": "n", "LeftCommandIsCtrl": "y", "AllowImmovableWindows": "n", "CursorClippingLocksWindows": "n"]
         )
         // 默认保持 MiPlay 既有行为：Retina 开、左 Command 不映射、HUD 关（YAAGL 的 Retina 默认相反）。
-        XCTAssertEqual(GameEnvironmentSettings().registryValues, ["RetinaMode": "y", "LeftCommandIsCtrl": "n"])
+        XCTAssertEqual(GameEnvironmentSettings().registryValues,
+                       ["RetinaMode": "y", "LeftCommandIsCtrl": "n", "AllowImmovableWindows": "n", "CursorClippingLocksWindows": "n"])
         XCTAssertEqual(GameEnvironmentSettings().environmentVariables, [:])
 
         // Metal HUD 通过启动环境变量下发；只开 HUD，使用系统默认面板
@@ -1005,7 +1305,7 @@ private actor LSFGToolInvocationRecorder {
         )
 
         // AppData 往返保留设置。
-        let settings = GameEnvironmentSettings(metalHUD: true, fpsUnlock: true, retinaMode: false, leftCommandIsCtrl: true)
+        let settings = GameEnvironmentSettings(metalHUD: true, retinaMode: false, leftCommandIsCtrl: true)
         let data = AppData(gameEnvironmentSettings: settings)
         let decoded = try? JSONDecoder().decode(AppData.self, from: JSONEncoder().encode(data))
         XCTAssertEqual(decoded?.gameEnvironmentSettings, settings)
@@ -1099,7 +1399,47 @@ private actor LSFGToolInvocationRecorder {
         XCTAssertEqual(zzz.arguments, ["Z:\\tmp\\game\\ZenlessZoneZero.exe"])
         let hsr = LaunchCompatibilityEnvironment.launchInvocation(gameType: .honkaiStarRail, executablePath: "/tmp/Star Rail/StarRail.exe", prefixURL: prefixURL)
         XCTAssertTrue(hsr.program.hasSuffix("\\MiPlay\\Jadeite\\jadeite.exe"))
-        XCTAssertEqual(hsr.arguments, ["Z:\\tmp\\Star Rail\\StarRail.exe"])
+        XCTAssertEqual(hsr.arguments, ["Z:\\tmp\\Star Rail\\StarRail.exe", "--", "-disable-gpu-skinning"])
+    }
+
+    func testDirectX12LaunchArgumentsRequireZZZAndCapableRendererAndFollowGameExecutable() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagedPrefix = root.appendingPathComponent("staged-prefix")
+        let barePrefix = root.appendingPathComponent("bare-prefix")
+        let steam = stagedPrefix.appendingPathComponent("drive_c/windows/system32/steam.exe")
+        try FileManager.default.createDirectory(at: steam.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: steam)
+        XCTAssertEqual(LaunchCompatibilityEnvironment.profile(for: .zenlessZoneZero).directX12LaunchArgument, "-use-d3d12")
+        XCTAssertNil(LaunchCompatibilityEnvironment.profile(for: .genshinImpact).directX12LaunchArgument)
+        XCTAssertNil(LaunchCompatibilityEnvironment.profile(for: .honkaiStarRail).directX12LaunchArgument)
+
+        for gameType in GameType.allCases {
+            let executable = "/tmp/game/\(gameType.rawValue).exe"
+            for prefix in [stagedPrefix, barePrefix] {
+                let baseline = LaunchCompatibilityEnvironment.launchInvocation(
+                    gameType: gameType, executablePath: executable, prefixURL: prefix
+                )
+                for renderer in GameRenderer.allCases {
+                    for requested in [false, true] {
+                        let invocation = LaunchCompatibilityEnvironment.launchInvocation(
+                            gameType: gameType, executablePath: executable, prefixURL: prefix,
+                            renderer: renderer, useDirectX12: requested
+                        )
+                        let enabled = gameType == .zenlessZoneZero && renderer != .dxmt && requested
+                        XCTAssertEqual(invocation.program, baseline.program)
+                        XCTAssertEqual(invocation.arguments, baseline.arguments + (enabled ? ["-use-d3d12"] : []),
+                                       "\(gameType), \(renderer), requested=\(requested), staged=\(prefix == stagedPrefix)")
+                        XCTAssertFalse(invocation.arguments.contains("-force-d3d11"))
+                        if enabled {
+                            XCTAssertEqual(invocation.arguments, prefix == stagedPrefix
+                                           ? ["Z:\\tmp\\game\\ZenlessZoneZero.exe", "-use-d3d12"]
+                                           : ["-use-d3d12"])
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - staging 跳过未变化拷贝
@@ -1279,7 +1619,7 @@ private actor LSFGToolInvocationRecorder {
         )
     }
 
-    // MARK: - 启动准备阶段（全屏遮罩）
+    // MARK: - 启动准备阶段
 
     func testStartupChecksLocatedGameEvenWhenLegacyPreferenceWasDisabled() async throws {
         let key = "gameUpdateNotificationsEnabled"
@@ -1321,40 +1661,54 @@ private actor LSFGToolInvocationRecorder {
     func testWinePreparationRateLimitFailureHasReadableMessage() {
         let detail = "Wine 来源 officialGitHub 的 API 访问被拒绝: forbidden; response={\"message\":\"API rate limit exceeded for 192.0.2.1\"}; rateLimitRemaining=0; rateLimitReset=1793609721"
         let message = WinePreparationFailurePresentation.message(detail)
-        XCTAssertTrue(message.contains("GitHub 请求次数已达上限"))
-        XCTAssertTrue(message.contains("稍后重试"))
+        let rateLimit = "GitHub rate limit reached. Try again later. Devices sharing a public IP also share its request limit."
+        XCTAssertEqual(message, rateLimit)
         XCTAssertFalse(message.contains("192.0.2.1"))
-        XCTAssertEqual(WinePreparationFailurePresentation.message("磁盘空间不足"), "磁盘空间不足")
-        XCTAssertTrue(WinePreparationFailurePresentation.message("forbidden; rateLimitRemaining=0").contains("已达上限"))
+        XCTAssertEqual(WinePreparationFailurePresentation.message("磁盘空间不足"), "Free up disk space, then retry.")
+        XCTAssertEqual(WinePreparationFailurePresentation.message("forbidden; rateLimitRemaining=0"), rateLimit)
+        XCTAssertEqual(WinePreparationFailurePresentation.message("Serveur inaccessible"), "Wine setup did not finish. Select Retry to try again.")
     }
 
-    func testStartupPreparationOverlayCoversMainWindowFromFirstFrame() async throws {
+    func testStartupPreparationProjectsProgressSeparatelyFromPrimaryAction() async throws {
         let fixture = try await makeScheduler()
         let viewModel = LibraryViewModel(
             gameRegistry: fixture.registry,
             launchOrchestrator: fixture.launchOrchestrator,
-            // 不注入媒体服务：本用例只验证阶段与遮罩，避免真实下载/转码拖慢测试。
+            // 不注入媒体服务，避免真实下载与转码。
             backgroundMediaService: nil,
             persistenceStore: fixture.persistence,
             taskScheduler: fixture.scheduler,
             logWriter: fixture.logger
         )
 
-        // 首帧（initialize 之前）：阶段初值即"准备 Wine"，遮罩必须已经覆盖主页。
-        // 这正是旧实现在冷启动时缺失的行为（旧条件依赖 backgroundMediaState 快照，
-        // 需要切换游戏才会刷新出遮罩）。
         XCTAssertEqual(viewModel.startupPhase, .preparingWine)
-        XCTAssertTrue(viewModel.isStartupPreparationVisible)
+        XCTAssertTrue(viewModel.isPreparingStartup)
+        XCTAssertNotNil(viewModel.startupOperationProgress)
+        XCTAssertNil(viewModel.startupFailureDetail)
+        XCTAssertFalse(viewModel.primaryButtonState.isEnabled)
+        XCTAssertFalse(viewModel.primaryButtonState.isLoading)
+        XCTAssertNil(viewModel.primaryButtonState.action)
+        XCTAssertNil(viewModel.primaryOperationProgress)
+        XCTAssertNil(viewModel.primaryDetail)
 
         await viewModel.initialize()
 
-        // 两个阶段依次跑完后进入 ready，遮罩关闭。
         XCTAssertEqual(viewModel.startupPhase, .ready)
-        XCTAssertFalse(viewModel.isStartupPreparationVisible)
+        XCTAssertFalse(viewModel.isPreparingStartup)
+        XCTAssertFalse(viewModel.primaryButtonState.isLoading)
         XCTAssertNil(viewModel.startupDetail)
+        XCTAssertNil(viewModel.startupOperationProgress)
+        XCTAssertNil(viewModel.startupFailureDetail)
+        let startupLines = viewModel.startupLogLines
+        XCTAssertEqual(startupLines.filter { $0.step == "settings" }.map(\.status), [.running, .succeeded])
+        XCTAssertEqual(startupLines.filter { $0.step == "library" }.map(\.status), [.running, .succeeded])
+        XCTAssertFalse(startupLines.contains { $0.step == "wine" }, "No Wine setup was configured in this fixture")
+        let lineIDs = startupLines.map(\.id)
+        XCTAssertEqual(lineIDs, lineIDs.sorted())
+        XCTAssertEqual(Set(lineIDs).count, lineIDs.count)
     }
 
-    func testStartupMediaFinishesWhileWineIsStillPreparingAndWineFailureKeepsOverlay() async throws {
+    func testStartupMediaFinishesWhileWinePreparesAndStartupFailureOffersRetry() async throws {
         let fixture = try await makeScheduler(
             networkProvider: makeWineNetwork(metadataDelay: 3, catalogStatus: 403)
         )
@@ -1393,10 +1747,43 @@ private actor LSFGToolInvocationRecorder {
         }
         XCTAssertTrue(overlapped, "素材应在 Wine 尚未完成时准备完毕")
         XCTAssertEqual(viewModel.startupPhase, .preparingWine)
-        XCTAssertTrue(viewModel.isStartupPreparationVisible)
+        XCTAssertTrue(viewModel.isPreparingStartup)
         await initialization.value
         XCTAssertNotNil(viewModel.startupFailure)
-        XCTAssertTrue(viewModel.isStartupPreparationVisible, "素材已完成也不能放行失败的 Wine 环境")
+        XCTAssertTrue(viewModel.isPreparingStartup, "素材已完成也不能放行失败的 Wine 环境")
+        XCTAssertNotNil(viewModel.startupFailureDetail)
+        XCTAssertNil(viewModel.startupOperationProgress)
+        XCTAssertFalse(viewModel.primaryButtonState.isEnabled)
+        XCTAssertNil(viewModel.primaryButtonState.action)
+        XCTAssertNil(viewModel.primaryDetail)
+        let failedWineLines = viewModel.startupLogLines.filter { $0.step == "wine" }
+        XCTAssertEqual(failedWineLines.map(\.status), [.running, .failed])
+        XCTAssertTrue(failedWineLines.last?.message.isEmpty == false)
+
+        // Existing sessions resolve requests through this same mock protocol.
+        let archive = try makeWineArchive(fillerBytes: 0)
+        _ = try makeWineNetwork(archive: archive, metadataDelay: 0.25)
+        let retry = Task { await viewModel.retryStartupPreparation() }
+        let retryDeadline = ContinuousClock.now + .seconds(2)
+        while viewModel.startupFailureDetail != nil, ContinuousClock.now < retryDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(viewModel.startupFailureDetail)
+        XCTAssertNotNil(viewModel.startupOperationProgress)
+        XCTAssertNil(viewModel.primaryButtonState.action)
+        await retry.value
+
+        XCTAssertEqual(viewModel.startupPhase, .ready, viewModel.startupFailure ?? "")
+        XCTAssertFalse(viewModel.isPreparingStartup)
+        XCTAssertNil(viewModel.startupFailureDetail)
+        XCTAssertNil(viewModel.startupOperationProgress)
+        let retriedWineLines = viewModel.startupLogLines.filter { $0.step == "wine" }
+        XCTAssertEqual(retriedWineLines.map(\.status), [.running, .failed, .running, .succeeded])
+        XCTAssertEqual(Array(retriedWineLines.prefix(failedWineLines.count)), failedWineLines)
+        let setupTasks = await fixture.scheduler.allTaskSnapshots().filter { $0.type == .wineRuntimeSetup }
+        XCTAssertEqual(setupTasks.count, 2)
+        XCTAssertEqual(setupTasks.filter { $0.state == .failed }.count, 1)
+        XCTAssertEqual(setupTasks.filter { $0.state == .completed }.count, 1)
     }
 
     func testStartupShowsStillWhileVideoRunsAndPublishesFinishedVideoAfterGameSwitch() async throws {
@@ -1457,7 +1844,7 @@ private actor LSFGToolInvocationRecorder {
         await initialization.value
         XCTAssertTrue(enteredBeforeVideoCompleted, "Startup must not wait for the video encoder")
         XCTAssertEqual(model.startupPhase, .ready)
-        XCTAssertFalse(model.isStartupPreparationVisible)
+        XCTAssertFalse(model.isPreparingStartup)
         XCTAssertNotNil(model.backgroundMedia[.genshinImpact]?.imagePath)
         XCTAssertTrue(model.backgroundMedia[.genshinImpact]?.imagePath.hasSuffix("background.webp") == true)
         XCTAssertNil(model.backgroundMedia[.genshinImpact]?.videoPath)
@@ -1480,46 +1867,157 @@ private actor LSFGToolInvocationRecorder {
                         "Task completion must update non-selected games without another reload")
         XCTAssertEqual(model.selectedGameId, GameType.honkaiStarRail.rawValue)
         model.selectGame(id: GameType.genshinImpact.rawValue)
-        guard case .ready(_, let isVideo) = model.backgroundMediaState else {
-            return XCTFail("Switching back must display the completed video")
-        }
-        XCTAssertTrue(isVideo)
+        XCTAssertNotNil(model.backgroundMedia[.genshinImpact]?.videoPath,
+                        "Switching back must display the completed video")
     }
 
-    func testStartupWaitsForRemainingMediaWhenWineFinishesFirst() async throws {
-        MockURLProtocol.configure { _ in
-            .init(data: Data(), statusCode: 404, delay: 0.5)
+    func testStartupDisplaysCachedBackgroundBeforeAPIRespondsAndSwitchesWhenReady() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let replacementRequested = directory.appendingPathComponent("replacement-requested")
+        let metadata = Self.backgroundResponseJSON(groupIDs: ["new"])
+        let (model, fixture, previous) = try await makeCachedBackgroundStartup { request in
+            if request.url?.lastPathComponent == "getAllGameBasicInfo" {
+                return .init(data: metadata, delay: 1)
+            }
+            try? Data().write(to: replacementRequested)
+            return .init(data: Self.backgroundWebPFixture, delay: 0.5)
         }
+
+        await model.initialize()
+
+        XCTAssertEqual(model.startupPhase, .ready)
+        XCTAssertFalse(model.isPreparingStartup)
+        XCTAssertEqual(model.backgroundMedia[.genshinImpact]?.imagePath, previous.path)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !FileManager.default.fileExists(atPath: replacementRequested.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: replacementRequested.path))
+        let visibleWhileDownloading = try XCTUnwrap(model.backgroundMedia[.genshinImpact]?.imagePath)
+        XCTAssertFalse(visibleWhileDownloading.hasSuffix("/new/background.webp"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: visibleWhileDownloading)), Self.backgroundWebPFixture)
+
+        let tasks = await fixture.scheduler.allTaskSnapshots().filter { $0.type == .backgroundMediaLoad }
+        let replacement = try XCTUnwrap(tasks.first { $0.gameId == GameType.genshinImpact.rawValue })
+        for task in tasks { _ = try await waitForTask(task.id, scheduler: fixture.scheduler) }
+        let result = try await fixture.scheduler.taskSnapshot(id: replacement.id)
+        XCTAssertEqual(result.state, .completed)
+        let updated = try XCTUnwrap(model.backgroundMedia[.genshinImpact]?.imagePath)
+        XCTAssertTrue(updated.hasSuffix("/new/background.webp"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: updated)), Self.backgroundWebPFixture)
+    }
+
+    func testStartupKeepsCachedBackgroundWhenAPIRequestFails() async throws {
+        let (model, fixture, previous) = try await makeCachedBackgroundStartup { _ in
+            .init(data: Data(), statusCode: 503)
+        }
+
+        await model.initialize()
+
+        XCTAssertEqual(model.startupPhase, .ready)
+        _ = try await waitForStartupBackgroundTasks(fixture)
+        XCTAssertEqual(model.backgroundMedia[.genshinImpact]?.imagePath, previous.path)
+        XCTAssertEqual(try Data(contentsOf: previous), Self.backgroundWebPFixture)
+    }
+
+    func testStartupRestoresOldBackgroundAfterSameGroupReplacementFails() async throws {
+        let gameID = GameType.genshinImpact.rawValue
+        let metadata = Self.backgroundResponseJSON(
+            groupIDs: ["previous"], resourceURLs: ["previous": "https://example.com/replacement.webp"]
+        )
+        let (model, fixture, previous) = try await makeCachedBackgroundStartup { request in
+            if request.url?.lastPathComponent == "getAllGameBasicInfo" {
+                return .init(data: metadata)
+            }
+            return .init(data: Data(), statusCode: 503)
+        }
+
+        await model.initialize()
+        let results = try await waitForStartupBackgroundTasks(fixture)
+        let replacement = try XCTUnwrap(results.first { $0.gameId == gameID })
+        XCTAssertEqual(replacement.state, .failed)
+        let logDeadline = ContinuousClock.now + .seconds(2)
+        while !model.startupLogLines.contains(where: { $0.step == "background" && $0.status == .failed }),
+              ContinuousClock.now < logDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.startupLogLines.filter { $0.step == "background" }.map(\.status), [.background, .failed])
+        XCTAssertEqual(model.startupPhase, .ready, "A background refresh failure must not block launch")
+        XCTAssertNil(model.startupFailureDetail)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: previous.path), "The old group must have been reconciled")
+        let preserved = try XCTUnwrap(model.backgroundMedia[.genshinImpact]?.imagePath)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: preserved)), Self.backgroundWebPFixture)
+
+        let service = fixture.backgroundMediaService
+        await service.waitForRetainedBackgrounds(for: gameID)
+        let restarted = BackgroundMediaService(
+            mediaTranscoder: service.mediaTranscoder,
+            mediaCacheManager: service.mediaCacheManager,
+            networkProvider: service.networkProvider,
+            persistenceStore: fixture.persistence,
+            logWriter: fixture.logger
+        )
+        await restarted.loadSettings()
+        await restarted.restoreCachedMedia(preferredGameID: gameID)
+        guard case .ready(let restoredPath, false) = restarted.getMediaState(for: gameID) else {
+            return XCTFail("A new session must display the old background after the failed replacement")
+        }
+        XCTAssertEqual(restoredPath, preserved)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: restoredPath)), Self.backgroundWebPFixture)
+    }
+
+    private func waitForStartupBackgroundTasks(_ fixture: SchedulerFixture) async throws -> [ScheduledTask] {
+        let deadline = ContinuousClock.now + .seconds(5)
+        var tasks = [ScheduledTask]()
+        while ContinuousClock.now < deadline {
+            tasks = await fixture.scheduler.allTaskSnapshots().filter { $0.type == .backgroundMediaLoad }
+            if tasks.count == GameType.allCases.count { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(tasks.count, GameType.allCases.count)
+        var results = [ScheduledTask]()
+        for task in tasks { results.append(try await waitForTask(task.id, scheduler: fixture.scheduler)) }
+        return results
+    }
+
+    private func makeCachedBackgroundStartup(
+        respondingWith response: @escaping @Sendable (URLRequest) -> MockURLProtocol.Response
+    ) async throws -> (LibraryViewModel, SchedulerFixture, URL) {
+        MockURLProtocol.configure(handler: response)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
         let fixture = try await makeScheduler(
             networkProvider: NetworkDownloadProvider(session: URLSession(configuration: configuration))
         )
-        let viewModel = LibraryViewModel(
+        let gameID = GameType.genshinImpact.rawValue
+        let previousGroup = "previous"
+        try await fixture.persistence.updateAppData { data in
+            data.lastSelectedGame = gameID
+            data.lastCachedBackgroundIds[gameID] = previousGroup
+            data.backgroundModes[gameID] = BackgroundMediaService.BackgroundMode.static.rawValue
+        }
+        let service = fixture.backgroundMediaService
+        let previous = await service.cacheURL(
+            gameId: gameID, backgroundId: previousGroup, type: .background, ext: "webp"
+        )
+        try Self.backgroundWebPFixture.write(to: previous)
+        let fingerprint = BackgroundMediaService.BackgroundGroupFingerprint(
+            groupID: previousGroup, type: "BACKGROUND_TYPE_STATIC", version: previousGroup,
+            backgroundIdentity: "https://example.com/previous.webp", videoIdentity: nil, themeIdentity: nil
+        )
+        await service.persistCollectionFingerprint(
+            .init(sourceID: "hoyoPlay", groups: [fingerprint]), for: gameID
+        )
+        let model = LibraryViewModel(
             gameRegistry: fixture.registry,
             launchOrchestrator: fixture.launchOrchestrator,
-            backgroundMediaService: fixture.backgroundMediaService,
+            backgroundMediaService: service,
             persistenceStore: fixture.persistence,
             taskScheduler: fixture.scheduler,
             logWriter: fixture.logger
         )
-        // 无 Wine 依赖模拟 Wine 即时就绪；素材请求仍在网络等待中。
-        let initialization = Task { await viewModel.initialize() }
-        let deadline = ContinuousClock.now + .seconds(3)
-        while viewModel.startupPhase == .preparingWine, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        XCTAssertEqual(viewModel.startupPhase, .preparingMedia)
-        XCTAssertTrue(viewModel.isStartupPreparationVisible)
-        let running = await fixture.scheduler.allTaskSnapshots()
-        XCTAssertTrue(running.contains { $0.type == .backgroundMediaLoad && $0.state == .running })
-        await initialization.value
-        XCTAssertEqual(viewModel.startupPhase, .ready)
-        XCTAssertFalse(viewModel.isStartupPreparationVisible)
-        let finished = await fixture.scheduler.allTaskSnapshots()
-        XCTAssertFalse(finished.contains {
-            $0.type == .backgroundMediaLoad && ($0.state == .pending || $0.state == .running)
-        })
+        return (model, fixture, previous)
     }
 
     func testGameEnvironmentTogglesApplySynchronouslyAndPersist() async throws {
@@ -1537,17 +2035,15 @@ private actor LSFGToolInvocationRecorder {
         )
         await viewModel.loadSettings()
 
-        // 默认：HUD/超帧率关、Retina 开、左 Command 不映射（保持 MiPlay 既有行为）。
+        // 默认：HUD 关、Retina 开、左 Command 不映射。
         XCTAssertEqual(
             viewModel.gameEnvironmentSettings,
-            GameEnvironmentSettings(metalHUD: false, fpsUnlock: false, retinaMode: true, leftCommandIsCtrl: false)
+            GameEnvironmentSettings(metalHUD: false, retinaMode: true, leftCommandIsCtrl: false)
         )
 
-        // 四个开关同步生效（Toggle 不回弹）。
+        // 保留的开关同步生效（Toggle 不回弹）。
         viewModel.applyMetalHUD(true)
         XCTAssertTrue(viewModel.gameEnvironmentSettings.metalHUD)
-        viewModel.applyFPSUnlock(true)
-        XCTAssertTrue(viewModel.gameEnvironmentSettings.fpsUnlock)
         viewModel.applyRetinaMode(false)
         XCTAssertFalse(viewModel.gameEnvironmentSettings.retinaMode)
         viewModel.applyLeftCommandIsCtrl(true)
@@ -1557,7 +2053,6 @@ private actor LSFGToolInvocationRecorder {
         // HUD 环境变量在下次启动游戏时注入。
         let expected = GameEnvironmentSettings(
             metalHUD: true,
-            fpsUnlock: true,
             retinaMode: false,
             leftCommandIsCtrl: true
         )
@@ -1609,7 +2104,7 @@ private actor LSFGToolInvocationRecorder {
         // 24MB filler：让解压阶段有可观察的持续时间（小归档会瞬间完成）。
         let archive = try makeWineArchive(fillerBytes: 24 * 1024 * 1024)
         let fixture = try await makeScheduler(
-            networkProvider: makeWineNetwork(archive: archive, chunkDelay: 0.02)
+            networkProvider: makeWineNetwork(archive: archive, metadataDelay: 0.25, chunkDelay: 0.02)
         )
         let viewModel = LibraryViewModel(
             gameRegistry: fixture.registry,
@@ -1621,21 +2116,45 @@ private actor LSFGToolInvocationRecorder {
             wineVersionManager: fixture.wineManager
         )
 
-        let run = Task { await viewModel.initialize() }
+        let firstWindow = Task { await viewModel.initialize() }
+        var secondWindow: Task<LibraryViewModel.StartupPhase, Never>?
 
         // 采样启动准备进度：应出现多个不同的中间值（下载 0→1、解压 0→1）。
         var samples: [Double] = []
         var details: Set<String> = []
+        var sawDownloadAmount = false
+        let downloading = "Downloading Wine"
+        let extracting = "Extracting Wine"
         let deadline = Date().addingTimeInterval(20)
         while Date() < deadline {
-            if let progress = viewModel.startupProgress { samples.append(progress) }
-            if let detail = viewModel.startupDetail { details.insert(detail) }
             if viewModel.startupPhase == .ready || viewModel.startupFailure != nil { break }
+            if secondWindow == nil {
+                let tasks = await fixture.scheduler.allTaskSnapshots()
+                if tasks.contains(where: { $0.type == .wineRuntimeSetup && $0.state == .running }) {
+                    secondWindow = Task {
+                        await viewModel.initialize()
+                        return viewModel.startupPhase
+                    }
+                    await Task.yield()
+                    firstWindow.cancel()
+                }
+            }
+            if let operation = viewModel.startupOperationProgress {
+                details.insert(operation.title)
+                if let fraction = operation.fraction { samples.append(fraction) }
+                if operation.title == downloading, operation.transfer?.amount != nil { sawDownloadAmount = true }
+                if let speed = operation.transfer?.speed { XCTAssertTrue(speed.hasSuffix("/s")) }
+                if operation.title == extracting { XCTAssertNil(operation.transfer) }
+            }
             try await Task.sleep(for: .milliseconds(50))
         }
-        await run.value
+        await firstWindow.value
+        let phaseWhenSecondWindowReturns = await (try XCTUnwrap(secondWindow)).value
 
         XCTAssertEqual(viewModel.startupPhase, .ready, "启动准备应完成；失败原因: \(viewModel.startupFailure ?? "无")")
+        XCTAssertEqual(phaseWhenSecondWindowReturns, .ready, "另一个窗口必须等待同一项准备任务完成")
+        let setupTasks = await fixture.scheduler.allTaskSnapshots().filter { $0.type == .wineRuntimeSetup }
+        XCTAssertEqual(setupTasks.map(\.state), [.completed], "关闭首个窗口后应继续同一个 Wine 准备任务")
         let distinctIntermediates = Set(samples.filter { $0 > 0 && $0 < 1 })
         XCTAssertGreaterThanOrEqual(
             distinctIntermediates.count,
@@ -1643,55 +2162,118 @@ private actor LSFGToolInvocationRecorder {
             "下载/解压过程中必须发布多个不同的中间进度值，实际: \(samples)"
         )
         XCTAssertTrue(
-            details.contains { $0.contains("下载") },
+            details.contains(downloading),
             "下载阶段说明文字缺失，实际: \(details)"
         )
         XCTAssertTrue(
-            details.contains { $0.contains("解压") },
+            details.contains(extracting),
             "解压阶段说明文字缺失，实际: \(details)"
         )
+        XCTAssertTrue(sawDownloadAmount)
+        XCTAssertNil(viewModel.startupOperationProgress)
     }
 
     // MARK: - bundle 组装：图标挂载
 
+    private func syntheticGameIconData() throws -> Data {
+        let bitmap = try XCTUnwrap(CGContext(
+            data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        bitmap.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1))
+        bitmap.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        let image = try XCTUnwrap(bitmap.makeImage())
+        let bytes = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, "com.apple.icns" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return bytes as Data
+    }
+
     func testPrepareAppBundleAttachesCachedIcon() throws {
-        let assetRootURL = try makeTemporaryDirectory()
+        let supportRoot = try makeTemporaryDirectory()
+        let assetRootURL = supportRoot.appendingPathComponent("RuntimeAssets")
         let launcherRootURL = try makeTemporaryDirectory()
         defer {
-            try? FileManager.default.removeItem(at: assetRootURL)
+            try? FileManager.default.removeItem(at: supportRoot)
             try? FileManager.default.removeItem(at: launcherRootURL)
         }
         let launcherURL = launcherRootURL.appendingPathComponent("GameLauncher")
         try Data("launcher-binary".utf8).write(to: launcherURL)
 
         // 图标缓存存在（由 GameIconProvider 生成）→ bundle 必须带上 CFBundleIconFile。
-        let iconURL = LaunchCompatibilityEnvironment.iconCacheURL(
+        let iconURL = GameIconAssets.cacheURL(
             for: .genshinImpact,
             assetRootURL: assetRootURL
         )
+        let iconData = try syntheticGameIconData()
         try FileManager.default.createDirectory(
             at: iconURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        try Data("icns-bytes".utf8).write(to: iconURL)
+        try iconData.write(to: iconURL)
 
-        let bundle = try XCTUnwrap(LaunchCompatibilityEnvironment.prepareAppBundle(
+        let bundle = try XCTUnwrap(GameAppRegistration.prepareAppBundle(
             gameType: .genshinImpact,
             assetRootURL: assetRootURL,
             launcherResourceURL: launcherURL
         ))
         let bundleIconURL = bundle.bundleURL.appendingPathComponent("Contents/Resources/AppIcon.icns")
         XCTAssertTrue(FileManager.default.fileExists(atPath: bundleIconURL.path))
-        XCTAssertEqual(try Data(contentsOf: bundleIconURL), Data("icns-bytes".utf8))
+        XCTAssertEqual(try Data(contentsOf: bundleIconURL), iconData)
 
         let plist = try XCTUnwrap(
             NSDictionary(contentsOf: bundle.bundleURL.appendingPathComponent("Contents/Info.plist"))
         )
         XCTAssertEqual(plist["CFBundleIconFile"] as? String, "AppIcon")
-        XCTAssertEqual(plist["CFBundleName"] as? String, "原神")
+        XCTAssertEqual(plist["CFBundleName"] as? String, L10n.text("原神"))
+        XCTAssertEqual(plist["LSUIElement"] as? Bool, true)
+
+        let windowEnvironment = GameAppRegistration.gameWindowEnvironment(
+            for: .genshinImpact, executablePath: "/Games/原神/YuanShen.exe", assetRootURL: assetRootURL
+        )
+        XCTAssertEqual(windowEnvironment["MIPLAY_GUI_GAME_EXECUTABLE"], #"Z:\Games\原神\YuanShen.exe"#)
+        XCTAssertEqual(windowEnvironment["MIPLAY_GUI_GAME_NAME"], L10n.text("原神"))
+        XCTAssertEqual(windowEnvironment["MIPLAY_GUI_GAME_ICON"], iconURL.path)
+        XCTAssertEqual(windowEnvironment["WINEDLLPATH"], "")
+
+        let runtimeURL = assetRootURL.appendingPathComponent("runtime")
+        let runtimeUnix = runtimeURL.appendingPathComponent("lib/wine/x86_64-unix")
+        try FileManager.default.createDirectory(at: runtimeUnix, withIntermediateDirectories: true)
+        let nativeLoader = runtimeUnix.appendingPathComponent("wine")
+        let ntdll = runtimeUnix.appendingPathComponent("ntdll.so")
+        let assetURL = try XCTUnwrap(LaunchCompatibilityEnvironment.bundledAssetRootURL())
+            .appendingPathComponent("wine-window/wine-crossover-11.0-1-signed/wine")
+        try FileManager.default.copyItem(at: assetURL, to: nativeLoader)
+        try Data("ntdll-module".utf8).write(to: ntdll)
+        let gameWindow = try XCTUnwrap(GameAppRegistration.prepareGameWindowBundle(
+            gameType: .genshinImpact, executablePath: "/Games/原神/YuanShen.exe",
+            runtimeRootURL: runtimeURL, launchApp: bundle, assetRootURL: assetRootURL
+        ))
+        let gameWindowExecutable = gameWindow.executableURL
+        let macOS = gameWindowExecutable.deletingLastPathComponent()
+        let contents = macOS.deletingLastPathComponent()
+        let gameWindowInfo = try XCTUnwrap(NSDictionary(contentsOf: contents.appendingPathComponent("Info.plist")))
+        XCTAssertEqual(gameWindowInfo["CFBundleExecutable"] as? String, "YuanShen.exe")
+        XCTAssertEqual(gameWindowInfo["CFBundleIconFile"] as? String, "AppIcon")
+        XCTAssertNil(gameWindowInfo["LSUIElement"])
+        XCTAssertNil(gameWindowInfo["LSApplicationCategoryType"])
+        let loaderAttributes = try FileManager.default.attributesOfItem(atPath: nativeLoader.path)
+        let executableAttributes = try FileManager.default.attributesOfItem(atPath: gameWindowExecutable.path)
+        XCTAssertEqual(executableAttributes[.systemFileNumber] as? NSNumber, loaderAttributes[.systemFileNumber] as? NSNumber)
+        XCTAssertEqual(gameWindow.runtimeNTDLLURL, ntdll)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: macOS.appendingPathComponent("ntdll.so").path))
+        XCTAssertEqual(try Data(contentsOf: contents.appendingPathComponent("Resources/AppIcon.icns")), iconData)
+        let verify = Process()
+        verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        verify.arguments = ["--verify", "--strict", contents.deletingLastPathComponent().path]
+        try verify.run()
+        verify.waitUntilExit()
+        XCTAssertEqual(verify.terminationStatus, 0)
 
         // 二次组装是幂等的（入口程序与图标都未变化，不应破坏现有 bundle）。
-        let second = try XCTUnwrap(LaunchCompatibilityEnvironment.prepareAppBundle(
+        let second = try XCTUnwrap(GameAppRegistration.prepareAppBundle(
             gameType: .genshinImpact,
             assetRootURL: assetRootURL,
             launcherResourceURL: launcherURL
@@ -1699,18 +2281,122 @@ private actor LSFGToolInvocationRecorder {
         XCTAssertEqual(second.bundleURL, bundle.bundleURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: bundleIconURL.path))
 
-        // 没有图标缓存时不写 CFBundleIconFile（保持无图标形态，下次启动重试）。
-        let emptyAssetRootURL = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: emptyAssetRootURL) }
-        let withoutIcon = try XCTUnwrap(LaunchCompatibilityEnvironment.prepareAppBundle(
+        // 没有图标缓存时，后台 App 和 Wine 窗口仍可注册，并接受可选的随包图标。
+        let emptySupportRoot = try makeTemporaryDirectory()
+        let emptyAssetRootURL = emptySupportRoot.appendingPathComponent("RuntimeAssets")
+        defer { try? FileManager.default.removeItem(at: emptySupportRoot) }
+        let offlineBundle = try XCTUnwrap(GameAppRegistration.prepareAppBundle(
             gameType: .zenlessZoneZero,
             assetRootURL: emptyAssetRootURL,
             launcherResourceURL: launcherURL
         ))
-        let noIconPlist = try XCTUnwrap(
-            NSDictionary(contentsOf: withoutIcon.bundleURL.appendingPathComponent("Contents/Info.plist"))
+        let offlinePlist = try XCTUnwrap(
+            NSDictionary(contentsOf: offlineBundle.bundleURL.appendingPathComponent("Contents/Info.plist"))
         )
-        XCTAssertNil(noIconPlist["CFBundleIconFile"])
+        let offlineIconURL = GameIconAssets.bundledURL(for: .zenlessZoneZero)
+        let expectedIconName = offlineIconURL.map { _ in "AppIcon" }
+        let expectedIconData = try offlineIconURL.map { try Data(contentsOf: $0) }
+        XCTAssertEqual(offlinePlist["CFBundleIconFile"] as? String, expectedIconName)
+        let offlineAppIcon = offlineBundle.bundleURL.appendingPathComponent("Contents/Resources/AppIcon.icns")
+        XCTAssertEqual(try? Data(contentsOf: offlineAppIcon), expectedIconData)
+        XCTAssertEqual(GameAppRegistration.gameWindowEnvironment(
+            for: .zenlessZoneZero, executablePath: "/Games/ZenlessZoneZero.exe", assetRootURL: emptyAssetRootURL
+        )["MIPLAY_GUI_GAME_ICON"], offlineIconURL?.path)
+
+        let offlineGameWindow = try XCTUnwrap(GameAppRegistration.prepareGameWindowBundle(
+            gameType: .zenlessZoneZero, executablePath: "/Games/ZenlessZoneZero.exe",
+            runtimeRootURL: runtimeURL, launchApp: offlineBundle, assetRootURL: emptyAssetRootURL
+        ))
+        let offlineContents = offlineGameWindow.executableURL.deletingLastPathComponent().deletingLastPathComponent()
+        let offlineWindowInfo = try XCTUnwrap(NSDictionary(contentsOf: offlineContents.appendingPathComponent("Info.plist")))
+        XCTAssertEqual(offlineWindowInfo["CFBundleIdentifier"] as? String, "dev.miplay.game.ZenlessZoneZero.window")
+        XCTAssertEqual(offlineWindowInfo["CFBundleExecutable"] as? String, "ZenlessZoneZero.exe")
+        XCTAssertEqual(offlineWindowInfo["CFBundleIconFile"] as? String, expectedIconName)
+        XCTAssertEqual(try? Data(contentsOf: offlineContents.appendingPathComponent("Resources/AppIcon.icns")), expectedIconData)
+    }
+
+    func testWineCompatibilityCatalogResolvesSharedArtifactsAndRejectsInvalidProfiles() throws {
+        let assets = try XCTUnwrap(LaunchCompatibilityEnvironment.bundledAssetRootURL())
+        let stableTag = WineRuntimeVariant.stable.runtimeTag
+        let forgeTag = WineRuntimeVariant.wine1122X86_64.runtimeTag
+        let catalog = try Data(contentsOf: assets.appendingPathComponent("wine-compatibility.json"))
+        let decoded = WineCompatibilityCatalog.decode(catalog)
+        XCTAssertTrue(Set(decoded.keys).isSuperset(of: [stableTag, forgeTag]))
+        for profile in decoded.values {
+            for artifact in profile.bundledArtifacts(in: assets).values {
+                XCTAssertTrue(FileManager.default.isReadableFile(atPath: artifact.path))
+            }
+        }
+        XCTAssertNil(decoded[forgeTag]?.artifact(.exit, in: assets))
+        XCTAssertEqual(decoded[forgeTag]?.exitCleanupBuiltIn, true)
+        XCTAssertNotNil(decoded[stableTag]?.artifact(.exit, in: assets))
+        XCTAssertEqual(decoded[stableTag]?.graphicsEnvironment, .crossOver)
+        XCTAssertEqual(decoded[forgeTag]?.graphicsEnvironment, .componentDirectories)
+        XCTAssertEqual(decoded[stableTag]?.prefixBootstrap.dllOverrides, "winemenubuilder.exe=d")
+        XCTAssertEqual(decoded[forgeTag]?.prefixBootstrap.dllOverrides, "winemenubuilder.exe=d;mscoree,mshtml=d")
+
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: catalog) as? [String: Any])
+        var entries = try XCTUnwrap(document["profiles"] as? [String: [String: Any]])
+        var forge = try XCTUnwrap(entries[forgeTag])
+        var artifacts = try XCTUnwrap(forge["artifacts"] as? [String: String])
+        artifacts["audio"] = try XCTUnwrap(decoded[stableTag]?.artifacts["audio"])
+        forge["artifacts"] = artifacts
+        entries[forgeTag] = forge
+        document["profiles"] = entries
+        let shared = WineCompatibilityCatalog.decode(try JSONSerialization.data(withJSONObject: document))
+        XCTAssertEqual(shared[stableTag]?.artifact(.audio, in: assets), shared[forgeTag]?.artifact(.audio, in: assets))
+
+        artifacts["audio"] = "../outside.so"
+        forge["artifacts"] = artifacts
+        entries[forgeTag] = forge
+        document["profiles"] = entries
+        let unsafe = WineCompatibilityCatalog.decode(try JSONSerialization.data(withJSONObject: document))
+        XCTAssertNil(unsafe[forgeTag])
+        XCTAssertNotNil(unsafe[stableTag])
+    }
+
+    func testGameAppRegistrationRebuildsTheSameWindowAppForEachSelectedWineProfile() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let assetRoot = root.appendingPathComponent("RuntimeAssets")
+        let iconURL = GameIconAssets.cacheURL(for: .genshinImpact, assetRootURL: assetRoot)
+        let iconData = try syntheticGameIconData()
+        try FileManager.default.createDirectory(at: iconURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try iconData.write(to: iconURL)
+        let bundledAssets = try XCTUnwrap(LaunchCompatibilityEnvironment.bundledAssetRootURL())
+        var windowExecutable: String?
+        for variant in [WineRuntimeVariant.stable, .wine1122X86_64] {
+            let tag = variant.runtimeTag
+            let profile = try XCTUnwrap(WineCompatibilityCatalog.profile(for: tag))
+            let registration = try XCTUnwrap(profile.windowRegistration)
+            let runtime = root.appendingPathComponent(tag)
+            let unix = runtime.appendingPathComponent("lib/wine/x86_64-unix")
+            try FileManager.default.createDirectory(at: unix, withIntermediateDirectories: true)
+            let loader = unix.appendingPathComponent("wine")
+            let ntdll = unix.appendingPathComponent("ntdll.so")
+            let patch = try XCTUnwrap(profile.artifact(.windowLoader, in: bundledAssets))
+            try FileManager.default.copyItem(at: patch, to: loader)
+            try Data().write(to: ntdll)
+            let result = GameAppRegistration.prepare(
+                gameType: .genshinImpact, executablePath: "/Games/Genshin/YuanShen.exe",
+                runtimeRootURL: runtime, assetRootURL: assetRoot, profile: profile,
+                driverApplied: registration.entryPoint == .driver, loaderApplied: true
+            )
+            XCTAssertTrue(result.windowBundlePrepared)
+            XCTAssertEqual(result.environment["MIPLAY_GUI_GAME_ICON"], iconURL.path)
+            XCTAssertEqual(result.environment["MIPLAY_GUI_GAME_RUNTIME_NTDLL"], ntdll.path)
+            XCTAssertEqual(result.environment["WINEDLLPATH"], registration.usesCrossOverLoaderPaths ? "" : nil)
+            let executable = try XCTUnwrap(result.environment["MIPLAY_GUI_GAME_BUNDLE_EXECUTABLE"])
+            let contents = URL(fileURLWithPath: executable).deletingLastPathComponent().deletingLastPathComponent()
+            XCTAssertEqual(try Data(contentsOf: contents.appendingPathComponent("Resources/AppIcon.icns")), iconData)
+            if let windowExecutable { XCTAssertEqual(executable, windowExecutable) }
+            windowExecutable = executable
+            let loaderID = try FileManager.default.attributesOfItem(atPath: loader.path)[.systemFileNumber] as? NSNumber
+            let bundleID = try FileManager.default.attributesOfItem(atPath: executable)[.systemFileNumber] as? NSNumber
+            XCTAssertNotNil(loaderID)
+            XCTAssertEqual(bundleID, loaderID)
+        }
+        XCTAssertNil(WineCompatibilityCatalog.profile(for: WineRuntimeVariant.wine1122ARM64.runtimeTag))
     }
 
     // MARK: - runtime 探针缓存
@@ -1761,8 +2447,7 @@ private actor LSFGToolInvocationRecorder {
 
     // MARK: - 侧栏官方游戏图标
 
-    /// 侧栏图标只取本地缓存：存在才进入 `gameIconURLs`，缺失时由视图回退到 SF Symbol。
-    func testCachedGameIconURLsListsOnlyExistingIcons() throws {
+    func testGameIconsFallBackToBundledArtworkWhenCacheIsMissingOrCorrupt() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("MiPlayIconTest-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1775,12 +2460,27 @@ private actor LSFGToolInvocationRecorder {
             LibraryViewModel.cachedGameIconURLs(assetRootURL: root).isEmpty,
             "空缓存目录不应产生任何图标"
         )
+        var bundledIcons = Set<URL>()
+        for gameType in GameType.allCases {
+            let bundled = GameIconAssets.bundledURL(for: gameType)
+            if let bundled {
+                XCTAssertTrue(GameIconAssets.isUsable(bundled))
+                XCTAssertTrue(bundledIcons.insert(bundled).inserted)
+            }
+            XCTAssertEqual(GameIconAssets.resolvedURL(for: gameType, assetRootURL: root), bundled)
+        }
 
-        let target = LaunchCompatibilityEnvironment.iconCacheURL(
+        let target = GameIconAssets.cacheURL(
             for: .genshinImpact,
             assetRootURL: root
         )
-        try Data("stub-icns".utf8).write(to: target)
+        let bundled = GameIconAssets.bundledURL(for: .genshinImpact)
+        try Data("corrupt-icns".utf8).write(to: target)
+        XCTAssertEqual(GameIconAssets.resolvedURL(for: .genshinImpact, assetRootURL: root), bundled)
+        XCTAssertTrue(LibraryViewModel.cachedGameIconURLs(assetRootURL: root).isEmpty)
+
+        try syntheticGameIconData().write(to: target, options: .atomic)
+        XCTAssertEqual(GameIconAssets.resolvedURL(for: .genshinImpact, assetRootURL: root), target)
 
         let urls = LibraryViewModel.cachedGameIconURLs(assetRootURL: root)
         XCTAssertEqual(urls.count, 1)
@@ -1835,8 +2535,14 @@ extension MiPlayCoreTests {
         _ = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime, prefixURL: prefix, enableVendorExtensions: false)
         XCTAssertEqual(try String(contentsOf: pe.appendingPathComponent("d3d11.dll"), encoding: .utf8), "dxmt-d3d11.dll")
         XCTAssertFalse(FileManager.default.fileExists(atPath: unix.appendingPathComponent("d3d11.so").path))
-        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
-        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        let legacyJournal = prefix.appendingPathComponent(ExperimentalDXMTDeployment.journalName)
+        try FileManager.default.createDirectory(at: legacyJournal, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try GraphicsRuntimeDeployment.recoverPending(runtimeRootURL: runtime, prefixURL: prefix))
+        XCTAssertTrue(GraphicsRuntimeDeployment.hasPendingRecovery(prefixURL: prefix))
+        XCTAssertTrue(ExperimentalDXMTDeployment.hasPendingRecovery(prefixURL: prefix))
+        try FileManager.default.removeItem(at: legacyJournal)
+        try GraphicsRuntimeDeployment.recoverPending(runtimeRootURL: runtime, prefixURL: prefix)
+        try GraphicsRuntimeDeployment.recoverPending(runtimeRootURL: runtime, prefixURL: prefix)
         XCTAssertEqual(try String(contentsOf: pe.appendingPathComponent("d3d11.dll"), encoding: .utf8), "wine-d3d11")
         XCTAssertEqual(try String(contentsOf: system32.appendingPathComponent("d3d11.dll"), encoding: .utf8), "prefix-d3d11")
         XCTAssertEqual(try String(contentsOf: pe.appendingPathComponent("nvapi64.dll"), encoding: .utf8), "wine-nvapi64")
@@ -1858,6 +2564,373 @@ extension MiPlayCoreTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: prefix.appendingPathComponent(".miplay-graphics-deployment").path))
     }
 
+    func testWindowDriverDeploymentSkipsUnknownWineWithoutChangingIt() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (runtime, prefix, dxmt, _) = try makeGraphicsDeploymentFixture(at: root)
+        let driver = runtime.appendingPathComponent("lib/wine/x86_64-unix/winemac.so")
+        let replacement = root.appendingPathComponent("window-patch.so")
+        try Data("different-wine-version".utf8).write(to: driver)
+        try Data("replacement".utf8).write(to: replacement)
+        let result = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime,
+            prefixURL: prefix, enableVendorExtensions: false, wineArtifacts: [.windowDriver: replacement])
+        XCTAssertFalse(result.wineWindowDriverApplied)
+        XCTAssertEqual(try String(contentsOf: driver, encoding: .utf8), "different-wine-version")
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        XCTAssertEqual(try String(contentsOf: driver, encoding: .utf8), "different-wine-version")
+    }
+
+    /// Optional integration check: copy only the stock driver into an isolated
+    /// fixture. It never changes or starts the supplied Wine installation.
+    func testWindowDriverDeploymentAndRecoveryWithPinnedWine() throws {
+        guard let source = ProcessInfo.processInfo.environment["MIPLAY_TEST_WINE_RUNTIME"] else {
+            throw XCTSkip("Set MIPLAY_TEST_WINE_RUNTIME to the pinned Wine runtime for driver integration")
+        }
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (runtime, prefix, dxmt, gptk) = try makeGraphicsDeploymentFixture(at: root)
+        let stockUnix = URL(fileURLWithPath: source).appendingPathComponent("lib/wine/x86_64-unix")
+        let stock = stockUnix.appendingPathComponent("winemac.so")
+        let driver = runtime.appendingPathComponent("lib/wine/x86_64-unix/winemac.so")
+        let loader = driver.deletingLastPathComponent().appendingPathComponent("wine")
+        try FileManager.default.copyItem(at: stock, to: driver)
+        try FileManager.default.copyItem(at: stockUnix.appendingPathComponent("wine"), to: loader)
+        let originalBytes = try Data(contentsOf: driver)
+        let originalLoaderBytes = try Data(contentsOf: loader)
+        let patches = try XCTUnwrap(LaunchCompatibilityEnvironment.bundledAssetRootURL())
+            .appendingPathComponent("wine-window/wine-crossover-11.0-1-signed")
+        let replacement = patches.appendingPathComponent("winemac.so")
+        let loaderReplacement = patches.appendingPathComponent("wine")
+        let patchedBytes = try Data(contentsOf: replacement)
+        let patchedLoaderBytes = try Data(contentsOf: loaderReplacement)
+        XCTAssertNotEqual(originalBytes, patchedBytes)
+        XCTAssertNotEqual(originalLoaderBytes, patchedLoaderBytes)
+        for component in [dxmt, gptk] {
+            let result = try GraphicsRuntimeDeployment.stage(component: component, runtimeRootURL: runtime,
+                prefixURL: prefix, enableVendorExtensions: false, wineArtifacts: [.windowDriver: replacement, .windowLoader: loaderReplacement])
+            XCTAssertTrue(result.wineWindowDriverApplied)
+            XCTAssertTrue(result.wineWindowLoaderApplied)
+            XCTAssertEqual(try Data(contentsOf: driver), patchedBytes)
+            XCTAssertEqual(try Data(contentsOf: loader), patchedLoaderBytes)
+            // A repeated stage must first recover the stock hash, then reapply.
+            let repeated = try GraphicsRuntimeDeployment.stage(component: component, runtimeRootURL: runtime,
+                prefixURL: prefix, enableVendorExtensions: false, wineArtifacts: [.windowDriver: replacement, .windowLoader: loaderReplacement])
+            XCTAssertTrue(repeated.wineWindowDriverApplied)
+            XCTAssertTrue(repeated.wineWindowLoaderApplied)
+            try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+            try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+            XCTAssertEqual(try Data(contentsOf: driver), originalBytes)
+            XCTAssertEqual(try Data(contentsOf: loader), originalLoaderBytes)
+        }
+        let linkedReplacement = root.appendingPathComponent("linked-patch.so")
+        try FileManager.default.createSymbolicLink(at: linkedReplacement, withDestinationURL: replacement)
+        let rejected = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime,
+            prefixURL: prefix, enableVendorExtensions: false, wineArtifacts: [.windowDriver: linkedReplacement])
+        XCTAssertFalse(rejected.wineWindowDriverApplied)
+        XCTAssertEqual(try Data(contentsOf: driver), originalBytes)
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+    }
+
+    func testPinnedWineForgeWindowDriverAndDockLoaderStageAndRecover() throws {
+        guard let source = ProcessInfo.processInfo.environment["MIPLAY_TEST_WINEFORGE_RUNTIME"] else {
+            throw XCTSkip("Set MIPLAY_TEST_WINEFORGE_RUNTIME to the pinned WineForge runtime")
+        }
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (runtime, prefix, dxmt, gptk) = try makeGraphicsDeploymentFixture(at: root)
+        let unixPath = "lib/wine/x86_64-unix"
+        let stockRuntime = URL(fileURLWithPath: source)
+        let stock = stockRuntime.appendingPathComponent(unixPath)
+        let unix = runtime.appendingPathComponent(unixPath)
+        let loader = unix.appendingPathComponent("wine")
+        let windowDriver = unix.appendingPathComponent("winemac.so")
+        let win32u = unix.appendingPathComponent("win32u.so")
+        try FileManager.default.copyItem(at: stock.appendingPathComponent("wine"), to: loader)
+        try FileManager.default.copyItem(at: stock.appendingPathComponent("winemac.so"), to: windowDriver)
+        let variant = WineRuntimeVariant.wine1122X86_64
+        let assets = try XCTUnwrap(LaunchCompatibilityEnvironment.bundledAssetRootURL())
+        let patch = assets.appendingPathComponent("wine-window/\(variant.runtimeTag)/wine")
+        let driverPatch = patch.deletingLastPathComponent().appendingPathComponent("winemac.so")
+        let originalBytes = try Data(contentsOf: loader)
+        let patchedBytes = try Data(contentsOf: patch)
+        let originalDriver = try Data(contentsOf: windowDriver)
+        let patchedDriver = try Data(contentsOf: driverPatch)
+        XCTAssertNotEqual(originalBytes, patchedBytes)
+        XCTAssertNotEqual(originalDriver, patchedDriver)
+        let wrongVersion = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime,
+            prefixURL: prefix, enableVendorExtensions: false, wineArtifacts: [.windowLoader: patch])
+        XCTAssertFalse(wrongVersion.wineWindowLoaderApplied)
+        let mismatchedUnix = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime,
+            prefixURL: prefix, enableVendorExtensions: false, wineRuntimeTag: variant.runtimeTag,
+            wineArtifacts: [.windowDriver: driverPatch, .windowLoader: patch])
+        XCTAssertFalse(mismatchedUnix.wineWindowLoaderApplied)
+        XCTAssertFalse(mismatchedUnix.wineWindowDriverApplied)
+        try FileManager.default.copyItem(at: stock.appendingPathComponent("ntdll.so"), to: unix.appendingPathComponent("ntdll.so"))
+        let missingWin32u = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime,
+            prefixURL: prefix, enableVendorExtensions: false, wineRuntimeTag: variant.runtimeTag,
+            wineArtifacts: [.windowDriver: driverPatch, .windowLoader: patch])
+        XCTAssertTrue(missingWin32u.wineWindowLoaderApplied)
+        XCTAssertFalse(missingWin32u.wineWindowDriverApplied)
+        XCTAssertEqual(try Data(contentsOf: windowDriver), originalDriver)
+        try FileManager.default.copyItem(at: stock.appendingPathComponent("win32u.so"), to: win32u)
+        let pePath = "lib/wine/x86_64-windows/ntdll.dll"
+        let ntdll = runtime.appendingPathComponent(pePath)
+        try FileManager.default.copyItem(at: stockRuntime.appendingPathComponent(pePath), to: ntdll)
+        let originalExitModule = try Data(contentsOf: ntdll)
+        let stableExitPatch = assets.appendingPathComponent("wine-exit/\(WineRuntimeVariant.stable.runtimeTag)/ntdll.dll")
+        for component in [dxmt, gptk] {
+            let deployed = try GraphicsRuntimeDeployment.stage(component: component, runtimeRootURL: runtime,
+                prefixURL: prefix, enableVendorExtensions: false, wineRuntimeTag: variant.runtimeTag,
+                wineArtifacts: [.windowDriver: driverPatch, .windowLoader: patch, .exit: stableExitPatch])
+            XCTAssertTrue(deployed.wineWindowLoaderApplied)
+            XCTAssertTrue(deployed.wineWindowDriverApplied)
+            XCTAssertTrue(deployed.wineExitCleanupBuiltIn)
+            XCTAssertFalse(deployed.wineExitModuleApplied)
+            XCTAssertEqual(try Data(contentsOf: ntdll), originalExitModule)
+            XCTAssertEqual(try Data(contentsOf: loader), patchedBytes)
+            XCTAssertEqual(try Data(contentsOf: windowDriver), patchedDriver)
+            try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+            XCTAssertEqual(try Data(contentsOf: loader), originalBytes)
+            XCTAssertEqual(try Data(contentsOf: windowDriver), originalDriver)
+        }
+    }
+
+    func testWineForgePasswordFallbackRequiresMatchingDirectWriteAndRestoresOriginal() throws {
+        guard let source = ProcessInfo.processInfo.environment["MIPLAY_TEST_WINEFORGE_RUNTIME"] else {
+            throw XCTSkip("Set MIPLAY_TEST_WINEFORGE_RUNTIME to the pinned WineForge runtime")
+        }
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (runtime, prefix, dxmt, _) = try makeGraphicsDeploymentFixture(at: root)
+        let forge = WineRuntimeVariant.wine1122X86_64
+        let assets = try XCTUnwrap(LaunchCompatibilityEnvironment.bundledAssetRootURL())
+        let patch = assets.appendingPathComponent("wine-fonts/\(forge.runtimeTag)/dwrite.dll")
+        let stock = URL(fileURLWithPath: source)
+        let pePath = "lib/wine/x86_64-windows/dwrite.dll"
+        let unixPath = "lib/wine/x86_64-unix/dwrite.so"
+        let pe = runtime.appendingPathComponent(pePath)
+        let unix = runtime.appendingPathComponent(unixPath)
+        try FileManager.default.copyItem(at: stock.appendingPathComponent(pePath), to: pe)
+        let original = try Data(contentsOf: pe)
+        let patched = try Data(contentsOf: patch)
+        XCTAssertNotEqual(original, patched)
+
+        let missingCompanion = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime,
+            prefixURL: prefix, enableVendorExtensions: false, wineRuntimeTag: forge.runtimeTag,
+            wineArtifacts: [.passwordFallback: patch])
+        XCTAssertFalse(missingCompanion.winePasswordFallbackApplied)
+        try FileManager.default.copyItem(at: stock.appendingPathComponent(unixPath), to: unix)
+
+        let stable = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime,
+            prefixURL: prefix, enableVendorExtensions: false, wineArtifacts: [.passwordFallback: patch])
+        XCTAssertFalse(stable.winePasswordFallbackApplied)
+        XCTAssertEqual(try Data(contentsOf: pe), original)
+
+        let installed = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime,
+            prefixURL: prefix, enableVendorExtensions: false, wineRuntimeTag: forge.runtimeTag,
+            wineArtifacts: [.passwordFallback: patch])
+        XCTAssertTrue(installed.winePasswordFallbackApplied)
+        XCTAssertEqual(try Data(contentsOf: pe), patched)
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        XCTAssertEqual(try Data(contentsOf: pe), original)
+    }
+
+    func testWineExitPatchRequiresMatchingPEAndUnixModulesAndRestoresBothBackends() throws {
+        guard let source = ProcessInfo.processInfo.environment["MIPLAY_TEST_WINE_RUNTIME"] else {
+            throw XCTSkip("Set MIPLAY_TEST_WINE_RUNTIME to test the pinned Wine exit patch")
+        }
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (runtime, prefix, dxmt, gptk) = try makeGraphicsDeploymentFixture(at: root)
+        let base = URL(fileURLWithPath: source)
+        let pePath = "lib/wine/x86_64-windows/ntdll.dll"
+        let unixPath = "lib/wine/x86_64-unix/ntdll.so"
+        let pe = runtime.appendingPathComponent(pePath)
+        let unix = runtime.appendingPathComponent(unixPath)
+        try FileManager.default.copyItem(at: base.appendingPathComponent(pePath), to: pe)
+        try FileManager.default.copyItem(at: base.appendingPathComponent(unixPath), to: unix)
+        let originalPE = try Data(contentsOf: pe)
+        let originalUnix = try Data(contentsOf: unix)
+        let replacement = try XCTUnwrap(LaunchCompatibilityEnvironment.bundledAssetRootURL())
+            .appendingPathComponent("wine-exit/wine-crossover-11.0-1-signed/ntdll.dll")
+        let patchedPE = try Data(contentsOf: replacement)
+        XCTAssertNotEqual(patchedPE, originalPE)
+        let prefixPE = prefix.appendingPathComponent("drive_c/windows/system32/ntdll.dll")
+        try Data("prefix-original".utf8).write(to: prefixPE)
+        for backend in [dxmt, gptk] {
+            for _ in 0..<2 {
+                let result = try GraphicsRuntimeDeployment.stage(component: backend, runtimeRootURL: runtime,
+                    prefixURL: prefix, enableVendorExtensions: false, wineArtifacts: [.exit: replacement])
+                XCTAssertTrue(result.wineExitModuleApplied)
+                XCTAssertEqual(try Data(contentsOf: pe), patchedPE)
+                XCTAssertEqual(try Data(contentsOf: unix), originalUnix)
+                XCTAssertEqual(try String(contentsOf: prefixPE, encoding: .utf8), "prefix-original")
+            }
+            try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+            try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+            XCTAssertEqual(try Data(contentsOf: pe), originalPE)
+        }
+        // A matching PE alone does not prove compatibility with ntdll.so.
+        // Either half of the pinned pair changing must disable the backport.
+        for changed in [pe, unix] {
+            let unknown = Data("different-wine-build".utf8)
+            try unknown.write(to: changed)
+            let result = try GraphicsRuntimeDeployment.stage(component: dxmt, runtimeRootURL: runtime,
+                prefixURL: prefix, enableVendorExtensions: false, wineArtifacts: [.exit: replacement])
+            XCTAssertFalse(result.wineExitModuleApplied)
+            XCTAssertEqual(try Data(contentsOf: changed), unknown)
+            try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+            try (changed == pe ? originalPE : originalUnix).write(to: changed)
+        }
+    }
+
+    func testNativeDualSenseDeploymentRequiresCompleteMatchedSetAndRecovers() throws {
+        guard let source = ProcessInfo.processInfo.environment["MIPLAY_TEST_WINE_RUNTIME"] else {
+            throw XCTSkip("Set MIPLAY_TEST_WINE_RUNTIME to the pinned Wine runtime for DualSense deployment")
+        }
+        try assertNativeDualSenseDeployment(source: source, variant: .stable)
+    }
+
+    func testWineForgeDualSenseAndAudioDeploymentRequiresMatchingModulesAndRecovers() throws {
+        guard let source = ProcessInfo.processInfo.environment["MIPLAY_TEST_WINEFORGE_RUNTIME"] else {
+            throw XCTSkip("Set MIPLAY_TEST_WINEFORGE_RUNTIME to the pinned WineForge runtime")
+        }
+        try assertNativeDualSenseDeployment(source: source, variant: .wine1122X86_64)
+    }
+
+    private func assertNativeDualSenseDeployment(source: String, variant: WineRuntimeVariant) throws {
+        let fm = FileManager.default
+        let root = try makeTemporaryDirectory()
+        defer { try? fm.removeItem(at: root) }
+        let (runtime, prefix, dxmt, gptk) = try makeGraphicsDeploymentFixture(at: root)
+        let modules = root.appendingPathComponent("native-dualsense")
+        try fm.createDirectory(at: modules, withIntermediateDirectories: true)
+        let audioName = "winecoreaudio.so"
+        let assets = try XCTUnwrap(LaunchCompatibilityEnvironment.bundledAssetRootURL())
+        let fallbackAudio = assets.appendingPathComponent("wine-audio/\(variant.runtimeTag)/\(audioName)")
+        let replacements = assets.appendingPathComponent("wine-dualsense/\(variant.runtimeTag)")
+        let stock = URL(fileURLWithPath: source)
+        let names = ["winebus.so", audioName, "winebus.sys", "mmdevapi.dll"]
+        func relative(_ name: String) -> String {
+            let architecture = name.hasSuffix(".so") ? "x86_64-unix" : "x86_64-windows"
+            return "lib/wine/\(architecture)/\(name)"
+        }
+        func target(_ name: String) -> URL { runtime.appendingPathComponent(relative(name)) }
+        func candidate(_ name: String) -> URL { modules.appendingPathComponent(name) }
+        var originalBytes: [String: Data] = [:]
+        for name in names {
+            try fm.copyItem(at: stock.appendingPathComponent(relative(name)), to: target(name))
+            originalBytes[name] = try Data(contentsOf: target(name))
+            try fm.copyItem(at: replacements.appendingPathComponent(name), to: candidate(name))
+            XCTAssertNotEqual(try Data(contentsOf: candidate(name)), originalBytes[name])
+        }
+        let prefixAudio = prefix.appendingPathComponent("drive_c/windows/system32/mmdevapi.dll")
+        try Data("prefix-audio".utf8).write(to: prefixAudio)
+        let lookup = "dinput8.dll"
+        let stockLookup = try Data(contentsOf: stock.appendingPathComponent(relative(lookup)))
+        let patchedLookup = try Data(contentsOf: replacements.appendingPathComponent(lookup))
+        XCTAssertNotEqual(stockLookup, patchedLookup)
+        try stockLookup.write(to: target(lookup))
+        try patchedLookup.write(to: candidate(lookup))
+        var bridgeAttempts = 0
+        func stage(_ component: GraphicsComponentStore.Component, bridgeAvailable: Bool = true,
+                   deviceLookup: Bool = false, enabled: Bool = true,
+                   inputFix: Bool = false) throws -> GraphicsRuntimeDeployment.Result {
+            var artifacts: [WineCompatibilityCatalog.Role: URL] = [.audio: fallbackAudio, .input: candidate(lookup)]
+            for role in WineCompatibilityCatalog.Role.haptics { artifacts[role] = candidate(role.target.name) }
+            return try GraphicsRuntimeDeployment.stage(component: component, runtimeRootURL: runtime, prefixURL: prefix,
+                enableVendorExtensions: false, wineRuntimeTag: variant.runtimeTag, wineArtifacts: artifacts,
+                enableWineInputCompatibility: inputFix, enableNativeDualSense: enabled,
+                enableDualSenseDeviceLookup: deviceLookup,
+                acquireNativeDualSenseBridge: {
+                    bridgeAttempts += 1
+                    return bridgeAvailable
+                })
+        }
+        for component in [dxmt, gptk] {
+            let result = try stage(component)
+            XCTAssertTrue(result.nativeDualSenseApplied)
+            XCTAssertTrue(result.wineAudioDriverApplied)
+            XCTAssertFalse(result.dualSenseDeviceLookupApplied)
+            XCTAssertEqual(try Data(contentsOf: target(lookup)), stockLookup)
+            for name in names { XCTAssertEqual(try Data(contentsOf: target(name)), try Data(contentsOf: candidate(name))) }
+            XCTAssertEqual(try String(contentsOf: prefixAudio, encoding: .utf8), "prefix-audio")
+        }
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        for name in names { XCTAssertEqual(try Data(contentsOf: target(name)), originalBytes[name]) }
+        XCTAssertEqual(bridgeAttempts, 2)
+
+        // Star Rail keeps the working native Bluetooth DirectInput layout.
+        // Even with a complete compatible bridge set, its policy must leave
+        // WineBus untouched and must not claim the shared Bluetooth writer.
+        let disabled = try stage(dxmt, deviceLookup: true,
+            enabled: LaunchCompatibilityEnvironment.profile(for: .honkaiStarRail).supportsNativeDualSenseHaptics,
+            inputFix: LaunchCompatibilityEnvironment.profile(for: .honkaiStarRail).requiresDInputCompatibility)
+        XCTAssertFalse(disabled.nativeDualSenseApplied)
+        XCTAssertFalse(disabled.dualSenseDeviceLookupApplied)
+        XCTAssertTrue(disabled.wineInputModuleApplied)
+        XCTAssertTrue(disabled.wineAudioDriverApplied)
+        XCTAssertEqual(bridgeAttempts, 2)
+        XCTAssertEqual(try Data(contentsOf: target(lookup)), patchedLookup)
+        for name in names where name != audioName {
+            XCTAssertEqual(try Data(contentsOf: target(name)), originalBytes[name])
+        }
+        XCTAssertEqual(try Data(contentsOf: target(audioName)), try Data(contentsOf: fallbackAudio))
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+
+        let busy = try stage(dxmt, bridgeAvailable: false, deviceLookup: true)
+        XCTAssertFalse(busy.nativeDualSenseApplied)
+        XCTAssertFalse(busy.dualSenseDeviceLookupApplied)
+        XCTAssertEqual(try Data(contentsOf: target(lookup)), stockLookup)
+        XCTAssertTrue(busy.wineAudioDriverApplied)
+        XCTAssertEqual(bridgeAttempts, 3)
+        for name in names where name != audioName {
+            XCTAssertEqual(try Data(contentsOf: target(name)), originalBytes[name])
+        }
+        XCTAssertEqual(try Data(contentsOf: target(audioName)), try Data(contentsOf: fallbackAudio))
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+
+        let changedName = "winebus.sys"
+        let incompatible = Data("different Wine build".utf8)
+        try incompatible.write(to: target(changedName))
+        let rejected = try stage(dxmt)
+        XCTAssertFalse(rejected.nativeDualSenseApplied)
+        XCTAssertEqual(bridgeAttempts, 3)
+        XCTAssertTrue(rejected.wineAudioDriverApplied)
+        XCTAssertEqual(try Data(contentsOf: target(changedName)), incompatible)
+        XCTAssertEqual(try Data(contentsOf: target("winebus.so")), originalBytes["winebus.so"])
+        XCTAssertEqual(try Data(contentsOf: target("mmdevapi.dll")), originalBytes["mmdevapi.dll"])
+        XCTAssertEqual(try Data(contentsOf: target(audioName)), try Data(contentsOf: fallbackAudio))
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        try XCTUnwrap(originalBytes[changedName]).write(to: target(changedName))
+
+        let hotplug = try stage(dxmt, deviceLookup: true)
+        XCTAssertTrue(hotplug.dualSenseDeviceLookupApplied)
+        XCTAssertEqual(try Data(contentsOf: target(lookup)), patchedLookup)
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        XCTAssertEqual(try Data(contentsOf: target(lookup)), stockLookup)
+        try incompatible.write(to: target(lookup))
+        let fallback = try stage(dxmt, deviceLookup: true)
+        XCTAssertTrue(fallback.nativeDualSenseApplied)
+        XCTAssertFalse(fallback.dualSenseDeviceLookupApplied)
+        XCTAssertEqual(try Data(contentsOf: target(lookup)), incompatible)
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+
+        let inputRejected = try stage(dxmt, enabled: false, inputFix: true)
+        XCTAssertFalse(inputRejected.wineInputModuleApplied)
+        XCTAssertFalse(inputRejected.nativeDualSenseApplied)
+        XCTAssertEqual(bridgeAttempts, 5)
+        XCTAssertEqual(try Data(contentsOf: target(lookup)), incompatible)
+        try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+
+        try fm.removeItem(at: candidate(changedName))
+        try fm.createSymbolicLink(at: candidate(changedName), withDestinationURL: target(changedName))
+        XCTAssertFalse(try stage(gptk).nativeDualSenseApplied)
+        XCTAssertEqual(bridgeAttempts, 5)
+        XCTAssertEqual(try Data(contentsOf: target("winebus.so")), originalBytes["winebus.so"])
+        XCTAssertEqual(try Data(contentsOf: target(audioName)), try Data(contentsOf: fallbackAudio))
+    }
+
     func testGraphicsRecoveryRejectsDifferentRuntimeAndOutsideDestination() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1874,19 +2947,98 @@ extension MiPlayCoreTests {
         try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
     }
 
+    func testDirectX12DLSSAdapterDescriptionRequiresGPTKAndVendorExtensions() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, _, dxmt, gptk) = try makeGraphicsDeploymentFixture(at: root)
+        let descriptionKey = "D3DM_DEVICE_DESCRIPTION"
+
+        for component in [dxmt, gptk] {
+            for vendorExtensions in [false, true] {
+                for useDLSSAdapterDescription in [false, true] {
+                    let environment = GraphicsLaunchEnvironment.applying(
+                        component: component, vendorExtensions: vendorExtensions,
+                        useDLSSAdapterDescription: useDLSSAdapterDescription, to: [:]
+                    )
+                    let expected = component.backend == .gptk && vendorExtensions && useDLSSAdapterDescription
+                    XCTAssertEqual(environment[descriptionKey], expected ? "NVIDIA GeForce RTX 4090" : nil)
+                    XCTAssertNil(environment["D3DM_VENDOR_ID"])
+                    XCTAssertNil(environment["D3DM_DEVICE_ID"])
+                    let launchEnvironment = try ApplicationLauncher.launchServicesEnvironment(environment)
+                    let allowlist = launchEnvironment[ApplicationLauncher.runtimeVariableAllowlistKey]?.split(separator: ",") ?? []
+                    XCTAssertEqual(allowlist.contains(Substring(descriptionKey)), expected)
+                }
+            }
+        }
+    }
+
+    func testWineForgeLaunchServicesKeepsVerifiedRendererPathsAndVendorSelection() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, _, dxmt, gptk) = try makeGraphicsDeploymentFixture(at: root)
+        let runtime = root.appendingPathComponent("game runtime")
+        let normal = ["WINEDLLOVERRIDES": "winemenubuilder.exe=d", "MTL_HUD_ENABLED": "1", "LC_ALL": "zh_CN.UTF-8"]
+        let inherited = ["GRAPHICS_BACKEND": "stale", "WFDXCOMPAT_RUNTIME_DIR": "/old",
+                         "D3DMETAL_RUNTIME_DIR": "/old", "D3DMETAL_UNIXLIB_DIR": "/old",
+                         "D3DMETAL_UPSCALER_PROFILE": "amd", "WINEUSYNC": "untrusted"]
+        XCTAssertTrue(ProcessManager.filteredChildEnvironment(base: inherited).isEmpty)
+        let helper = try XCTUnwrap(Bundle.main.url(forResource: "GameLauncher", withExtension: nil))
+        let probe = try await makeLSFGRuntimeEnvironmentProbe(at: root)
+        for vendor in [false, true] {
+            let env = GraphicsLaunchEnvironment.applying(component: gptk, vendorExtensions: vendor,
+                useDLSSAdapterDescription: true, runtime: .componentDirectories(runtime), to: normal)
+            XCTAssertEqual(env["GRAPHICS_BACKEND"], "d3dmetal")
+            XCTAssertEqual(env["D3DMETAL_RUNTIME_DIR"], gptk.directoryURL.path)
+            XCTAssertEqual(env["D3DMETAL_UNIXLIB_DIR"], runtime.appendingPathComponent("lib/wine/x86_64-unix").path)
+            XCTAssertEqual(env["D3DMETAL_UPSCALER_PROFILE"], vendor ? "nvidia" : nil)
+            XCTAssertEqual(env["D3DM_VENDOR_ID"], vendor ? "0x10de" : nil)
+            XCTAssertEqual(env["D3DM_DEVICE_ID"], vendor ? "0x2684" : nil)
+            XCTAssertEqual(env["D3DM_ENABLE_METALFX"], vendor ? "1" : "0")
+            XCTAssertEqual(env["WINEDLLOVERRIDES"], "winemenubuilder.exe=d;dxgi,d3d10,d3d10core,d3d11,d3d12=n,b;nvapi,nvapi64,nvngx=" + (vendor ? "b" : "d"))
+            let relay = try ApplicationLauncher.launchServicesEnvironment(env)
+            let keys = Set(inherited.keys).union(normal.keys)
+            let output = try await ProcessManager().launchAndWait(executablePath: helper.path,
+                arguments: [probe.path] + keys.sorted(), environment: inherited.merging(relay) { _, value in value }, timeout: 5)
+            for key in keys { XCTAssertTrue(output.contains("\(key)=\(env[key] ?? "<unset>")\n"), key) }
+        }
+        XCTAssertNil(GraphicsLaunchEnvironment.applying(component: gptk, vendorExtensions: true, to: normal)["GRAPHICS_BACKEND"])
+        let dxmtEnvironment = GraphicsLaunchEnvironment.applying(component: dxmt, vendorExtensions: true,
+            runtime: .componentDirectories(runtime), to: normal)
+        XCTAssertEqual(dxmtEnvironment["GRAPHICS_BACKEND"], "dxmt")
+        XCTAssertEqual(dxmtEnvironment["DXMT_RUNTIME_DIR"], dxmt.directoryURL.path)
+        XCTAssertEqual(dxmtEnvironment["DXMT_ENABLE_NVEXT"], "1")
+        XCTAssertEqual(dxmtEnvironment["WINEDLLOVERRIDES"], "winemenubuilder.exe=d;dxgi,d3d10,d3d10core,d3d11,d3d12,winemetal=b")
+        let relay = try ApplicationLauncher.launchServicesEnvironment(dxmtEnvironment)
+        let keys = ["GRAPHICS_BACKEND", "DXMT_RUNTIME_DIR", "DXMT_ENABLE_NVEXT"]
+        let output = try await ProcessManager().launchAndWait(executablePath: helper.path,
+            arguments: [probe.path] + keys, environment: relay, timeout: 5)
+        for key in keys { XCTAssertTrue(output.contains("\(key)=\(dxmtEnvironment[key] ?? "<unset>")\n"), key) }
+    }
+
     func testGraphicsEnvironmentSelectsOnlyRequestedBackendAndHelperFiltersInheritance() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let (_, _, dxmt, gptk) = try makeGraphicsDeploymentFixture(at: root)
         let pollution = ["D3DM_MAX_FPS": "20", "D3DMETAL_FRAMEWORK_PATH": "/unexpected/framework", "DXMT_CONFIG": "untrusted", "DXVK_CONFIG": "untrusted",
                          "CX_APPLEGPTK_LIBD3DSHARED_PATH": "/unexpected/lib.dylib", "CX_ACTIVE_GRAPHICS_BACKEND": "stale",
-                         "WINEDLLPATH": "/unexpected", "WINEDLLPATH_PREPEND": "/unexpected"]
+                         "WINEDLLPATH": "/unexpected", "WINEDLLPATH_PREPEND": "/unexpected",
+                         "MIPLAY_DUALSENSE_DIR": "/unexpected/pad",
+                         "MIPLAY_FIRST_FRAME_PATH": "/unexpected/first-frame",
+                         "MIPLAY_MEMORY_DIRECTORY": "/unexpected/memory", "MIPLAY_MEMORY_EXPERIMENT": "1",
+                         "MIPLAY_MEMORY_AUTOMATIC": "1",
+                         "MIPLAY_GUI_GAME_NAME": "stale", "MIPLAY_GUI_GAME_ICON": "/unexpected/icon.icns"]
         XCTAssertTrue(pollution.keys.allSatisfy { ProcessManager.filteredChildEnvironment(base: pollution)[$0] == nil })
-        let base = ["WINEDLLOVERRIDES": "winemenubuilder.exe=d", "DXMT_CONFIG": "selected", "MTL_HUD_ENABLED": "1"]
+        let base = ["WINEDLLOVERRIDES": "winemenubuilder.exe=d", "DXMT_CONFIG": "selected", "MTL_HUD_ENABLED": "1",
+                    "MIPLAY_DUALSENSE_DIR": "/tmp/selected-pad",
+                    "MIPLAY_FIRST_FRAME_PATH": "/tmp/selected-first-frame",
+                    "MIPLAY_MEMORY_DIRECTORY": "/tmp/selected-memory", "MIPLAY_MEMORY_AUTOMATIC": "0"]
         let helper = try XCTUnwrap(Bundle.main.url(forResource: "GameLauncher", withExtension: nil))
         let probe = try await makeLSFGRuntimeEnvironmentProbe(at: root)
         for component in [gptk, dxmt] {
-            let planned = GraphicsLaunchEnvironment.applying(component: component, vendorExtensions: false, to: base)
+            var planned = GraphicsLaunchEnvironment.applying(component: component, vendorExtensions: false, to: base)
+            planned.merge(GameAppRegistration.gameWindowEnvironment(
+                for: .zenlessZoneZero, executablePath: "/Games/ZenlessZoneZero.exe", assetRootURL: root
+            )) { _, value in value }
             if component.backend == .gptk {
                 XCTAssertNil(planned["DXMT_CONFIG"])
                 XCTAssertEqual(planned["D3DM_ENABLE_METALFX"], "0")

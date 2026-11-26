@@ -8,19 +8,21 @@ extension TaskScheduler {
     // MARK: - Scheduling
 
     internal func schedule() {
-        if activeForeground == nil {
-            if let index = queue.firstIndex(where: { id in
-                guard let task = tasks[id], !task.type.isBackground else { return false }
-                return resourcesAvailable(for: task)
-            }) {
-                let id = queue.remove(at: index)
-                activeForeground = id
-                lockResources(for: tasks[id]!)
-                let execution = Task { [weak self] in
-                    guard let self else { return }
-                    await self.run(taskID: id)
-                }
-                executionTasks[id] = execution
+        while let index = queue.firstIndex(where: { id in
+            guard let task = tasks[id], !task.type.isBackground else { return false }
+            return resourcesAvailable(for: task)
+        }), let task = tasks[queue[index]] {
+            // Different games have separate Wine sessions. A slow preflight
+            // may overlap another launch, but never a foreground maintenance
+            // operation. Keep the first eligible maintenance task's place.
+            guard activeForeground.isEmpty || (task.type == .gameLaunch &&
+                activeForeground.allSatisfy { tasks[$0]?.type == .gameLaunch }) else { break }
+            let id = queue.remove(at: index)
+            activeForeground.insert(id)
+            lockResources(for: task)
+            executionTasks[id] = Task { [weak self] in
+                guard let self else { return }
+                await self.run(taskID: id)
             }
         }
 
@@ -53,8 +55,29 @@ extension TaskScheduler {
     }
 
     internal func run(taskID: ScheduledTaskID) async {
+        guard let task = tasks[taskID] else { return }
+        let logContext = await gameLogContext(for: task)
+        await GameLogContext.$current.withValue(logContext) {
+            await runWithLogContext(taskID: taskID)
+        }
+    }
+
+    private func runWithLogContext(taskID: ScheduledTaskID) async {
         guard var task = tasks[taskID] else { return }
+        defer {
+            if let finished = tasks[taskID], !recoveryHeldTasks.contains(taskID) {
+                unlockResources(for: finished)
+            }
+            activeForeground.remove(taskID)
+            activeBackground.remove(taskID)
+            executionTasks.removeValue(forKey: taskID)
+            wineSessionIDs.removeValue(forKey: taskID)
+            launchCancellationRequests.remove(taskID)
+            schedule()
+        }
+        guard task.state == .pending else { return }
         do {
+            try Task.checkCancellation()
             task.state = .running
             task.startedAt = Date()
             task.phaseDescription = "开始执行"
@@ -75,28 +98,28 @@ extension TaskScheduler {
                 try await runSophonPredownload(taskID: taskID, task: task)
             case .gameLaunch:
                 try await phase(taskID, "正在检查游戏文件和权限", progress: nil)
-                guard let gameID = task.gameId, let game = await gameRegistry.getGame(by: gameID) else { throw SchedulerError.invalidRequest("游戏不存在") }
-                let launchResult = await launchOrchestrator.launch(game: game)
+                guard let gameID = task.gameId, let game = await gameRegistry.getGame(by: gameID) else { throw SchedulerError.invalidRequest(L10n.text("游戏不存在")) }
+                guard let configuration = GameLaunchConfiguration(taskContext: task.context) else {
+                    throw SchedulerError.invalidRequest(L10n.text("无法识别游戏启动配置"))
+                }
+                let launchResult = await launchOrchestrator.launch(game: game, configuration: configuration) { [weak self] fraction in
+                    await self?.reportLaunchVerification(taskID, fraction: fraction)
+                }
                 switch launchResult {
                 case .success: try await finish(taskID, state: .completed, outcome: "runningConfirmed", error: nil, recovery: nil, phase: "已确认游戏正在运行")
                 case .failure(let error):
-                    if case .cancelled = error { try await finish(taskID, state: .cancelled, outcome: "cleanupVerified", error: nil, recovery: nil, phase: "已取消，清理已确认") }
-                    else { try await finish(taskID, state: .failed, outcome: nil, error: error.localizedDescription, recovery: "根据失败事实修复后重试", phase: "启动未完成") }
+                    try await finishLaunchFailure(taskID: taskID, game: game, error: error)
                 }
 
-            case .integrityVerification:
-                try await phase(taskID, "正在校验完整性", progress: nil)
-                guard let gameID = task.gameId, let game = await gameRegistry.getGame(by: gameID) else { throw SchedulerError.invalidRequest("游戏不存在") }
-                let result = try await integrityVerifier.verify(game: game)
-                try await gameRegistry.updateIntegrity(id: gameID, result: result)
-                try await finish(taskID, state: .completed, outcome: result.status.rawValue, error: nil, recovery: nil, phase: result.status == .passed ? "完整性校验通过" : "已取得完整性结果")
+            case .integrityVerification, .gameRepair:
+                try await runIntegrityTask(taskID: taskID, task: task)
 
             case .versionCheck:
                 // context["fileVerification"] = "true" 时执行逐文件 MD5 校验
                 //（设置页的"校验文件完整性"手动入口）。
                 let deepVerification = task.context["fileVerification"] == "true"
                 try await phase(taskID, deepVerification ? "正在校验游戏文件" : "正在检测版本", progress: nil)
-                guard let gameID = task.gameId, let game = await gameRegistry.getGame(by: gameID), let versionChecker else { throw SchedulerError.invalidRequest("版本检查器未配置") }
+                guard let gameID = task.gameId, let game = await gameRegistry.getGame(by: gameID), let versionChecker else { throw SchedulerError.invalidRequest(L10n.text("版本检查器未配置")) }
                 let verificationProgress: (@Sendable (Double) async throws -> Void)?
                 if deepVerification {
                     verificationProgress = { @Sendable [weak self] progress in
@@ -122,7 +145,7 @@ extension TaskScheduler {
                         state: .failed,
                         outcome: "versionEvidenceConflict",
                         error: result.conflictDetails.joined(separator: "; "),
-                        recovery: "确认同一游戏、渠道和 manifest 后重试",
+                        recovery: L10n.text("确认同一游戏、渠道和 manifest 后重试"),
                         phase: "版本证据冲突，未改变游戏状态"
                     )
                 } else {
@@ -139,21 +162,21 @@ extension TaskScheduler {
 
             case .solutionApply:
                 try await phase(taskID, "正在检查兼容方案能力", progress: nil)
-                guard let gameID = task.gameId, let solutionID = task.context["solutionId"], let game = await gameRegistry.getGame(by: gameID) else { throw SchedulerError.invalidRequest("方案任务参数无效") }
+                guard let gameID = task.gameId, let solutionID = task.context["solutionId"], let game = await gameRegistry.getGame(by: gameID) else { throw SchedulerError.invalidRequest(L10n.text("方案任务参数无效")) }
                 let application = try await solutionEngine.applySolution(solutionId: solutionID, for: game)
                 try await gameRegistry.addSolutionApplication(id: gameID, application: application)
                 try await finish(taskID, state: .completed, outcome: "solutionApplied", error: nil, recovery: nil, phase: "兼容方案已应用并验证")
 
             case .solutionRevert:
                 try await phase(taskID, "正在恢复应用前状态", progress: nil)
-                guard let gameID = task.gameId, let applicationID = task.context["applicationId"], let game = await gameRegistry.getGame(by: gameID), let application = game.solutionApplications.first(where: { $0.id == applicationID }) else { throw SchedulerError.invalidRequest("回滚任务参数无效") }
+                guard let gameID = task.gameId, let applicationID = task.context["applicationId"], let game = await gameRegistry.getGame(by: gameID), let application = game.solutionApplications.first(where: { $0.id == applicationID }) else { throw SchedulerError.invalidRequest(L10n.text("回滚任务参数无效")) }
                 try await solutionEngine.rollbackSolution(application: application, game: game)
                 try await gameRegistry.updateSolutionApplicationState(id: gameID, applicationId: applicationID, newState: .rolledBack)
                 try await finish(taskID, state: .completed, outcome: "rolledBack", error: nil, recovery: nil, phase: "恢复已确认")
 
             case .wineRuntimeSetup:
                 guard let manager = wineVersionManager else {
-                    throw SchedulerError.invalidRequest("Wine 下载任务参数无效")
+                    throw SchedulerError.invalidRequest(L10n.text("Wine 下载任务参数无效"))
                 }
                 if try await manager.setupExistingManagedRuntimeIfPresent() {
                     try await phase(taskID, "正在确认已有 MiPlay Wine", progress: nil)
@@ -164,7 +187,7 @@ extension TaskScheduler {
                         $0.tagName == WineVersionManager.fixedRuntimeTag
                     }
                     guard let version else {
-                        throw SchedulerError.invalidRequest("未找到固定 Wine 目录条目")
+                        throw SchedulerError.invalidRequest(L10n.text("未找到固定 Wine 目录条目"))
                     }
                     let sessionID = UUID()
                     wineSessionIDs[taskID] = sessionID
@@ -180,7 +203,7 @@ extension TaskScheduler {
                             try await phase(
                                 taskID,
                                 "正在下载 Wine",
-                                progress: progress,
+                                progress: totalBytes > 0 ? progress : nil,
                                 downloadProgress: TaskDownloadProgress(
                                     bytesReceived: bytesReceived,
                                     totalBytes: totalBytes,
@@ -218,7 +241,7 @@ extension TaskScheduler {
                     } else if terminal {
                         try await finish(taskID, state: .completed, outcome: "runtimePairReady", error: nil, recovery: nil, phase: "固定 Wine runtime 和共享 prefix 已就绪")
                     } else {
-                        throw SchedulerError.invalidRequest("Wine 下载未产生完成事实")
+                        throw SchedulerError.invalidRequest(L10n.text("Wine 下载未产生完成事实"))
                     }
                 }
             case .wineVersionDownload, .wineCatalogQuery:
@@ -227,7 +250,7 @@ extension TaskScheduler {
                 throw SchedulerError.unsupported(task.type)
             case .backgroundMediaLoad:
                 guard let gameID = task.gameId, let backgroundMediaService else {
-                    throw SchedulerError.invalidRequest("背景素材服务未配置")
+                    throw SchedulerError.invalidRequest(L10n.text("背景素材服务未配置"))
                 }
                 try await phase(taskID, "正在加载背景素材", progress: nil)
                 await backgroundMediaService.loadMedia(for: gameID)
@@ -248,7 +271,7 @@ extension TaskScheduler {
                         state: .failed,
                         outcome: nil,
                         error: detail,
-                        recovery: "检查网络或素材缓存后重试",
+                        recovery: L10n.text("检查网络或素材缓存后重试"),
                         phase: "背景素材加载失败"
                     )
                 case .loading, .notLoaded:
@@ -256,8 +279,8 @@ extension TaskScheduler {
                         taskID,
                         state: .failed,
                         outcome: nil,
-                        error: "背景素材未产生可确认结果",
-                        recovery: "重试背景素材加载",
+                        error: L10n.text("背景素材未产生可确认结果"),
+                        recovery: L10n.text("重试背景素材加载"),
                         phase: "背景素材状态未确认"
                     )
                 }
@@ -280,11 +303,11 @@ extension TaskScheduler {
                 let isGameDownload = task.type == .gameInstall || task.type == .gameUpdate || task.type == .gamePredownload
                 let isGameRecovery = task.type == .gameUpdate && task.context["recoveryOnly"] == "true"
                 let isPredownload = task.type == .gamePredownload
-                let resumeDescription = task.type == .gameUpdate ? "可继续更新" : (task.type == .gameInstall ? "可继续安装" : "可继续下载")
+                let resumeDescription = task.type == .gameUpdate ? L10n.text("可继续更新") : (task.type == .gameInstall ? L10n.text("可继续安装") : L10n.text("可继续下载"))
                 let cancelledPhase: String
                 if task.type == .gameUpdate { cancelledPhase = "更新已暂停，可继续更新" }
                 else if task.type == .gameInstall { cancelledPhase = "安装已暂停，可继续安装" }
-                else if isPredownload { cancelledPhase = "预下载已取消，可继续下载" }
+                else if isPredownload { cancelledPhase = "预下载已暂停" }
                 else { cancelledPhase = "已取消，清理已确认" }
                 try await finish(taskID, state: .cancelled,
                                  outcome: isGameRecovery ? "recoveryInterrupted" : (isGameDownload ? "downloadInterrupted" : "cleanupVerified"),
@@ -295,22 +318,49 @@ extension TaskScheduler {
             }
         } catch {
             do {
-                let recovery = task.type == .gameUpdate ? "排除错误后可继续更新；更新完成前无法启动游戏。"
-                    : (task.type == .gameInstall ? "排除错误后可继续安装。" : "检查失败事实后手动重试")
+                let recovery: String
+                if task.type == .gameUpdate, let gameID = task.gameId {
+                    let game = await gameRegistry.getGame(by: gameID)
+                    recovery = game?.state == .gameUpdating
+                        ? L10n.text("排除错误后可继续更新；更新完成前无法启动游戏。") : L10n.text("可继续更新")
+                } else {
+                    recovery = task.type == .gameInstall ? L10n.text("排除错误后可继续安装。") : L10n.text("检查失败事实后手动重试")
+                }
                 try await finish(taskID, state: .failed, outcome: nil, error: error.localizedDescription, recovery: recovery, phase: "任务未完成")
             } catch {
-                await publishPersistenceFailure(taskID: taskID, detail: "原始错误: \(error.localizedDescription); 结果持久化失败")
+                await publishPersistenceFailure(taskID: taskID, detail: L10n.text("原始错误: %@; 结果持久化失败", String(describing: error.localizedDescription)))
             }
         }
+    }
 
-        if let finished = tasks[taskID], !recoveryHeldTasks.contains(taskID) {
-            unlockResources(for: finished)
+    private func finishLaunchFailure(taskID: ScheduledTaskID, game: Game, error: LaunchOrchestrator.LaunchError) async throws {
+        if case .cancelled = error {
+            try await finish(taskID, state: .cancelled, outcome: "cleanupVerified", error: nil, recovery: nil, phase: "已取消，清理已确认")
+            return
         }
-        activeForeground = activeForeground == taskID ? nil : activeForeground
-        activeBackground.remove(taskID)
-        executionTasks.removeValue(forKey: taskID)
-        wineSessionIDs.removeValue(forKey: taskID)
-        schedule()
+        switch try await recoverLaunchFiles(taskID: taskID, gameAtLaunch: game, error: error) {
+        case .verified:
+            try await finish(taskID, state: .completed, outcome: "filesVerified", error: nil, recovery: nil, phase: "完整性校验通过")
+        case .repaired:
+            try await finish(taskID, state: .completed, outcome: "filesRepaired", error: nil, recovery: nil, phase: "游戏文件已修复")
+        case .failed(let detail):
+            try await finish(taskID, state: .failed, outcome: LaunchRecoveryKind.gameFiles.rawValue, error: detail,
+                             recovery: L10n.text("根据失败事实修复后重试"), phase: "启动未完成")
+        case nil:
+            try await finish(taskID, state: .failed, outcome: error.recoveryKind?.rawValue,
+                             error: error.localizedDescription, recovery: L10n.text("根据失败事实修复后重试"), phase: "启动未完成")
+        }
+    }
+
+    // A launch scan is not resumable across app sessions, so progress belongs
+    // in the live snapshot. Do not rewrite AppData or race a terminal commit.
+    private func reportLaunchVerification(_ id: ScheduledTaskID, fraction: Double?) {
+        guard !Task.isCancelled, var task = tasks[id], task.state == .running else { return }
+        task.phaseDescription = fraction == nil ? "正在启动…" : "正在校验游戏文件"
+        task.progress = fraction
+        task.revision += 1
+        tasks[id] = task
+        emit(task, persistence: .memoryOnly)
     }
 
     internal func phase(
@@ -326,6 +376,10 @@ extension TaskScheduler {
         task.progress = progress
         if let downloadProgress {
             downloadProgressDetails[id] = downloadProgress
+        } else if task.type == .gameInstall || task.type == .gameUpdate || task.type == .gamePredownload {
+            // Sophon counts bytes per phase; a later file check or patch must
+            // not inherit the previous transfer's completed byte counts.
+            downloadProgressDetails.removeValue(forKey: id)
         } else if let previousDownloadProgress = downloadProgressDetails[id] {
             // Keep the completed transfer size visible while verification,
             // extraction, and installation continue. The speed is no longer

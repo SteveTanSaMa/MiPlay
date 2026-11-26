@@ -35,11 +35,16 @@ nonisolated public struct SophonMetadataClient: Sendable {
 
     /// Checks only the lightweight branch endpoint. Network and malformed
     /// metadata failures remain distinguishable from an absent pre-download.
-    public func fetchPreDownloadVersion(for game: GameType) async throws -> String? {
+    public func fetchPreDownloadVersion(for game: GameType, from installedVersion: String? = nil) async throws -> String? {
         guard game.definition.contentCapabilities.sophonPredownload else { return nil }
         let branches = try await fetchBranches(for: game)
         guard let branch = try preDownloadBranch(in: branches) else { return nil }
-        return branch["tag"] as? String
+        guard let target = branch["tag"] as? String else { return nil }
+        if let installedVersion {
+            guard try Self.compareVersions(target, installedVersion) == .orderedDescending,
+                  (branch["diff_tags"] as? [String])?.contains(installedVersion) == true else { return nil }
+        }
+        return target
     }
 
     public func fetchPreDownloadBuild(for game: GameType, audioLanguages: Set<String> = ["zh-cn"]) async throws -> SophonBuild? {
@@ -127,7 +132,7 @@ nonisolated public struct SophonMetadataClient: Sendable {
         }
         for language in audioLanguages {
             guard selected.contains(where: { $0["type"] as? String == "CATEGORY_TYPE_AUDIO" && $0["matching_field"] as? String == language }) else {
-                throw SophonProtocolError.invalidResponse("缺少已选择的语音分类：\(language)")
+                throw SophonProtocolError.invalidResponse(L10n.text("缺少已选择的语音分类：%@", language))
             }
         }
         var buildURL = URLComponents(string: "https://api-takumi.mihoyo.com/downloader/sophon_chunk/api/getBuild")!
@@ -241,7 +246,7 @@ nonisolated public struct SophonMetadataClient: Sendable {
         let response = try await getJSON(try require(components.url, "无效的历史清单 URL"))
         guard let data = response["data"] as? [String: Any], data["tag"] as? String == installedVersion,
               let manifests = data["manifests"] as? [[String: Any]] else {
-            throw SophonProtocolError.unsupported("官方未提供版本 \(installedVersion) 的完整清单")
+            throw SophonProtocolError.unsupported(L10n.text("官方未提供版本 %@ 的完整清单", installedVersion))
         }
         let audio = Set(build.categories.map(\.id).filter { ["zh-cn", "en-us", "ja-jp", "ko-kr"].contains($0) })
         let knownAudio = Set(["zh-cn", "en-us", "ja-jp", "ko-kr"])
@@ -308,7 +313,12 @@ nonisolated public struct SophonMetadataClient: Sendable {
 
     public func download(_ url: URL) async throws -> Data {
         guard url.scheme == "https", url.host != nil else { throw SophonProtocolError.invalidResponse("下载地址必须为 HTTPS") }
-        let (data, response) = try await session.data(from: url)
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(from: url)
+        } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        }
         guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
               response.url?.scheme == "https" else { throw SophonProtocolError.invalidResponse("素材请求失败") }
         return data

@@ -24,6 +24,7 @@ import XCTest
             (.installed, .launching),
             (.installed, .notInstalled),
             (.updateAvailable, .gameUpdating),
+            (.updateAvailable, .launching),
             (.updateAvailable, .installed),
             (.updateAvailable, .notInstalled),
             (.gameUpdating, .installed),
@@ -31,6 +32,7 @@ import XCTest
             (.launching, .running),
             (.launching, .launchFailed),
             (.launching, .installed),
+            (.launching, .updateAvailable),
             (.running, .installed),
             (.running, .launchFailed),
             (.launchFailed, .installed),
@@ -48,7 +50,7 @@ import XCTest
             (.notInstalled, .running),
             (.notInstalled, .launching),
             (.running, .running),
-            (.launching, .updateAvailable),
+            (.launching, .gameUpdating),
             (.gameUpdating, .running)
         ]
         for (from, to) in illegal {
@@ -68,6 +70,109 @@ import XCTest
             XCTAssertFalse(gameType.englishName.isEmpty)
             XCTAssertFalse(gameType.executableRelativePaths.isEmpty)
         }
+    }
+
+    func testAbortedLaunchRestoresTheSameGameWithDiagnostic() async throws {
+        for state in [GameBusinessState.installed, .updateAvailable, .launchFailed] {
+            let gameID = GameType.genshinImpact.rawValue
+            let game = Game(id: gameID, type: .genshinImpact,
+                            location: .init(gameID: gameID, bookmarkData: Data([1]), lastKnownPath: "/Games/Genshin",
+                                            scope: .readWrite, resolutionState: .resolvable),
+                            state: state, version: "1.0.0", lastLaunchDate: nil, solutionApplications: [])
+            let fixture = try await makeScheduler(games: [game])
+            let original = try await fixture.registry.transitionGame(id: gameID, to: .launching, environmentScope: "perGame")
+            XCTAssertEqual(original.state, state)
+            try await fixture.registry.finishAbortedLaunch(startingFrom: original, enteredLaunching: true,
+                                                          detail: "Failed to prepare the runtime", recoveryKind: .wineEnvironment)
+            let data = try await fixture.persistence.readAppData()
+            let persisted = try XCTUnwrap(data.games.first { $0.id == gameID })
+            XCTAssertEqual(persisted.state, state)
+            XCTAssertEqual(persisted.lastLaunchFailure, "Failed to prepare the runtime")
+            XCTAssertEqual(persisted.lastLaunchRecoveryKind, .wineEnvironment)
+        }
+    }
+
+    func testGameLogContextClassifiesOnlyEvidenceFromTheAuthorizedInstallation() throws {
+        let base = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let mainland = "channel=1\nsub_channel=1\ncps=mihoyo\n"
+        let scenarios: [(name: String, type: GameType, config: String?, executables: [String], marker: Bool, region: GameClientRegion)] = [
+            ("mainland executable and channel", .genshinImpact, mainland, ["YuanShen.exe"], false, .cn),
+            ("international executable", .genshinImpact, nil, ["GenshinImpact.exe"], false, .global),
+            ("unidentified mainland executable", .genshinImpact, nil, ["YuanShen.exe"], false, .unknown),
+            ("two executables", .genshinImpact, mainland, ["YuanShen.exe", "GenshinImpact.exe"], false, .unknown),
+            ("launcher region disagrees with executable", .genshinImpact,
+             #"uapc={"hk4e_global":{}}"#, ["YuanShen.exe"], false, .unknown),
+            ("shared executable with mainland fields only", .honkaiStarRail, mainland, ["StarRail.exe"], false, .unknown),
+            ("shared executable with installation marker", .honkaiStarRail, mainland, ["StarRail.exe"], true, .cn),
+            ("shared executable with global key", .honkaiStarRail,
+             mainland + #"uapc={"hkrpg_global":{}}"#, ["StarRail.exe"], false, .global),
+            ("installation marker disagrees with global key", .honkaiStarRail,
+             mainland + #"uapc={"hkrpg_global":{}}"#, ["StarRail.exe"], true, .unknown),
+            ("channel client", .genshinImpact, "channel=14\nsub_channel=0\ncps=Bilibili\n", ["YuanShen.exe"], false, .channel),
+            ("unidentified nonofficial channel", .genshinImpact, "channel=14\nsub_channel=0\ncps=other\n", ["YuanShen.exe"], false, .unknown),
+            ("multiple region keys", .zenlessZoneZero, #"uapc={"nap_cn":{},"nap_global":{}}"#, ["ZenlessZoneZero.exe"], false, .unknown),
+            ("inexact global key", .honkaiStarRail, #"uapc={"hkrpg_global_copy":{}}"#, ["StarRail.exe"], false, .unknown),
+            ("duplicated channel field", .genshinImpact, mainland + "CHANNEL=14\n", ["YuanShen.exe"], false, .unknown)
+        ]
+        for (index, scenario) in scenarios.enumerated() {
+            let root = base.appendingPathComponent("game-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            if let config = scenario.config {
+                // A comment is not identity evidence.
+                try Data(("[General]\n; hkrpg_cn\n" + config).utf8).write(to: root.appendingPathComponent("config.ini"))
+            }
+            for executable in scenario.executables {
+                try Data().write(to: root.appendingPathComponent(executable))
+            }
+            if scenario.marker {
+                let marker = ["game": scenario.type.rawValue, "region": "cn"]
+                try JSONEncoder().encode(marker).write(to: root.appendingPathComponent(".miplay-sophon-install.json"))
+            }
+            let repository = GameFileSystemRepository(appSupportDirectory: base, bookmarkResolver: BookmarkResolver(
+                resolve: { _ in .init(url: root, isStale: false) }, refresh: { _, _ in Data([2]) },
+                startAccessing: { _ in true }, stopAccessing: { _ in }
+            ))
+            let game = Game(id: "existing-game-id", type: scenario.type,
+                            location: .init(gameID: "existing-game-id", bookmarkData: Data([1]),
+                                            lastKnownPath: "/previous/directory", resolutionState: .resolvable),
+                            state: .installed, version: nil, lastLaunchDate: nil, solutionApplications: [])
+            let context = GameLogContext.resolve(for: game, using: repository)
+            XCTAssertEqual(context.gameID, game.id)
+            XCTAssertEqual(context.region, scenario.region, scenario.name)
+            XCTAssertEqual(Array(context.directory(in: base).pathComponents.suffix(2)),
+                           [scenario.type.rawValue, scenario.region.rawValue], scenario.name)
+        }
+    }
+
+    func testGameLogContextLeavesUnverifiedAndSymlinkedIdentityUnknown() throws {
+        let base = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("game", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let config = base.appendingPathComponent("outside.ini")
+        try Data(("[General]\nuapc=" + #"{"hkrpg_global":{}}"#).utf8).write(to: config)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("config.ini"), withDestinationURL: config)
+        let factory = BookmarkResolver(
+            resolve: { _ in .init(url: root, isStale: false) }, refresh: { _, _ in Data([2]) },
+            startAccessing: { _ in true }, stopAccessing: { _ in }
+        )
+        let repository = GameFileSystemRepository(appSupportDirectory: base, bookmarkResolver: factory)
+        var game = Game(id: "legacy-id", type: .honkaiStarRail,
+                        location: .init(gameID: "legacy-id", bookmarkData: Data([1]), lastKnownPath: root.path,
+                                        resolutionState: .resolvable),
+                        state: .installed, version: nil, lastLaunchDate: nil, solutionApplications: [])
+        XCTAssertEqual(GameLogContext.resolve(for: game, using: repository).region, .unknown)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("config.ini"))
+        try FileManager.default.copyItem(at: config, to: root.appendingPathComponent("config.ini"))
+        XCTAssertEqual(GameLogContext.resolve(for: game, using: repository).region, .global)
+        let denied = GameFileSystemRepository(appSupportDirectory: base, bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: root, isStale: false) }, refresh: { _, _ in Data([2]) },
+            startAccessing: { _ in false }, stopAccessing: { _ in }
+        ))
+        XCTAssertEqual(GameLogContext.resolve(for: game, using: denied).region, .unknown)
+        game.location = nil
+        XCTAssertEqual(GameLogContext.resolve(for: game, using: repository).region, .unknown)
     }
 
     func testGameTypeResolvesNestedExecutableAndDirectExecutableSelection() throws {
@@ -161,7 +266,8 @@ import XCTest
         try await registry.updateGamePath(id: GameType.genshinImpact.rawValue, newPath: "/Games/Genshin")
         try await registry.recordLaunchFailure(
             id: GameType.genshinImpact.rawValue,
-            detail: "Wine 未能加载 HoYoKProtect/WDFLDR 内核驱动"
+            detail: "Wine 未能加载 HoYoKProtect/WDFLDR 内核驱动",
+            recoveryKind: .process
         )
 
         var events: [GameRegistry.RegistryEvent] = []
@@ -170,11 +276,17 @@ import XCTest
             if event.game.lastLaunchFailure != nil { break }
         }
         XCTAssertEqual(events.last?.game.lastLaunchFailure, "Wine 未能加载 HoYoKProtect/WDFLDR 内核驱动")
+        XCTAssertEqual(events.last?.game.lastLaunchRecoveryKind, .process)
         let persisted = try await store.readAppData()
         XCTAssertEqual(
             persisted.games.first(where: { $0.id == GameType.genshinImpact.rawValue })?.lastLaunchFailure,
             "Wine 未能加载 HoYoKProtect/WDFLDR 内核驱动"
         )
+        XCTAssertEqual(persisted.games.first(where: { $0.id == GameType.genshinImpact.rawValue })?.lastLaunchRecoveryKind, .process)
+        try await registry.updateGamePath(id: GameType.genshinImpact.rawValue, newPath: "/Games/OtherGenshin")
+        let relocated = await registry.getGame(by: GameType.genshinImpact.rawValue)
+        XCTAssertNil(relocated?.lastLaunchFailure)
+        XCTAssertNil(relocated?.lastLaunchRecoveryKind)
     }
 
     func testProcessExitCommitPersistsKnownWineDriverDiagnostic() async throws {
@@ -213,31 +325,54 @@ import XCTest
             processID: UUID(),
             statusCode: 1,
             terminatedBySignal: false,
-            output: "Library WDFLDR.SYS HoYoKProtect.sys not found"
+            output: #"0218:err:module:import_dll Library WDFLDR.SYS (which is needed by L"C:\\windows\\system32\\HoYoKProtect.sys") not found"#
         )
 
         let updatedGame = await registry.getGame(by: gameID)
         XCTAssertEqual(updatedGame?.state, .installed)
+        XCTAssertEqual(updatedGame?.lastLaunchRecoveryKind, .process)
         let persistedExit = try await store.readAppData()
         XCTAssertEqual(persistedExit.games.first(where: { $0.id == gameID })?.state, .installed)
         XCTAssertEqual(
             updatedGame?.lastLaunchFailure,
-            "游戏进程异常退出（退出码 1）；本次日志显示反作弊驱动加载失败，可能存在 Wine 兼容问题"
+            L10n.text(
+                "%@。Wine 找不到 HoYoKProtect.sys 所需的 WDFLDR.SYS，游戏驱动加载失败",
+                L10n.text("游戏进程异常退出（退出码 %@）", "1")
+            )
         )
 
         // 即使本次日志出现驱动错误，终止信号和缺失状态也不能归因于反作弊。
-        for (code, signalled, expected) in [(Int32(9), true, "被强制终止"), (6, true, "崩溃"), (-1, false, "无法区分")] {
+        let output = "Library WDFLDR.SYS HoYoKProtect.sys not found"
+        let cases: [(Int32, Bool, String?)] = [
+            (SIGKILL, true, nil), (SIGTERM, true, nil), (SIGINT, true, nil), (-1, false, nil),
+            (SIGABRT, true, L10n.text("游戏进程因崩溃类信号结束（%@）；具体原因请查看本次启动日志", "SIGABRT")),
+            (137, false, GameExitDiagnostic.summary(statusCode: 137, terminatedBySignal: false, output: output))
+        ]
+        for (code, signalled, expected) in cases {
             try await registry.transitionGame(id: gameID, to: .launching)
             try await registry.recordLaunchConfirmed(id: gameID, date: Date())
             try await registry.commitProcessExit(
                 gameID: gameID, processID: UUID(), statusCode: code,
-                terminatedBySignal: signalled, output: "Library WDFLDR.SYS HoYoKProtect.sys not found"
+                terminatedBySignal: signalled, output: output
             )
             let exited = await registry.getGame(by: gameID)
             XCTAssertEqual(exited?.state, .installed)
-            XCTAssertTrue(exited?.lastLaunchFailure?.contains(expected) == true)
-            XCTAssertFalse(exited?.lastLaunchFailure?.contains("反作弊") == true)
+            XCTAssertEqual(exited?.lastLaunchFailure, expected)
+            XCTAssertEqual(exited?.lastLaunchRecoveryKind, expected == nil ? nil : .process)
         }
+
+        try await registry.transitionGame(id: gameID, to: .launching)
+        try await registry.recordLaunchConfirmed(id: gameID, date: Date())
+        let oldForceQuit = try await registry.recordProcessExitRecovery(
+            gameID: gameID, processID: UUID(), statusCode: SIGKILL, terminatedBySignal: true,
+            detail: "Pending exit state commit", failureDetail: "Older force-quit diagnostic"
+        )
+        try await registry.commitProcessExitRecovery(oldForceQuit)
+        let recovered = await registry.getGame(by: gameID)
+        XCTAssertEqual(recovered?.state, .installed)
+        XCTAssertNil(recovered?.lastLaunchFailure)
+        let pending = await registry.pendingRecoveryRecords(gameID: gameID)
+        XCTAssertTrue(pending.isEmpty)
 
         try await registry.transitionGame(id: gameID, to: .launching)
         try await registry.recordLaunchConfirmed(id: gameID, date: Date())
@@ -247,6 +382,16 @@ import XCTest
         let normalExit = await registry.getGame(by: gameID)
         XCTAssertEqual(normalExit?.state, .installed)
         XCTAssertNil(normalExit?.lastLaunchFailure)
+        XCTAssertNil(normalExit?.lastLaunchRecoveryKind)
+
+        try await registry.transitionGame(id: gameID, to: .launching)
+        try await registry.recordLaunchConfirmed(id: gameID, date: Date())
+        try await registry.commitProcessExit(
+            gameID: gameID, processID: UUID(), statusCode: 15, terminatedBySignal: true, reportFailure: false
+        )
+        let cancelled = await registry.getGame(by: gameID)
+        XCTAssertNil(cancelled?.lastLaunchFailure)
+        XCTAssertNil(cancelled?.lastLaunchRecoveryKind)
     }
 
     func testPersistenceRejectsUnsupportedSchemaAndInvalidFilename() async throws {

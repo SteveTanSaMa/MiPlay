@@ -22,6 +22,8 @@ extension LogWriter {
         public let parentOperationID: UUID?
         public let taskID: String?
         public let gameID: String?
+        public let gameType: GameType?
+        public let gameRegion: GameClientRegion?
         public let wineTag: String?
         public let phase: String
         public let result: String
@@ -43,6 +45,8 @@ extension LogWriter {
             parentOperationID: UUID? = nil,
             taskID: String? = nil,
             gameID: String? = nil,
+            gameType: GameType? = nil,
+            gameRegion: GameClientRegion? = nil,
             wineTag: String? = nil,
             phase: String,
             result: String,
@@ -61,6 +65,8 @@ extension LogWriter {
             self.parentOperationID = parentOperationID
             self.taskID = taskID
             self.gameID = gameID
+            self.gameType = gameType
+            self.gameRegion = gameRegion
             self.wineTag = wineTag
             self.phase = phase
             self.result = result
@@ -89,9 +95,9 @@ extension LogWriter {
 
         public var errorDescription: String? {
             switch self {
-            case .flushFailed: return "日志尚未保存，请稍后重试"
-            case .exportFailed: return "日志导出失败，请稍后重试"
-            case .cancelled: return "日志导出已取消"
+            case .flushFailed: return L10n.text("日志尚未保存，请稍后重试")
+            case .exportFailed: return L10n.text("日志导出失败，请稍后重试")
+            case .cancelled: return L10n.text("日志导出已取消")
             }
         }
     }

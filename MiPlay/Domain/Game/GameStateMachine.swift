@@ -20,9 +20,9 @@ public struct GameStateMachine: Sendable {
         public var errorDescription: String? {
             switch self {
             case .illegalTransition(let from, let to):
-                return "非法状态转换: \(from.rawValue) → \(to.rawValue)"
+                return L10n.text("非法状态转换: %@ → %@", String(describing: from.rawValue), String(describing: to.rawValue))
             case .invalidGame(let id):
-                return "无效的游戏: \(id)"
+                return L10n.text("无效的游戏: %@", String(describing: id))
             }
         }
     }
@@ -45,6 +45,7 @@ public struct GameStateMachine: Sendable {
 
         // UpdateAvailable → *
         case (.updateAvailable, .gameUpdating): return true
+        case (.updateAvailable, .launching): return true
         case (.updateAvailable, .installed): return true  // 用户忽略更新
         case (.updateAvailable, .notInstalled): return true
 
@@ -58,6 +59,7 @@ public struct GameStateMachine: Sendable {
         case (.launching, .running): return true
         case (.launching, .launchFailed): return true
         case (.launching, .installed): return true // 用户取消启动
+        case (.launching, .updateAvailable): return true // 启动回滚，保留之前检测到的更新
 
         // Running → *
         case (.running, .installed): return true  // 正常退出
@@ -91,19 +93,19 @@ public struct GameStateMachine: Sendable {
     nonisolated public func suggestedAction(for state: GameBusinessState) -> String {
         switch state {
         case .notInstalled:
-            return "安装"
+            return L10n.text("安装")
         case .installed:
-            return "启动游戏"
+            return L10n.text("启动游戏")
         case .updateAvailable:
-            return "更新"
+            return L10n.text("更新")
         case .gameUpdating:
-            return "更新中…"
+            return L10n.text("更新中…")
         case .launching:
-            return "启动中…"
+            return L10n.text("启动中…")
         case .running:
-            return "正在运行"
+            return L10n.text("正在运行")
         case .launchFailed:
-            return "启动游戏"
+            return L10n.text("启动游戏")
         }
     }
 
@@ -111,19 +113,19 @@ public struct GameStateMachine: Sendable {
     nonisolated public func description(for state: GameBusinessState) -> String {
         switch state {
         case .notInstalled:
-            return "尚未安装"
+            return L10n.text("尚未安装")
         case .installed:
-            return "已就绪"
+            return L10n.text("已就绪")
         case .updateAvailable:
-            return "新版本可用"
+            return L10n.text("新版本可用")
         case .gameUpdating:
-            return "正在更新…"
+            return L10n.text("正在更新…")
         case .launching:
-            return "正在启动…"
+            return L10n.text("正在启动…")
         case .running:
-            return "正在运行"
+            return L10n.text("正在运行")
         case .launchFailed:
-            return "启动失败"
+            return L10n.text("启动失败")
         }
     }
 }

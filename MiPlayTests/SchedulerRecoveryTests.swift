@@ -192,6 +192,207 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         XCTAssertEqual(task.cancellationPolicy, .cleanupAfterSideEffect)
     }
 
+    func testGameLaunchAndPredownloadCanStartInEitherOrder() async throws {
+        let directory = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let type = GameType.genshinImpact
+        let relative = type.definition.mainlandExecutableName
+        let executable = directory.appendingPathComponent(relative)
+        let executableBytes = Data("while :; do /bin/sleep 0.1; done\n".utf8)
+        try executableBytes.write(to: executable)
+        let config = directory.appendingPathComponent("config.ini")
+        let configBytes = Data("[General]\ngame_version=1.0.0\nchannel=1\nsub_channel=1\ncps=mihoyo\n".utf8)
+        try configBytes.write(to: config)
+        let token = Data([1])
+        let location = GameLocation(gameID: type.rawValue, bookmarkData: token, lastKnownPath: directory.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: type.rawValue, type: type, location: location, state: .installed,
+                        version: "1.0.0", lastLaunchDate: nil, solutionApplications: [])
+        let resolver = BookmarkResolver(resolve: { _ in .init(url: directory, isStale: false) },
+                                         refresh: { _, _ in token }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let digest = try await GameFileSystemRepository().calculateSHA256(of: executable.path)
+        let fixture = try await makeScheduler(games: [game],
+            integrityManifests: [type: .init(gameID: game.id, version: game.version, files: [relative: digest])],
+            bookmarkResolver: resolver, sophonSession: session)
+        let support = await fixture.registry.fileSystemRepository.appSupportDirectory()
+        let pair = try makeFixedWineRuntimePair(appSupport: support)
+        try await fixture.persistence.updateAppData { data in
+            data.managedWineRuntime = pair.runtime
+            data.sharedWinePrefix = pair.prefix
+        }
+        await fixture.wineManager.initialize()
+
+        do {
+            for launchWhileDownloading in [true, false] {
+                let gate = DispatchGroup()
+                gate.enter()
+                defer { gate.leave() }
+                let requested = expectation(description: "Predownload requested metadata")
+                MockURLProtocol.configure { _ in
+                    requested.fulfill()
+                    return .init(data: Data(), deliveryGate: gate)
+                }
+                let download = try await fixture.scheduler.enqueue(type: .gamePredownload, gameId: game.id, context: [
+                    "predownloadVersion": "2.0.0", "predownloadLocationBookmark": token.base64EncodedString(),
+                    "predownloadLocationPath": directory.path
+                ])
+                await fulfillment(of: [requested], timeout: 5)
+
+                if launchWhileDownloading {
+                    let launch = try await fixture.scheduler.enqueue(type: .gameLaunch, gameId: game.id)
+                    let launched = try await waitForTask(launch, scheduler: fixture.scheduler, timeout: 8)
+                    guard launched.outcome == "runningConfirmed" else {
+                        try await fixture.scheduler.cancel(taskId: download)
+                        return XCTFail(launched.error ?? "The game did not launch while downloading")
+                    }
+                }
+                let playing = await fixture.registry.getGame(by: game.id)
+                let downloading = try await fixture.scheduler.taskSnapshot(id: download)
+                XCTAssertEqual(playing?.state, .running)
+                XCTAssertEqual(downloading.state, .running)
+                XCTAssertNil(try GameInstallationLease.acquireIfAvailable(at: directory, access: .install))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(SophonInstaller.transactionDirectoryName).path))
+                XCTAssertEqual(try Data(contentsOf: executable), executableBytes)
+                XCTAssertEqual(try Data(contentsOf: config), configBytes)
+
+                try await fixture.scheduler.cancel(taskId: download)
+                let cancelled = try await waitForTask(download, scheduler: fixture.scheduler)
+                XCTAssertEqual(cancelled.state, .cancelled)
+                let stillPlaying = await fixture.registry.getGame(by: game.id)
+                XCTAssertEqual(stillPlaying?.state, .running)
+            }
+        } catch {
+            await fixture.launchOrchestrator.cancelLaunch(gameID: game.id)
+            throw error
+        }
+        await fixture.launchOrchestrator.cancelLaunch(gameID: game.id)
+    }
+
+    func testFirstInstallAllowsOtherGamesToEnterLaunchPreflight() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let games = GameType.allCases.map { type in
+            Game(id: type.rawValue, type: type, location: nil,
+                 state: type == .honkaiStarRail ? .notInstalled : .installed,
+                 version: nil, lastLaunchDate: nil, solutionApplications: [])
+        }
+        let gate = DispatchGroup()
+        gate.enter()
+        defer { gate.leave() }
+        let requestStarted = expectation(description: "The initial install is waiting for its manifest")
+        MockURLProtocol.configure { _ in
+            requestStarted.fulfill()
+            return .init(data: Data(), deliveryGate: gate)
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let fixture = try await makeScheduler(games: games, bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: directory, isStale: false) }, refresh: { _, _ in Data([1]) },
+            startAccessing: { _ in true }, stopAccessing: { _ in }
+        ), sophonSession: URLSession(configuration: configuration))
+        let install = try await fixture.scheduler.enqueue(type: .gameInstall, gameId: GameType.honkaiStarRail.rawValue,
+                                                           context: ["installBookmark": Data([1]).base64EncodedString()])
+        await fulfillment(of: [requestStarted], timeout: 5)
+        XCTAssertNil(try GameInstallationLease.acquireIfAvailable(at: directory, access: .play))
+        let sameGame = ScheduledTask(type: .gameLaunch, gameId: GameType.honkaiStarRail.rawValue)
+        let canLaunchPartialInstall = await fixture.scheduler.resourcesAvailable(for: sameGame)
+        XCTAssertFalse(canLaunchPartialInstall)
+        for type in [GameType.genshinImpact, .zenlessZoneZero] {
+            let launch = try await fixture.scheduler.enqueue(type: .gameLaunch, gameId: type.rawValue)
+            let result = try await waitForTask(launch, scheduler: fixture.scheduler)
+            // Missing fixture game files stop preflight before Wine starts.
+            XCTAssertNotNil(result.startedAt)
+            XCTAssertEqual(result.state, .failed)
+        }
+        let stillDownloading = try await fixture.scheduler.taskSnapshot(id: install)
+        XCTAssertEqual(stillDownloading.state, .running)
+        try await fixture.scheduler.cancel(taskId: install)
+        let paused = try await waitForTask(install, scheduler: fixture.scheduler)
+        XCTAssertEqual(paused.state, .cancelled)
+    }
+
+    func testInstallationLeaseUsesThePhysicalDirectoryAcrossGameIDsAndPaths() throws {
+        let base = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let game = base.appendingPathComponent("game", isDirectory: true)
+        let other = base.appendingPathComponent("other", isDirectory: true)
+        let alias = base.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: game, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: game)
+        do {
+            let playing = try XCTUnwrap(GameInstallationLease.acquireIfAvailable(at: alias, access: .play))
+            try withExtendedLifetime(playing) {
+                XCTAssertTrue(playing.matches(game))
+                XCTAssertNil(try GameInstallationLease.acquireIfAvailable(at: game, access: .install))
+                XCTAssertNotNil(try GameInstallationLease.acquireIfAvailable(at: game, access: .play))
+                XCTAssertNotNil(try GameInstallationLease.acquireIfAvailable(at: other, access: .install))
+                // The independent cache lease is compatible with play.
+                let download = try SophonDirectoryLock.acquire(at: game)
+                download.release()
+            }
+        }
+        let installing = try XCTUnwrap(GameInstallationLease.acquireIfAvailable(at: game, access: .install))
+        try withExtendedLifetime(installing) {
+            XCTAssertNil(try GameInstallationLease.acquireIfAvailable(at: alias, access: .play))
+        }
+    }
+
+    func testUpdateCachesAlongsideLaunchAndWaitsForExclusiveInstallation() async throws {
+        let id = GameType.genshinImpact.rawValue
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let location = GameLocation(gameID: id, bookmarkData: Data([1]), lastKnownPath: directory.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: id, type: .genshinImpact, location: location, state: .updateAvailable, version: "1.0.0",
+                        lastLaunchDate: nil, solutionApplications: [])
+        let fixture = try await makeScheduler(games: [game])
+        await fixture.scheduler.initialize()
+        let update = ScheduledTask(type: .gameUpdate, gameId: id)
+        let launch = ScheduledTask(type: .gameLaunch, gameId: id)
+        let support = await fixture.registry.fileSystemRepository.appSupportDirectory()
+        await fixture.scheduler.registerRunningDownloadForTest(update)
+        let playable = await fixture.scheduler.resourcesAvailable(for: launch)
+        XCTAssertTrue(playable)
+        XCTAssertTrue(ScheduledTaskType.gameUpdate.isBackground)
+
+        // The other handle represents a live Wine session in another process.
+        var playing: WineGameEnvironmentStorage.GameLease? = try .acquireIfAvailable(gameID: id, support: support)
+        XCTAssertNotNil(playing)
+        let waiting = Task {
+            try await fixture.scheduler.acquireUpdateInstallationAccess(taskID: update.id, gameID: id,
+                                                                         location: location, directory: directory, didDownload: true)
+        }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while try await fixture.scheduler.taskSnapshot(id: update.id).phaseDescription != ScheduledTask.sophonWaitingForGameExitPhaseDescription {
+            guard ContinuousClock.now < deadline else { waiting.cancel(); return XCTFail("Update never waited for the game") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let waitingGame = await fixture.registry.getGame(by: id)
+        XCTAssertEqual(waitingGame?.state, .updateAvailable)
+        let canPause = try await fixture.scheduler.taskSnapshot(id: update.id).cancellationPolicy
+        XCTAssertNotEqual(canPause, .notCancellable)
+        waiting.cancel()
+        do { _ = try await waiting.value; XCTFail("Pausing must interrupt the wait") }
+        catch is CancellationError {}
+        playing = nil
+
+        let installing = try await fixture.scheduler.acquireUpdateInstallationAccess(taskID: update.id, gameID: id,
+                                                                                      location: location, directory: directory, didDownload: true)
+        let canLaunchDuringInstall = await fixture.scheduler.resourcesAvailable(for: launch)
+        XCTAssertFalse(canLaunchDuringInstall)
+        withExtendedLifetime(installing) {
+            XCTAssertNil(try? WineGameEnvironmentStorage.GameLease.acquireIfAvailable(gameID: id, support: support))
+        }
+        await fixture.scheduler.unlockResources(for: update)
+        let playableAfterInstall = await fixture.scheduler.resourcesAvailable(for: launch)
+        XCTAssertTrue(playableAfterInstall)
+    }
+
     func testQueuedBackgroundTasksRecheckLocksBeforeStarting() async throws {
         let fixture = try await makeScheduler()
         let (started, waiting) = await fixture.scheduler.probeConflictingBackgroundTasks()
@@ -205,6 +406,15 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         XCTAssertFalse(conflictingStarted)
         XCTAssertTrue(unrelatedStarted)
         XCTAssertTrue(foregroundStillWaiting)
+    }
+
+    func testSlowLaunchAllowsAnotherGameButDoesNotOvertakeMaintenance() async throws {
+        let fixture = try await makeScheduler()
+        let result = await fixture.scheduler.probeConcurrentLaunches()
+        XCTAssertTrue(result.otherGameStarted)
+        XCTAssertTrue(result.sameGameWaited)
+        XCTAssertTrue(result.maintenanceWaited)
+        XCTAssertTrue(result.laterGameWaited)
     }
 
     func testPredownloadProgressThrottlesPersistenceButEmitsEveryTick() async throws {
@@ -241,10 +451,16 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         let afterInterval = try await fixture.persistence.readAppData().taskHistory.first { $0.id == id.id }
         XCTAssertEqual(afterInterval?.progress, 0.5)
         try await fixture.scheduler.phase(id, "正在预下载", progress: 1)
-        try await fixture.scheduler.phase(id, "正在预下载", progress: 1)
+        var ticks = await fixture.scheduler.makeProgressStream().makeAsyncIterator()
+        let transfer = TaskDownloadProgress(bytesReceived: 1000, totalBytes: 1000, speed: 250)
+        try await fixture.scheduler.phase(id, "正在预下载", progress: 1, downloadProgress: transfer)
+        let downloaded = await ticks.next()
+        XCTAssertEqual(downloaded?.download, transfer)
         let boundary = try await fixture.persistence.readAppData().taskHistory.first { $0.id == id.id }
         XCTAssertEqual(boundary?.progress, 1)
         try await fixture.scheduler.phase(id, "正在校验", progress: nil)
+        let verifying = await ticks.next()
+        XCTAssertNil(verifying?.download)
         let afterPhaseChange = try await fixture.persistence.readAppData().taskHistory.first { $0.id == id.id }
         XCTAssertEqual(afterPhaseChange?.phase, "正在校验")
         XCTAssertNil(afterPhaseChange?.progress)
@@ -281,7 +497,8 @@ private final class PatchCancellationCounter: @unchecked Sendable {
             let taskID = try await fixture.scheduler.enqueue(type: .gamePredownload, gameId: gameID, context: context)
             let task = try await waitForTask(taskID, scheduler: fixture.scheduler)
             XCTAssertEqual(task.state, .failed)
-            XCTAssertTrue(task.error?.contains("预下载目录授权已变化") == true, "\(task.error ?? "missing error")")
+            let invalidRequest = TaskScheduler.SchedulerError.invalidRequest(L10n.text("预下载目录授权已变化，请重新选择预下载"))
+            XCTAssertEqual(task.error, invalidRequest.localizedDescription)
             let after = await fixture.registry.getGame(by: gameID)
             XCTAssertEqual(after?.state, .installed)
             XCTAssertEqual(after?.version, "1.0.0")
@@ -370,7 +587,7 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         XCTAssertEqual(result.state, .failed)
         XCTAssertEqual(result.outcome, "versionEvidenceConflict")
         XCTAssertNil(result.progress)
-        XCTAssertTrue(progress.contains(where: { $0.phase == "正在检测版本" }))
+        XCTAssertTrue(progress.contains(where: { $0.phase == L10n.text("正在检测版本") }))
         let projectedGame = await fixture.registry.getGame(by: game.id)
         let persistedData = try await fixture.persistence.readAppData()
         XCTAssertNil(projectedGame?.version)
@@ -419,7 +636,7 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         let persisted = try await store.readAppData()
 
         XCTAssertEqual(repaired.state, .failed)
-        XCTAssertEqual(repaired.error, "应用退出时任务被中断")
+        XCTAssertEqual(repaired.error, L10n.text("应用退出时任务被中断"))
         XCTAssertEqual(persisted.taskHistory.first?.status, ScheduledTaskState.failed.rawValue)
         XCTAssertNil(persisted.taskHistory.first?.progress)
     }
@@ -440,7 +657,7 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         let task = try await fixture.scheduler.taskSnapshot(id: ScheduledTaskID(record.id))
         XCTAssertEqual(task.state, .failed)
         XCTAssertEqual(task.phaseDescription, "更新恢复中断，可继续更新")
-        XCTAssertEqual(task.recovery, "继续更新")
+        XCTAssertEqual(task.recovery, L10n.text("继续更新"))
     }
 
     func testInterruptedUpdateKeepsGameBlockedAndPreservesResumeContext() async throws {
@@ -465,7 +682,7 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         let restoredGame = await fixture.registry.getGame(by: game.id)
         XCTAssertEqual(task.state, .failed)
         XCTAssertEqual(task.phaseDescription, "更新中断，可继续更新")
-        XCTAssertEqual(task.recovery, "继续更新")
+        XCTAssertEqual(task.recovery, L10n.text("继续更新"))
         XCTAssertEqual(task.context, context)
         XCTAssertEqual(restoredGame?.state, .gameUpdating)
         XCTAssertEqual(restoredGame?.version, "1.0.0")
@@ -997,7 +1214,7 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         } catch {
             let description = error.localizedDescription
             XCTAssertFalse(
-                description.contains("启动进行中"),
+                description.contains(L10n.text("启动进行中，暂缓执行状态恢复")),
                 "恢复入口被会话守卫拒绝（本次修复的目标场景）: \(description)"
             )
         }
@@ -1242,7 +1459,7 @@ private final class PatchCancellationCounter: @unchecked Sendable {
             XCTFail("提交失败时不应恢复成功")
         } catch {
             XCTAssertFalse(
-                error.localizedDescription.contains("启动进行中"),
+                error.localizedDescription.contains(L10n.text("启动进行中，暂缓执行状态恢复")),
                 "恢复入口必须可达: \(error)"
             )
         }
@@ -1294,7 +1511,7 @@ private final class PatchCancellationCounter: @unchecked Sendable {
             try await firstSession.orchestrator.retryProcessExitRecovery(recordID: record.id)
             XCTFail("提交失败时不应恢复成功")
         } catch {
-            XCTAssertFalse(error.localizedDescription.contains("启动进行中"), "恢复入口必须可达: \(error)")
+            XCTAssertFalse(error.localizedDescription.contains(L10n.text("启动进行中，暂缓执行状态恢复")), "恢复入口必须可达: \(error)")
         }
         let killsAfterRelease = fixture.killCount()
 
@@ -1342,19 +1559,46 @@ private extension TaskScheduler {
         return (activeBackground.count, queue.count)
     }
 
+    func registerRunningDownloadForTest(_ task: ScheduledTask) {
+        var task = task
+        task.state = .running
+        tasks[task.id] = task
+        lockResources(for: task)
+    }
+
     func probeForegroundPriority() -> (Bool, Bool, Bool) {
         let foregroundID = ScheduledTaskID()
         let conflictingID = ScheduledTaskID()
         let unrelatedID = ScheduledTaskID()
-        tasks[foregroundID] = ScheduledTask(id: foregroundID, type: .gameUpdate, gameId: "first-game")
-        tasks[conflictingID] = ScheduledTask(id: conflictingID, type: .gamePredownload, gameId: "first-game")
+        tasks[foregroundID] = ScheduledTask(id: foregroundID, type: .gameLaunch, gameId: "first-game")
+        tasks[conflictingID] = ScheduledTask(id: conflictingID, type: .gameInstall, gameId: "first-game")
         tasks[unrelatedID] = ScheduledTask(id: unrelatedID, type: .gamePredownload, gameId: "other-game")
         queue.append(contentsOf: [foregroundID, conflictingID, unrelatedID])
         // A different foreground task is running, leaving the first game's
-        // update waiting until the foreground slot becomes available.
-        activeForeground = ScheduledTaskID("already-running")
+        // launch waiting until the foreground slot becomes available.
+        let maintenance = ScheduledTask(type: .wineRuntimeSetup, gameId: nil)
+        tasks[maintenance.id] = maintenance
+        activeForeground.insert(maintenance.id)
         schedule()
         return (activeBackground.contains(conflictingID), activeBackground.contains(unrelatedID), queue.contains(foregroundID))
+    }
+
+    func probeConcurrentLaunches() -> (otherGameStarted: Bool, sameGameWaited: Bool, maintenanceWaited: Bool, laterGameWaited: Bool) {
+        let verifying = ScheduledTask(type: .gameLaunch, gameId: "hsr")
+        tasks[verifying.id] = verifying
+        activeForeground.insert(verifying.id)
+        lockResources(for: verifying)
+        let duplicate = ScheduledTask(type: .gameLaunch, gameId: "hsr")
+        let independent = ScheduledTask(type: .gameLaunch, gameId: "zzz")
+        let maintenance = ScheduledTask(type: .wineRuntimeSetup, gameId: nil)
+        let later = ScheduledTask(type: .gameLaunch, gameId: "genshin")
+        for task in [duplicate, independent, maintenance, later] {
+            tasks[task.id] = task
+            queue.append(task.id)
+        }
+        schedule()
+        return (executionTasks[independent.id] != nil, queue.contains(duplicate.id),
+                queue.contains(maintenance.id), queue.contains(later.id))
     }
 }
 @preconcurrency @MainActor final class SophonDirectoryLockTests: XCTestCase {
@@ -1437,23 +1681,33 @@ private extension TaskScheduler {
         do {
             _ = try await second.acquireExclusiveAccess(destination: alias)
             XCTFail("A path alias must resolve to the already locked physical directory")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("另一个 MiPlay")) }
+        } catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("此游戏目录正在被另一个 MiPlay 进程下载、更新或恢复，请等待其完成"))
+        }
         do {
             _ = try await second.run(game: .genshinImpact, destination: root, mode: .install) { _ in }
             XCTFail("Installation must be excluded")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("另一个 MiPlay")) }
+        } catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("此游戏目录正在被另一个 MiPlay 进程下载、更新或恢复，请等待其完成"))
+        }
         do {
             _ = try await second.run(game: .genshinImpact, destination: root, mode: .update) { _ in }
             XCTFail("Update must be excluded")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("另一个 MiPlay")) }
+        } catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("此游戏目录正在被另一个 MiPlay 进程下载、更新或恢复，请等待其完成"))
+        }
         do {
             _ = try await second.preDownload(game: .genshinImpact, destination: root, expectedVersion: "9.9.0") { _ in }
             XCTFail("Predownload must be excluded")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("另一个 MiPlay")) }
+        } catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("此游戏目录正在被另一个 MiPlay 进程下载、更新或恢复，请等待其完成"))
+        }
         do {
             _ = try await second.recover(destination: root, game: .genshinImpact)
             XCTFail("Recovery must be excluded")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("另一个 MiPlay")) }
+        } catch {
+            XCTAssertEqual(error.localizedDescription, L10n.text("此游戏目录正在被另一个 MiPlay 进程下载、更新或恢复，请等待其完成"))
+        }
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
     }
 
@@ -1501,7 +1755,7 @@ private extension TaskScheduler {
                 XCTFail("\(kind) must guard the shared runtime across game IDs before missing-path/Wine validation")
                 continue
             }
-            XCTAssertTrue(detail.contains("请先恢复现有游戏会话"))
+            XCTAssertEqual(detail, L10n.text("请先恢复现有游戏会话，再启动游戏：%@", record.detail))
             let stored = try await fixture.persistence.readAppData()
             XCTAssertEqual(stored.games.first(where: { $0.id == second.id })?.state, .installed)
             XCTAssertNil(stored.games.first(where: { $0.id == second.id })?.lastLaunchFailure)
@@ -1553,9 +1807,9 @@ private extension TaskScheduler {
         let server = fixture.supportDirectory.appendingPathComponent("WineVersions/\(WineVersionManager.fixedRuntimeTag)/bin/wineserver")
         let script = """
         #!/bin/sh
-        echo "$1" >> \(GameLaunchPreparation.shellQuote(fixture.serverLog.path))
+        echo "$1" >> \(shellQuote(fixture.serverLog.path))
         case "$1" in
-          -w) if [ -f \(GameLaunchPreparation.shellQuote(fixture.marker.path)) ]; then exit 0; else /bin/sleep 8; fi ;;
+          -w) if [ -f \(shellQuote(fixture.marker.path)) ]; then exit 0; else /bin/sleep 8; fi ;;
           -k) exit 0 ;;
           *) exit 0 ;;
         esac
@@ -1573,7 +1827,7 @@ private extension TaskScheduler {
         let session = try await fixture.makeSession()
         let outcome = await session.orchestrator.launch(game: fixture.game)
         guard case .failure(let error) = outcome else { return XCTFail("A still-active prior Wine session must block launch") }
-        XCTAssertTrue(error.localizedDescription.contains("旧 Wine 会话尚未确认结束"))
+        XCTAssertTrue(error.localizedDescription.contains(L10n.text("旧 Wine 会话尚未确认结束，请先正常退出游戏后重试：%@", "")))
         XCTAssertEqual(fixture.killCount(), 0, "Failure cleanup must release only its lease, never send -k to the old game")
         XCTAssertEqual(try Data(contentsOf: graphics.target), graphics.deployed)
         XCTAssertEqual(try Data(contentsOf: graphics.journal.appendingPathComponent("journal.json")), journalBefore)
@@ -1600,7 +1854,7 @@ private extension TaskScheduler {
             try await restarted.orchestrator.retryProcessExitRecovery(recordID: record.id)
             XCTFail("An active old wineserver must keep recovery pending")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("旧 Wine 会话尚未确认结束"))
+            XCTAssertTrue(error.localizedDescription.contains(L10n.text("旧 Wine 会话尚未确认结束，请先正常退出游戏后重试：%@", "")))
         }
         XCTAssertEqual(fixture.killCount(), 0)
         XCTAssertEqual(try Data(contentsOf: graphics.target), graphics.deployed)
@@ -1632,7 +1886,7 @@ private extension TaskScheduler {
             try await fixture.launchOrchestrator.retryProcessExitRecovery(recordID: record.id)
             XCTFail("Missing runtime cannot prove the old Wine session stopped")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("无法验证现有 Wine 环境"))
+            XCTAssertTrue(error.localizedDescription.contains(L10n.text("无法验证现有 Wine 环境，保留游戏会话恢复记录")))
         }
         let pending = await fixture.registry.pendingRecoveryRecords()
         XCTAssertTrue(pending.contains { $0.id == record.id })
@@ -1730,9 +1984,17 @@ private extension TaskScheduler {
                 fileSystemRepository: fileSystem, processManager: process, logWriter: logger),
             logWriter: logger, wineRuntimeProvider: provider)
         await manager.initialize()
+        var manifests: [GameType: FileIntegrityVerifier.Manifest] = [:]
+        for game in games {
+            let relative = game.type.executableRelativePaths[0]
+            let executable = root.appendingPathComponent(game.type.rawValue).appendingPathComponent(relative)
+            manifests[game.type] = .init(gameID: game.id, version: game.version,
+                                         files: [relative: try await fileSystem.calculateSHA256(of: executable.path)])
+        }
         let validator = PreLaunchValidator(fileSystemRepository: fileSystem,
             systemDetector: SystemEnvironmentDetector { _ in (free: UInt64.max, total: UInt64.max) },
-            wineRuntimeProvider: provider, wineVersionManager: manager, gameRegistry: registry)
+            wineRuntimeProvider: provider, wineVersionManager: manager,
+            integrityVerifier: FileIntegrityVerifier(fileSystemRepository: fileSystem, manifests: manifests), gameRegistry: registry)
         let orchestrator = LaunchOrchestrator(preLaunchValidator: validator, wineRuntimeProvider: provider,
             wineVersionManager: manager, processManager: process,
             performanceOptionManager: PerformanceOptionManager(persistenceStore: store, logWriter: logger),

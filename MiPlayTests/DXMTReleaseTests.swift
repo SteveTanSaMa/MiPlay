@@ -204,6 +204,88 @@ import CryptoKit
         print("DXMT live release probe: \(release.tag), bytes=\(release.assetSize), publisherSHA256=\(release.sha256 ?? "unavailable"), retained seed=\(seed.displayName), imported=\(component.displayName)")
     }
 
+    func testExperimentalVKD3DRejectsWrongArchivesAndCleansStaging() async throws {
+        let root = try makeTemporaryDirectory()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let store = ExperimentalD3D12ComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let wrong = root.appendingPathComponent("wrong.tar.zst")
+        try Data(count: 5_512_171).write(to: wrong)
+        do {
+            _ = try await store.prepareVKD3D(vkd3dArchiveURL: wrong, moltenVKArchiveURL: wrong)
+            XCTFail("A right-sized archive with different bytes must not be installed")
+        } catch ExperimentalD3D12ComponentStore.Failure.invalid { }
+        let installed = try await store.installedComponent()
+        XCTAssertNil(installed)
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: store.rootURL.path).isEmpty)
+
+        let cancelled = Task {
+            while !Task.isCancelled { await Task.yield() }
+            return try await store.prepareVKD3D(vkd3dArchiveURL: wrong, moltenVKArchiveURL: wrong)
+        }
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            XCTFail("A cancelled preparation must propagate cancellation")
+        } catch is CancellationError { }
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: store.rootURL.path).isEmpty)
+    }
+
+    func testExperimentalVKD3DPinnedReleaseIntoTemporaryStore() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let vkd3d = environment["MIPLAY_VKD3D_ARCHIVE"],
+              let moltenVK = environment["MIPLAY_MOLTENVK_ARCHIVE"] else {
+            throw XCTSkip("Set TEST_RUNNER_MIPLAY_VKD3D_ARCHIVE and TEST_RUNNER_MIPLAY_MOLTENVK_ARCHIVE to the pinned release archives")
+        }
+        let root = try makeTemporaryDirectory()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let store = ExperimentalD3D12ComponentStore(supportDirectory: root)
+        let installed = try await store.prepareVKD3D(
+            vkd3dArchiveURL: URL(fileURLWithPath: vkd3d), moltenVKArchiveURL: URL(fileURLWithPath: moltenVK))
+        try ExperimentalD3D12ComponentStore.validate(installed)
+        let reused = try await store.prepareVKD3D()
+        XCTAssertEqual(reused, installed)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: store.rootURL.path), [installed.id])
+
+        let bridge = installed.directoryURL.appendingPathComponent("moltenvk")
+        for saving in [false, true] {
+            let env = ExperimentalD3D12LaunchEnvironment.applying(
+                component: installed,
+                to: ["VKD3D_METALFX_SPATIAL": "1", "MallocSpaceEfficient": "invalid", "CX_ACTIVE_GRAPHICS_BACKEND": "d3dmetal"],
+                memorySaving: saving
+            )
+            let launch = try ApplicationLauncher.launchServicesEnvironment(env)
+            XCTAssertEqual(launch["VKD3D_METALFX_SPATIAL"], "0")
+            XCTAssertEqual(launch["MallocSpaceEfficient"], saving ? "1" : "0")
+            XCTAssertEqual(launch["MIPLAY_VKD3D_LIBRARY_PATH"], bridge.path)
+            XCTAssertNil(launch["CX_ACTIVE_GRAPHICS_BACKEND"])
+        }
+
+        let alias = bridge.appendingPathComponent("libvulkan.1.dylib")
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: alias.path), "libMoltenVK.dylib")
+        try fm.removeItem(at: alias)
+        try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: "/usr/lib/libSystem.B.dylib")
+        XCTAssertThrowsError(try ExperimentalD3D12ComponentStore.validate(installed))
+        try fm.removeItem(at: alias)
+        try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: "libMoltenVK.dylib")
+
+        let foreign = bridge.appendingPathComponent("unexpected.dylib")
+        try Data().write(to: foreign)
+        XCTAssertThrowsError(try ExperimentalD3D12ComponentStore.validate(installed))
+        try fm.removeItem(at: foreign)
+        let configuration = installed.directoryURL.appendingPathComponent("config/vkd3d.conf")
+        var tampered = try Data(contentsOf: configuration)
+        tampered[0] ^= 1
+        try tampered.write(to: configuration)
+        XCTAssertThrowsError(try ExperimentalD3D12ComponentStore.validate(installed))
+        do {
+            _ = try await store.installedComponent()
+            XCTFail("A changed file must not be reused")
+        } catch ExperimentalD3D12ComponentStore.Failure.invalid { }
+        XCTAssertEqual(try Data(contentsOf: configuration), tampered)
+    }
+
     private func dxmtReleaseJSON(tag: String, assetURL: String? = nil, digest: String? = nil) -> [String: Any] {
         var asset: [String: Any] = ["name": "dxmt-\(tag)-builtin.tar.gz", "size": 123,
             "browser_download_url": assetURL ?? "https://github.com/3Shain/dxmt/releases/download/\(tag)/dxmt-\(tag)-builtin.tar.gz", "state": "uploaded"]

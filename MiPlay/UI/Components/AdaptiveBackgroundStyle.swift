@@ -67,16 +67,21 @@ struct AdaptiveBackgroundStyle: ViewModifier {
     }
 }
 
-/// A small opposing halo protects glyph edges on detailed or moving artwork;
-/// unlike a panel-wide scrim, it leaves the native glass refraction visible.
+/// Icons and markers keep their halo over detailed artwork. Text uses it only for dark ink.
 struct AdaptiveForegroundProtection: ViewModifier {
+    var isText = false
+    var isEnabled = true
     @Environment(\.backgroundContrastPalette) private var palette
 
     func body(content: Content) -> some View {
-        let color = palette.shadow.color.opacity(palette.shadowOpacity)
-        let edge: CGFloat = palette.requiresStrongOutline ? 0.65 : 0
-        content
-            .shadow(color: color, radius: palette.requiresStrongOutline ? 0 : 1, x: edge, y: edge)
-            .shadow(color: color, radius: 0, x: -edge, y: -edge)
+        if isEnabled && !(isText && palette.usesLightText) {
+            let color = palette.shadow.color.opacity(palette.shadowOpacity)
+            let edge: CGFloat = palette.requiresStrongOutline ? 0.65 : 0
+            content
+                .shadow(color: color, radius: palette.requiresStrongOutline ? 0 : 1, x: edge, y: edge)
+                .shadow(color: color, radius: 0, x: -edge, y: -edge)
+        } else {
+            content
+        }
     }
 }

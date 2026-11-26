@@ -7,18 +7,24 @@ import Foundation
 extension WineVersionDownloader {
     internal nonisolated func validateManagedTag(_ tagName: String) throws {
         guard BuiltInWineVersions.source(for: tagName) != nil else {
-            throw DownloaderError.assetForbidden("未批准的 Wine 版本标签: \(tagName)")
+            throw DownloaderError.assetForbidden(L10n.text("未批准的 Wine 版本标签: %@", String(describing: tagName)))
         }
     }
 
     internal nonisolated func validateApprovedAsset(_ asset: ApprovedAsset) throws {
+        if let descriptor = WineRuntimeDescriptor.approved(tag: asset.tagName), descriptor.source.strategy == .pinnedAsset {
+            guard descriptor.variant.isSelectable, asset == descriptor.approvedAsset else {
+                throw DownloaderError.assetForbidden(L10n.text("实验 Wine asset 与批准的版本不匹配"))
+            }
+            return
+        }
         try validateManagedTag(asset.tagName)
         guard let source = BuiltInWineVersions.sourceDescriptor(for: asset.sourceID) else {
-            throw DownloaderError.assetForbidden("未批准的 Wine 来源: \(asset.sourceID)")
+            throw DownloaderError.assetForbidden(L10n.text("未批准的 Wine 来源: %@", String(describing: asset.sourceID)))
         }
         guard asset.fileSize >= 0,
               !asset.assetName.isEmpty else {
-            throw DownloaderError.assetForbidden("Wine asset 元数据不完整")
+            throw DownloaderError.assetForbidden(L10n.text("Wine asset 元数据不完整"))
         }
         try validateApprovedAsset(
             asset.url,
@@ -29,10 +35,7 @@ extension WineVersionDownloader {
     }
 
     internal nonisolated func validateApprovedAsset(_ url: URL, tagName: String, assetName: String) throws {
-        guard let source = BuiltInWineVersions.sourceDescriptor(for: "officialGitHub") else {
-            throw DownloaderError.assetForbidden("缺少批准的 Wine 来源")
-        }
-        try validateApprovedAsset(url, tagName: tagName, assetName: assetName, source: source)
+        try validateApprovedAsset(url, tagName: tagName, assetName: assetName, source: BuiltInWineVersions.officialSource)
     }
 
     internal nonisolated func validateApprovedAsset(
@@ -41,19 +44,25 @@ extension WineVersionDownloader {
         assetName: String,
         source: BuiltInWineVersions.SourceDescriptor
     ) throws {
+        let releaseTag = WineRuntimeDescriptor.approved(tag: tagName)?.source.releaseTag ?? tagName
         guard url.scheme?.lowercased() == "https",
               url.host?.lowercased() == source.allowedAssetHost.lowercased(),
-              url.path.hasPrefix(source.allowedAssetPathPrefix + tagName + "/"),
+              url.path.hasPrefix(source.allowedAssetPathPrefix + releaseTag + "/"),
               url.pathExtension.lowercased() == "xz",
               assetName.hasSuffix(".tar.xz"),
               source.supportsAssetName(assetName),
               url.lastPathComponent == assetName else {
-            throw DownloaderError.assetForbidden("Wine asset 不在批准来源 allowlist 内")
+            throw DownloaderError.assetForbidden(L10n.text("Wine asset 不在批准来源 allowlist 内"))
         }
     }
 
     internal nonisolated func allowedRedirectHosts(for asset: ApprovedAsset) -> [String] {
-        guard let source = BuiltInWineVersions.sourceDescriptor(for: asset.sourceID) else { return [] }
+        if let approved = WineRuntimeDescriptor.approved(tag: asset.tagName),
+           approved.approvedAsset == asset {
+            return (["github.com"] + approved.source.redirectHosts).map { $0.lowercased() }
+        }
+        let source = BuiltInWineVersions.sourceDescriptor(for: asset.sourceID)
+        guard let source else { return [] }
         return ([source.allowedAssetHost] + source.allowedAssetRedirectHosts).map { $0.lowercased() }
     }
 
@@ -63,7 +72,7 @@ extension WineVersionDownloader {
             guard name.isEmpty == false,
                   name.hasPrefix("/") == false,
                   name.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0 == ".." }) == false else {
-                throw DownloaderError.extractionFailed("归档包含越界条目: \(name)")
+                throw DownloaderError.extractionFailed(L10n.text("归档包含越界条目: %@", String(describing: name)))
                         }
                     }
                 }
@@ -79,7 +88,7 @@ extension WineVersionDownloader {
                   linkPath.hasPrefix("/") == false,
                   target.isEmpty == false,
                   target.hasPrefix("/") == false else {
-                throw DownloaderError.extractionFailed("归档包含绝对路径符号链接")
+                throw DownloaderError.extractionFailed(L10n.text("归档包含绝对路径符号链接"))
             }
 
             let linkURL = root.appendingPathComponent(linkPath, isDirectory: false)
@@ -87,7 +96,7 @@ extension WineVersionDownloader {
                 .appendingPathComponent(target, isDirectory: false)
                 .standardizedFileURL
             guard resolvedTarget.path.hasPrefix(rootPrefix) else {
-                throw DownloaderError.extractionFailed("归档包含越界符号链接: \(linkPath)")
+                throw DownloaderError.extractionFailed(L10n.text("归档包含越界符号链接: %@", String(describing: linkPath)))
             }
         }
     }
@@ -124,14 +133,14 @@ extension WineVersionDownloader {
             includingPropertiesForKeys: [.isSymbolicLinkKey],
             options: []
         ) else {
-            throw DownloaderError.extractionFailed("无法检查解压目录")
+            throw DownloaderError.extractionFailed(L10n.text("无法检查解压目录"))
         }
 
         for case let childURL as URL in enumerator {
             let values = try childURL.resourceValues(forKeys: [.isSymbolicLinkKey])
             let canonical = childURL.resolvingSymlinksInPath().standardizedFileURL
             guard canonical.path.hasPrefix(containedPrefix) else {
-                throw DownloaderError.extractionFailed("解压条目通过符号链接越界: \(childURL.lastPathComponent)")
+                throw DownloaderError.extractionFailed(L10n.text("解压条目通过符号链接越界: %@", String(describing: childURL.lastPathComponent)))
             }
             // Links that remain inside the staging root are allowed by Wine
             // archives; links escaping the root were rejected above.
@@ -144,7 +153,7 @@ extension WineVersionDownloader {
         let canonicalDirectory = staging.directoryURL.resolvingSymlinksInPath().standardizedFileURL
         guard canonicalDirectory.path.hasPrefix(rootPath),
               staging.directoryURL.path != staging.rootURL.path else {
-            throw DownloaderError.cleanupFailed("拒绝清理托管 staging 之外的目录")
+            throw DownloaderError.cleanupFailed(L10n.text("拒绝清理托管 staging 之外的目录"))
         }
         guard FileManager.default.fileExists(atPath: staging.directoryURL.path) else {
             return

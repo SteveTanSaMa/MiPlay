@@ -20,17 +20,18 @@ public actor MediaCacheManager {
         public var errorDescription: String? {
             switch self {
             case .cacheFull(let detail):
-                return "缓存已满: \(detail)"
+                return L10n.text("缓存已满: %@", String(describing: detail))
             case .writeFailed(let detail):
-                return "缓存写入失败: \(detail)"
+                return L10n.text("缓存写入失败: %@", String(describing: detail))
             case .readFailed(let detail):
-                return "缓存读取失败: \(detail)"
+                return L10n.text("缓存读取失败: %@", String(describing: detail))
             }
         }
     }
 
     private let fileManager: FileManager
     private let baseURL: URL?
+    nonisolated static let presentedBackgroundGroupID = ".presented"
 
     public init(baseURL: URL? = nil) {
         self.fileManager = FileManager.default
@@ -94,7 +95,7 @@ public actor MediaCacheManager {
             }
         } catch {
             try? fileManager.removeItem(at: temporary)
-            throw CacheError.writeFailed("缓存元数据写入失败: \(error.localizedDescription)")
+            throw CacheError.writeFailed(L10n.text("缓存元数据写入失败: %@", String(describing: error.localizedDescription)))
         }
     }
 
@@ -115,7 +116,9 @@ public actor MediaCacheManager {
         let contents = try fileManager.contentsOfDirectory(atPath: dir.path)
         var groups: [String] = []
         for item in contents {
-            guard item != ".archive" else { continue }
+            guard item != ".archive", item != Self.presentedBackgroundGroupID, item != ".presented-staging" else {
+                continue
+            }
             let itemURL = dir.appendingPathComponent(item, isDirectory: true)
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: itemURL.path, isDirectory: &isDirectory),
@@ -123,6 +126,43 @@ public actor MediaCacheManager {
             groups.append(item)
         }
         return groups
+    }
+
+    func preservePresentedBackground(
+        forGameId gameId: String,
+        groupID: String,
+        primaryPath: String,
+        assetPaths: [String]
+    ) throws -> [String: String] {
+        let gameDirectory = cacheDirectory().appendingPathComponent(gameId, isDirectory: true)
+        let source = gameDirectory.appendingPathComponent(groupID, isDirectory: true).standardizedFileURL
+        let primaryFile = URL(fileURLWithPath: primaryPath).standardizedFileURL
+        guard primaryFile.deletingLastPathComponent().path == source.path else { return [:] }
+
+        let destination = gameDirectory.appendingPathComponent(Self.presentedBackgroundGroupID, isDirectory: true)
+        let temporary = gameDirectory.appendingPathComponent(".presented-staging", isDirectory: true)
+        if fileManager.fileExists(atPath: temporary.path) {
+            try fileManager.removeItem(at: temporary)
+        }
+        try fileManager.createDirectory(at: temporary, withIntermediateDirectories: false)
+        defer { try? fileManager.removeItem(at: temporary) }
+        var preserved: [String: String] = [:]
+        for path in Set(assetPaths + [primaryPath]) {
+            let file = URL(fileURLWithPath: path).standardizedFileURL
+            guard file.deletingLastPathComponent().path == source.path else { continue }
+            let staged = temporary.appendingPathComponent(file.lastPathComponent)
+            do {
+                try fileManager.linkItem(at: file, to: staged)
+            } catch {
+                try fileManager.copyItem(at: file, to: staged)
+            }
+            preserved[path] = destination.appendingPathComponent(file.lastPathComponent).path
+        }
+        if fileManager.fileExists(atPath: destination.path) {
+            try fileManager.removeItem(at: destination)
+        }
+        try fileManager.moveItem(at: temporary, to: destination)
+        return preserved
     }
 
     /// 写入缓存（不自动删除旧素材，由用户手动清理）
@@ -135,7 +175,7 @@ public actor MediaCacheManager {
     public func readFromCache(for key: String) throws -> Data {
         let url = cachedFileURL(for: key)
         guard fileManager.fileExists(atPath: url.path) else {
-            throw CacheError.readFailed("缓存文件不存在: \(key)")
+            throw CacheError.readFailed(L10n.text("缓存文件不存在: %@", String(describing: key)))
         }
         return try Data(contentsOf: url)
     }

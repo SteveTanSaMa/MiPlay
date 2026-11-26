@@ -23,8 +23,8 @@ public final class BackgroundMediaService {
 
         public var errorDescription: String? {
             switch self {
-            case .unavailable(let detail): return "背景组不可用: \(detail)"
-            case .persistenceFailed(let detail): return "背景组选择持久化失败: \(detail)"
+            case .unavailable(let detail): return L10n.text("背景组不可用: %@", String(describing: detail))
+            case .persistenceFailed(let detail): return L10n.text("背景组选择持久化失败: %@", String(describing: detail))
             }
         }
     }
@@ -38,9 +38,9 @@ public final class BackgroundMediaService {
 
         public var displayName: String {
             switch self {
-            case .dynamic: return "默认动态"
-            case .static: return "默认静态"
-            case .custom: return "自定义图片"
+            case .dynamic: return L10n.text("默认动态")
+            case .static: return L10n.text("默认静态")
+            case .custom: return L10n.text("自定义图片")
             }
         }
     }
@@ -65,6 +65,7 @@ public final class BackgroundMediaService {
     // MARK: - Published State（按游戏）
 
     internal var mediaStates: [String: MediaState] = [:]
+    internal var presentedMediaStates: [String: MediaState] = [:]
     internal var backgroundModes: [String: BackgroundMode] = [:]
     internal var customImagePaths: [String: String] = [:]
     /// Theme 装饰图本地路径（原始 WebP 或旧 PNG，叠加在背景之上）
@@ -180,6 +181,33 @@ public final class BackgroundMediaService {
         return mediaStates[gameId] ?? .notLoaded
     }
 
+    internal func publishMedia(for gameId: String, path: String, isVideo: Bool) {
+        let state = MediaState.ready(localPath: path, isVideo: isVideo)
+        mediaStates[gameId] = state
+        presentedMediaStates[gameId] = state
+    }
+
+    internal func restoreCachedMedia(preferredGameID: String?) async {
+        let gameIDs = GameType.allCases.map(\.rawValue)
+        let orderedIDs = gameIDs.filter { $0 == preferredGameID } + gameIDs.filter { $0 != preferredGameID }
+        for gameID in orderedIDs where backgroundLoadGenerations[gameID] == nil {
+            let generation = UUID()
+            backgroundLoadGenerations[gameID] = generation
+            if getBackgroundMode(for: gameID) == .custom {
+                await loadCustomMedia(for: gameID)
+                continue
+            }
+            if let groupID = lastCachedBackgroundIds[gameID] {
+                await presentLoadedMedia(for: gameID, backgroundId: groupID, generation: generation,
+                                         persistSelection: false)
+            }
+            if presentedMediaStates[gameID] == nil,
+               !(await restorePreservedBackground(for: gameID, generation: generation)) {
+                await presentLoadedMedia(for: gameID, generation: generation, persistSelection: false)
+            }
+        }
+    }
+
     /// 获取 Theme 装饰图本地路径
     public func getThemeImagePath(for gameId: String) -> String? {
         return themeImagePaths[gameId]
@@ -192,7 +220,7 @@ public final class BackgroundMediaService {
 
     /// 刷新 API 背景元数据并重新加载媒体。
     /// Source: ADR 035 — 缓存失效仅由 API 集合指纹 diff 决定；
-    /// lastCachedBackgroundIds 仅保留为诊断事实。
+    /// lastCachedBackgroundIds 用于启动时恢复本地展示。
     public func refreshCache(for gameId: String) async {
         cachedEntries = nil
         cacheTimestamp = nil
@@ -207,5 +235,8 @@ public final class BackgroundMediaService {
         for task in tasks { await task.value }
         _ = try? await mediaCacheManager.clearCache()
         mediaStates.removeAll()
+        presentedMediaStates.removeAll()
+        backgroundStillImagePaths.removeAll()
+        themeImagePaths.removeAll()
     }
 }

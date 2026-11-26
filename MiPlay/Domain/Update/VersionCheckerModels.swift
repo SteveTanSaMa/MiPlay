@@ -20,13 +20,13 @@ extension VersionChecker {
 
         public var errorDescription: String? {
             switch self {
-            case .apiUnavailable(let detail): return "版本 API 不可用: \(detail)"
-            case .versionFileMissing(let detail): return "版本文件缺失: \(detail)"
-            case .versionParseFailed(let detail): return "版本号解析失败: \(detail)"
-            case .fileReadFailed(let detail): return "版本文件读取失败: \(detail)"
-            case .networkError(let detail): return "网络错误: \(detail)"
-            case .bookmarkRefreshRequired(let detail): return "授权凭据需要刷新并保存: \(detail)"
-            case .bookmarkRefreshPersistenceFailed(let detail): return "授权凭据刷新保存失败: \(detail)"
+            case .apiUnavailable(let detail): return L10n.text("版本 API 不可用: %@", String(describing: detail))
+            case .versionFileMissing(let detail): return L10n.text("版本文件缺失: %@", String(describing: detail))
+            case .versionParseFailed(let detail): return L10n.text("版本号解析失败: %@", String(describing: detail))
+            case .fileReadFailed(let detail): return L10n.text("版本文件读取失败: %@", String(describing: detail))
+            case .networkError(let detail): return L10n.text("网络错误: %@", String(describing: detail))
+            case .bookmarkRefreshRequired(let detail): return L10n.text("授权凭据需要刷新并保存: %@", String(describing: detail))
+            case .bookmarkRefreshPersistenceFailed(let detail): return L10n.text("授权凭据刷新保存失败: %@", String(describing: detail))
             }
         }
     }

@@ -41,7 +41,7 @@ extension WineVersionManager {
         let binary = canonicalVersion.appendingPathComponent("bin/wine")
         guard canonicalVersion.path.hasPrefix(canonicalRoot.path + "/"),
               FileManager.default.fileExists(atPath: binary.path) else {
-            throw VersionManagerError.extractionFailed("固定 Wine binary 不存在: \(binary.path)")
+            throw VersionManagerError.extractionFailed(L10n.text("固定 Wine binary 不存在: %@", String(describing: binary.path)))
         }
 
         // tar archives can carry a mode that macOS does not preserve as
@@ -54,14 +54,14 @@ extension WineVersionManager {
             )
         } catch {
             throw VersionManagerError.extractionFailed(
-                "固定 Wine binary 权限设置失败: \(binary.path): \(error.localizedDescription)"
+                L10n.text("固定 Wine binary 权限设置失败: %@: %@", String(describing: binary.path), String(describing: error.localizedDescription))
             )
         }
         guard FileManager.default.isExecutableFile(atPath: binary.path) else {
             let permissions = (try? FileManager.default.attributesOfItem(atPath: binary.path)[.posixPermissions]) as? NSNumber
-            let mode = permissions.map { String(format: "%03o", $0.intValue & 0o777) } ?? "未知"
+            let mode = permissions.map { String(format: "%03o", $0.intValue & 0o777) } ?? L10n.text("未知")
             throw VersionManagerError.extractionFailed(
-                "固定 Wine binary 不可执行: \(binary.path)，权限 \(mode)"
+                L10n.text("固定 Wine binary 不可执行: %@，权限 %@", String(describing: binary.path), String(describing: mode))
             )
         }
 
@@ -69,7 +69,7 @@ extension WineVersionManager {
             identity: Self.fixedRuntimeTag,
             sourceID: BuiltInWineVersions.officialSource.sourceID,
             assetName: cachedAvailableVersion(tagName: Self.fixedRuntimeTag)?.assetName
-                ?? "wine-crossover-11.0-1-osx64-signed.tar.xz",
+                ?? BuiltInWineVersions.fixedAssetName,
             rootPath: canonicalVersion.path,
             binaryPath: binary.path,
             architecture: "arm64",
@@ -90,7 +90,7 @@ extension WineVersionManager {
               verified.architecture == record.architecture,
               verified.revision == record.revision,
               verified.state == record.state else {
-            throw VersionManagerError.persistenceFailed("固定 Wine 安装记录写回后重读不一致")
+            throw VersionManagerError.persistenceFailed(L10n.text("固定 Wine 安装记录写回后重读不一致"))
         }
         runtimeRecord = record
         selectedVersionTag = Self.fixedRuntimeTag
@@ -113,6 +113,6 @@ extension WineVersionManager {
         guard tagName == Self.fixedRuntimeTag else {
             throw VersionManagerError.versionNotFound(tagName)
         }
-        throw VersionManagerError.recoveryRequired("当前固定 Wine runtime 与共享 prefix 不提供删除操作")
+        throw VersionManagerError.recoveryRequired(L10n.text("当前固定 Wine runtime 与共享 prefix 不提供删除操作"))
     }
 }

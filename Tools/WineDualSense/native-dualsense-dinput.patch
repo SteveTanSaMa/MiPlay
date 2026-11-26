@@ -1,0 +1,135 @@
+--- a/dlls/dinput/dinput.c
++++ b/dlls/dinput/dinput.c
+@@ -26,6 +26,7 @@
+ #define COBJMACROS
+ #include "windef.h"
+ #include "winbase.h"
++#include "ddk/hidsdi.h"
+ 
+ #include "dinput_private.h"
+ #include "device_private.h"
+@@ -259,6 +260,34 @@
+ 
+ static HRESULT WINAPI dinput7_FindDevice( IDirectInput7W *iface, const GUID *guid, const WCHAR *name, GUID *instance_guid )
+ {
++    static const WCHAR standard[] = L"\\\\?\\HID#VID_054C&PID_0CE6";
++    static const WCHAR edge[] = L"\\\\?\\HID#VID_054C&PID_0DF2";
++    static LONG logged;
++    struct dinput *impl = impl_from_IDirectInput7W( iface );
++    GUID hid;
++    HRESULT hr;
++    LONG bit;
++
++    if (guid && name && GetEnvironmentVariableW( L"MIPLAY_DUALSENSE_DIR", NULL, 0 ) > 1 &&
++        (!wcsnicmp( name, standard, ARRAY_SIZE(standard) - 1 ) ||
++         !wcsnicmp( name, edge, ARRAY_SIZE(edge) - 1 )) &&
++        (name[ARRAY_SIZE(standard) - 1] == '#' || name[ARRAY_SIZE(standard) - 1] == '&'))
++    {
++        HidD_GetHidGuid( &hid );
++        if (IsEqualGUID( guid, &hid ))
++        {
++            if (!instance_guid) return E_POINTER;
++            if (!impl->dwVersion) return DIERR_NOTINITIALIZED;
++            *instance_guid = GUID_NULL;
++            hr = hid_joystick_find_path( name, impl->dwVersion, instance_guid );
++            bit = SUCCEEDED(hr) ? 1 : 2;
++            if (!(InterlockedOr( &logged, bit ) & bit))
++                MESSAGE( "MiPlay: DualSense phase=dinput_find_device result=%s win_pid=%lu hresult=0x%08lx\n",
++                         SUCCEEDED(hr) ? "matched" : "not_found", GetCurrentProcessId(), hr );
++            return hr;
++        }
++    }
++
+     FIXME( "iface %p, guid %s, name %s, instance_guid %s stub!\n", iface, debugstr_guid( guid ),
+            debugstr_w(name), debugstr_guid( instance_guid ) );
+     return DI_OK;
+--- a/dlls/dinput/dinput_private.h
++++ b/dlls/dinput/dinput_private.h
+@@ -54,6 +54,7 @@
+ extern HRESULT mouse_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
+ extern HRESULT keyboard_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW *instance, DWORD version );
+ extern HRESULT keyboard_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
++extern HRESULT hid_joystick_find_path( const WCHAR *name, DWORD version, GUID *guid );
+ extern HRESULT hid_joystick_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW *instance, DWORD version, int index );
+ extern HRESULT hid_joystick_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
+ 
+--- a/dlls/dinput/joystick_hid.c
++++ b/dlls/dinput/joystick_hid.c
+@@ -1573,7 +1573,7 @@
+     return DIERR_DEVICENOTREG;
+ }
+ 
+-static HRESULT hid_joystick_device_open( int index, const GUID *guid, DIDEVICEINSTANCEW *instance,
++static HRESULT hid_joystick_device_open( int index, const GUID *guid, const WCHAR *requested_path, DIDEVICEINSTANCEW *instance,
+                                          WCHAR *device_path, HANDLE *device, PHIDP_PREPARSED_DATA *preparsed,
+                                          HIDD_ATTRIBUTES *attrs, HIDP_CAPS *caps, DWORD version )
+ {
+@@ -1602,6 +1602,7 @@
+         detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+         if (!SetupDiGetDeviceInterfaceDetailW( set, &iface, detail, sizeof(buffer), NULL, &devinfo ))
+             continue;
++        if (requested_path && wcsicmp( requested_path, detail->DevicePath )) continue;
+         if (FAILED(hid_joystick_device_try_open( detail->DevicePath, device, preparsed,
+                                                  attrs, caps, instance, version )))
+             continue;
+@@ -1627,6 +1628,16 @@
+                 continue;
+         }
+ 
++        /* A WM_DEVICECHANGE path identifies an interface, not a product or a
++         * preferred controller. Resolve it through the normal DirectInput path
++         * so the returned instance GUID can immediately be used by CreateDevice. */
++        if (requested_path)
++        {
++            if (!wcsicmp( requested_path, detail->DevicePath ) && attrs->VendorID == 0x054c &&
++                (attrs->ProductID == 0x0ce6 || attrs->ProductID == 0x0df2)) break;
++            goto next;
++        }
++
+         /* enumerate device by GUID */
+         if (IsEqualGUID( guid, &instance->guidProduct ) || IsEqualGUID( guid, &instance->guidInstance )) break;
+ 
+@@ -1645,6 +1656,25 @@
+     if (!*device || !*preparsed) return DIERR_DEVICENOTREG;
+ 
+     lstrcpynW( device_path, detail->DevicePath, MAX_PATH );
++    return DI_OK;
++}
++
++HRESULT hid_joystick_find_path( const WCHAR *name, DWORD version, GUID *guid )
++{
++    HIDD_ATTRIBUTES attrs = {.Size = sizeof(attrs)};
++    DIDEVICEINSTANCEW instance = {.dwSize = sizeof(instance)};
++    PHIDP_PREPARSED_DATA preparsed;
++    WCHAR device_path[MAX_PATH];
++    HIDP_CAPS caps;
++    HANDLE device;
++    HRESULT hr;
++
++    hr = hid_joystick_device_open( -1, &GUID_NULL, name, &instance, device_path, &device,
++                                   &preparsed, &attrs, &caps, version );
++    if (FAILED(hr)) return hr;
++    *guid = instance.guidInstance;
++    HidD_FreePreparsedData( preparsed );
++    CloseHandle( device );
+     return DI_OK;
+ }
+ 
+@@ -1660,7 +1690,7 @@
+ 
+     TRACE( "type %#lx, flags %#lx, instance %p, version %#lx, index %d\n", type, flags, instance, version, index );
+ 
+-    hr = hid_joystick_device_open( index, &guid, instance, device_path, &device, &preparsed,
++    hr = hid_joystick_device_open( index, &guid, NULL, instance, device_path, &device, &preparsed,
+                                    &attrs, &caps, version );
+     if (hr != DI_OK) return hr;
+ 
+@@ -2042,7 +2072,7 @@
+     impl->base.read_event = CreateEventW( NULL, TRUE, FALSE, NULL );
+ 
+     if (memcmp( device_path_guid.Data4, guid->Data4, sizeof(device_path_guid.Data4) ))
+-        hr = hid_joystick_device_open( -1, guid, &impl->base.instance, impl->device_path, &impl->device, &impl->preparsed,
++        hr = hid_joystick_device_open( -1, guid, NULL, &impl->base.instance, impl->device_path, &impl->device, &impl->preparsed,
+                                        &attrs, &impl->caps, dinput->dwVersion );
+     else
+     {

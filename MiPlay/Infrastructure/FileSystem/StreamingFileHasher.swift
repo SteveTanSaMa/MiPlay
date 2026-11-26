@@ -2,6 +2,21 @@ import CryptoKit
 import Darwin
 import Foundation
 
+extension Digest {
+    nonisolated var lowercaseHexString: String {
+        let alphabet = Array("0123456789abcdef".utf8)
+        return String(unsafeUninitializedCapacity: Self.byteCount * 2) { output in
+            var index = 0
+            for byte in self {
+                output[index] = alphabet[Int(byte >> 4)]
+                output[index + 1] = alphabet[Int(byte & 0x0f)]
+                index += 2
+            }
+            return index
+        }
+    }
+}
+
 /// A single-owner incremental hasher with one reusable bounded read buffer.
 /// Unlike repeated FileHandle.read calls, POSIX pread does not create an
 /// autoreleased NSData for each megabyte on long-running Swift tasks.
@@ -61,14 +76,7 @@ nonisolated final class StreamingFileHasher<H: HashFunction>: @unchecked Sendabl
     }
 
     func digest() -> String {
-        let alphabet = Array("0123456789abcdef".utf8)
-        var output: [UInt8] = []
-        output.reserveCapacity(H.Digest.byteCount * 2)
-        for byte in hasher.finalize() {
-            output.append(alphabet[Int(byte >> 4)])
-            output.append(alphabet[Int(byte & 0x0f)])
-        }
-        return String(decoding: output, as: UTF8.self)
+        hasher.finalize().lowercaseHexString
     }
 
     /// Hash an optional bounded region using the same buffer. A short read is

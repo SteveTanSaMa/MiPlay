@@ -2,6 +2,7 @@
 // MiPlay
 
 import Foundation
+import Darwin
 
 // Source: Architecture Design -> ProcessManager -> completion and output collection
 extension ProcessManager {
@@ -224,10 +225,10 @@ extension ProcessManager {
     }
 
     internal func attachReader(to handle: FileHandle, collector: OutputCollector, stream: OutputCollector.Stream) {
+        let flags = fcntl(handle.fileDescriptor, F_GETFL)
+        _ = fcntl(handle.fileDescriptor, F_SETFL, flags | O_NONBLOCK)
         handle.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil }
-            else { collector.append(data, to: stream) }
+            if !collector.readAvailable(from: handle, stream: stream) { handle.readabilityHandler = nil }
         }
     }
 }

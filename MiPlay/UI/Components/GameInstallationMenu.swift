@@ -1,10 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// 未安装游戏共用一个入口；中断的安装保留直接续传操作。
+/// 选择新下载目录或定位已有的游戏。
 struct GameInstallationMenu: View {
     let canDownload: Bool
-    let resume: (() -> Void)?
     let download: () -> Void
     let locate: () -> Void
 
@@ -20,65 +19,32 @@ struct GameInstallationMenu: View {
     }
 
     var body: some View {
-        controls
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .modifier(LauncherGlassControlSurface(
-                size: buttonSize, isHovered: isHovered || isMenuPresented
-            ))
-            .foregroundStyle(.primary)
-            .background {
-                InstallationMenuPresenter(
-                    isPresented: $isMenuPresented,
-                    minimumWidth: expandedSize.width,
-                    topClearance: (expandedSize.height - buttonSize.height) / 2 + 6,
-                    canDownload: canDownload, resume: resume, download: download, locate: locate
-                )
-            }
-            .onHover { isHovered = $0 && isEnabled }
-            .onChange(of: isEnabled) { _, enabled in
-                if !enabled { isHovered = false; isMenuPresented = false }
-            }
-            .onDisappear { isHovered = false; isMenuPresented = false }
-    }
-
-    @ViewBuilder
-    private var controls: some View {
-        if let resume {
-            HStack(spacing: 0) {
-                Button(action: resume) {
-                    actionLabel
-                        .frame(width: buttonSize.width - 36, height: buttonSize.height)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("继续安装")
-                .accessibilityHint("从已完成的进度继续安装")
-                Button { isMenuPresented = true } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 11, weight: .semibold))
-                        .modifier(AdaptiveForegroundProtection())
-                        .frame(width: 36, height: buttonSize.height)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("其他安装选项")
-                .accessibilityHint("展开菜单可选择下载目录或定位已有游戏")
-            }
-        } else {
-            Button { isMenuPresented = true } label: {
-                actionLabel
-                    .frame(width: buttonSize.width, height: buttonSize.height)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("添加游戏")
-            .accessibilityHint("展开菜单可下载国服或定位已有游戏")
+        Button { isMenuPresented = true } label: {
+            LauncherActionLabel(title: L10n.text("添加游戏"), symbol: "plus.circle")
+                .frame(width: buttonSize.width, height: buttonSize.height)
+                .contentShape(Rectangle())
         }
-    }
-
-    private var actionLabel: some View {
-        LauncherActionLabel(
-            title: resume == nil ? "添加游戏" : "继续安装",
-            symbol: resume == nil ? "plus.circle" : "arrow.down.circle"
-        )
+        .accessibilityLabel(L10n.text("添加游戏"))
+        .accessibilityHint(L10n.text("展开菜单可下载国服或定位已有游戏"))
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .modifier(LauncherGlassControlSurface(
+            size: buttonSize, isHovered: isHovered || isMenuPresented
+        ))
+        .foregroundStyle(.primary)
+        .background {
+            InstallationMenuPresenter(
+                isPresented: $isMenuPresented,
+                minimumWidth: expandedSize.width,
+                topClearance: (expandedSize.height - buttonSize.height) / 2 + 6,
+                canDownload: canDownload, download: download, locate: locate
+            )
+        }
+        .onHover { isHovered = $0 && isEnabled }
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled { isHovered = false; isMenuPresented = false }
+        }
+        .onDisappear { isHovered = false; isMenuPresented = false }
     }
 }
 
@@ -90,7 +56,6 @@ private struct InstallationMenuPresenter: NSViewRepresentable {
     let minimumWidth: CGFloat
     let topClearance: CGFloat
     let canDownload: Bool
-    let resume: (() -> Void)?
     let download: () -> Void
     let locate: () -> Void
 
@@ -129,7 +94,7 @@ private struct InstallationMenuPresenter: NSViewRepresentable {
         var isPresenting = false
         private var selectedAction: Action?
 
-        private enum Action: Int { case resume, download, locate }
+        private enum Action: Int { case download, locate }
 
         func present(from view: AnchorView) {
             guard let configuration, configuration.isPresented, view.window != nil else {
@@ -140,15 +105,10 @@ private struct InstallationMenuPresenter: NSViewRepresentable {
             let menu = NSMenu()
             menu.autoenablesItems = false
             menu.minimumWidth = configuration.minimumWidth
-            if configuration.resume != nil {
-                menu.addItem(item("继续安装", symbol: "arrow.down.circle", action: .resume))
-                menu.addItem(.separator())
-            }
-            let downloadItem = item(configuration.resume == nil ? "下载国服…" : "选择其他下载目录…",
-                                    symbol: "arrow.down.circle", action: .download)
+            let downloadItem = item(L10n.text("下载国服…"), symbol: "arrow.down.circle", action: .download)
             downloadItem.isEnabled = configuration.canDownload
             menu.addItem(downloadItem)
-            menu.addItem(item("定位已有游戏…", symbol: "folder", action: .locate))
+            menu.addItem(item(L10n.text("定位已有游戏…"), symbol: "folder", action: .locate))
             menu.update()
             self.menu = menu
             selectedAction = nil
@@ -172,7 +132,6 @@ private struct InstallationMenuPresenter: NSViewRepresentable {
             // Run the action after native menu tracking has ended, so directory
             // panels and other SwiftUI presentations don't compete with it.
             switch selectedAction {
-            case .resume: currentConfiguration.resume?()
             case .download:
                 if currentConfiguration.canDownload { currentConfiguration.download() }
             case .locate: currentConfiguration.locate()

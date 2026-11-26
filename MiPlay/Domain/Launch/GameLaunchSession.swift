@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import Darwin
 
 // Source: Architecture Design -> Service Contract -> LaunchOrchestrator
 // Source: Architecture Design -> ADR 007 -> running requires process health confirmation
@@ -28,7 +29,7 @@ actor GameLaunchSession {
     private let logWriter: LogWriter
     private let applicationLauncher: ApplicationLauncher
 
-    /// 一次通过 LaunchServices 启动的具名游戏应用（Dock/强制退出以游戏自身名字注册）。
+    /// 通过 LaunchServices 启动的后台监控会话，实际游戏窗口持有 Dock 图标。
     private struct ActiveApplication: Sendable {
         let sessionID: UUID
         let pid: pid_t
@@ -36,7 +37,40 @@ actor GameLaunchSession {
         let statusURL: URL
     }
 
+    private struct NativeDualSenseSession {
+        let directory: URL
+        let lock: Int32
+
+        static func acquire(in support: URL) -> Self? {
+            // One session drives the physical Bluetooth output at a time.
+            let path = support.appendingPathComponent("native-dualsense.lock").path
+            let descriptor = Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard descriptor >= 0 else { return nil }
+            guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                close(descriptor)
+                return nil
+            }
+            // AF_UNIX paths have a short limit, including the pad socket name.
+            var template = Array("/tmp/miplay-pad.XXXXXX".utf8CString)
+            let directory = template.withUnsafeMutableBufferPointer { buffer -> URL? in
+                guard let base = buffer.baseAddress, let created = mkdtemp(base) else { return nil }
+                return URL(fileURLWithPath: String(cString: created), isDirectory: true)
+            }
+            guard let directory else {
+                close(descriptor)
+                return nil
+            }
+            return Self(directory: directory, lock: descriptor)
+        }
+
+        func release() {
+            try? FileManager.default.removeItem(at: directory)
+            close(lock)
+        }
+    }
+
     private var currentLaunchProcessID: UUID?
+    private var installationLease: GameInstallationLease?
     private var currentGameID: String?
     /// 本次启动会话的进程退出事实是否已确认（`monitorProcess` 的退出等待返回后置位）。
     /// 用于区分"游戏可能仍在运行"与"进程已退出、只剩共享 prefix 清理"两种情况，
@@ -46,15 +80,21 @@ actor GameLaunchSession {
     private var activeSecurityScopes: [UUID: SecurityScopedAccess] = [:]
     private var activePrefixLease: SharedWinePrefixLease?
     private var activeManagedRuntime: ManagedWineRuntime?
+    private var nativeDualSenseSession: NativeDualSenseSession?
     /// A lease released by a crashed launcher does not prove its Wine child
     /// stopped. Until this observation succeeds, cleanup must never send -k.
     private var activePrefixQuiescenceVerified = false
     private var processRecoveryInProgress = false
     private var activeStagedGameFiles: [LaunchCompatibilityEnvironment.StagedGameFile] = []
+    private var stagedGameLocation: GameLocation?
     private var activeApplication: ActiveApplication?
+    private var activeDirectOutputLog: ApplicationLauncher.GameOutputLog?
     private var processMonitorTask: (sessionID: UUID, task: Task<Void, Never>)?
+    private var winePreparationTask: Task<ManagedWineRuntime, Error>?
     private var lsfgPreparationTask: Task<LSFGLaunchEnvironment.Plan?, Error>?
     private var activeLaunchOperationID: UUID?
+    private var launchRegistration: Game?
+    private var enteredLaunching = false
     private var preparationRecoveryRecordID: String?
 
     init(
@@ -83,18 +123,21 @@ actor GameLaunchSession {
         self.activeManagedRuntime = nil
     }
 
-    public func launch(game: Game) async -> LaunchResult {
-        guard game.id == gameID else { return .failure(.processLaunchFailed("游戏会话标识不一致")) }
+    public func launch(game: Game, configuration: GameLaunchConfiguration = .standard,
+                       verificationProgress: (@Sendable (Double?) async -> Void)? = nil) async -> LaunchResult {
+        guard game.id == gameID else { return .failure(.processLaunchFailed(L10n.text("游戏会话标识不一致"))) }
         guard !processRecoveryInProgress else {
-            return .failure(.recoveryRequired("现有游戏会话正在恢复，请稍后再启动"))
+            return .failure(.recoveryRequired(L10n.text("现有游戏会话正在恢复，请稍后再启动")))
         }
-        guard activePrefixLease == nil || currentLaunchProcessID != nil else {
-            return .failure(.recoveryRequired("当前游戏的启动准备尚未清理，请先恢复会话"))
+        guard (activePrefixLease == nil && activeStagedGameFiles.isEmpty) || currentLaunchProcessID != nil else {
+            return .failure(.recoveryRequired(L10n.text("当前游戏的启动准备尚未清理，请先恢复会话")))
         }
         guard currentLaunchProcessID == nil, currentGameID == nil else {
             return .failure(.gameAlreadyRunning(game.type.displayName))
         }
         currentGameID = game.id
+        launchRegistration = game
+        enteredLaunching = false
         sessionProcessExited = false
         cancellationRequested = false
         let operationID = UUID()
@@ -109,8 +152,13 @@ actor GameLaunchSession {
             return String(milliseconds)
         }
         defer {
-            if currentLaunchProcessID == nil, activePrefixLease == nil, preparationRecoveryRecordID == nil {
+            if currentLaunchProcessID == nil, activePrefixLease == nil,
+               activeStagedGameFiles.isEmpty,
+               preparationRecoveryRecordID == nil {
                 currentGameID = nil
+                installationLease = nil
+                launchRegistration = nil
+                enteredLaunching = false
             }
         }
 
@@ -119,7 +167,7 @@ actor GameLaunchSession {
         // be recovered or replaced for another game until that session is clear.
         let pendingRecoveries = await gameRegistry.pendingRecoveryRecords()
         if let recovery = pendingRecoveries.first(where: { LaunchOrchestrator.recoveryBlocksLaunch($0, gameID: game.id) }) {
-            return .failure(.recoveryRequired("请先恢复现有游戏会话，再启动游戏：\(recovery.detail)"))
+            return .failure(.recoveryRequired(L10n.text("请先恢复现有游戏会话，再启动游戏：%@", String(describing: recovery.detail))))
         }
 
         await logWriter.info("开始启动游戏: \(game.type.displayName)", module: "LaunchOrchestrator")
@@ -131,11 +179,20 @@ actor GameLaunchSession {
             gameID: game.id,
             phase: "validation",
             result: "inProgress",
-            messageCode: "launch.started"
+            messageCode: "launch.started",
+            fields: configuration == .compatibility ? ["reasonCode": "compatibilityLaunchRequested"] : [:]
         ))
 
-        let validation = await preLaunchValidator.validate(game: game)
-        guard validation.isPassed else {
+        let graphicsSettings: GraphicsLaunchSettings
+        do {
+            graphicsSettings = try await configuration.graphicsSettings(for: game.id, using: wineVersionManager)
+        } catch {
+            return await failLaunch(gameID: game.id, error: .wineEnvironmentError(error.localizedDescription))
+        }
+        let (validation, verifiedLease) = await preLaunchValidator.validateForLaunch(
+            game: game, progress: verificationProgress, graphicsSettings: graphicsSettings
+        )
+        guard validation.isPassed, let verifiedLease else {
             await logWriter.error("启动校验未通过", module: "LaunchOrchestrator")
             await logWriter.record(.init(
                 level: .error,
@@ -153,24 +210,29 @@ actor GameLaunchSession {
                 error: .validationFailed(validation.errors)
             )
         }
-        if cancellationRequested { return .failure(.cancelled) }
+        installationLease = verifiedLease
+        await verificationProgress?(nil) // Verification finished; Wine preparation is indeterminate.
+        if cancellationRequested { return await cancelAfterFailure() }
 
-        guard let location = game.location, location.bookmarkData != nil else {
-            return await failLaunch(
-                gameID: game.id,
-                error: .permissionDenied("没有有效 security-scoped bookmark")
-            )
-        }
-
+        let location: GameLocation
         do {
-            try await gameRegistry.transitionGame(id: game.id, to: .launching, environmentScope: "perGame")
+            let registration = try await gameRegistry.beginGameLaunch(id: game.id, holding: verifiedLease)
+            launchRegistration = registration
+            enteredLaunching = true
+            guard let registeredLocation = registration.location else {
+                throw GameRegistry.RegistrationError.permissionRequired(L10n.text("没有有效 security-scoped bookmark"))
+            }
+            location = registeredLocation
+        } catch GameRegistry.RegistrationError.permissionRequired(let detail) {
+            return await failLaunch(gameID: game.id, error: .directoryAuthorization(detail))
         } catch {
-            return .failure(.persistenceFailed(error.localizedDescription))
+            return await failLaunch(gameID: game.id, error: .persistenceFailed(error.localizedDescription))
         }
 
         do {
             let scopedAccess = try fileSystemRepository.acquireSecurityScopedAccess(location)
             var processID: UUID?
+            var directHelperStatus: ApplicationLauncher.DirectHelperStatus?
             do {
                 // Persist the refreshed bookmark before starting the child. The
                 // scope remains held until the process exits or cleanup confirms
@@ -183,33 +245,75 @@ actor GameLaunchSession {
                 }
 
                 let resolvedURL = scopedAccess.url
+                guard verifiedLease.matches(resolvedURL) else {
+                    throw LaunchError.directoryAuthorization(L10n.text("游戏目录授权尚未确认"))
+                }
                 try Task.checkCancellation()
                 guard !isCancellationRequested() else { throw LaunchError.cancelled }
 
-                await logWriter.info("准备 Wine 环境: \(game.type.displayName)", module: "LaunchOrchestrator")
-                guard let sourceRuntime = await wineVersionManager.validatedRuntime(for: game.id) else {
-                    throw LaunchError.wineEnvironmentError("没有已验证的 Wine runtime")
+                let supportDirectory = await fileSystemRepository.appSupportDirectory()
+                // Bridge source resolution and the per-game environment lease.
+                // Idle cleanup takes the exclusive form of this cross-process lock.
+                let distribution = graphicsSettings.runtimeVariant.descriptor
+                var runtimeUse = distribution.supportsColdStorage
+                    ? try await WineRuntimeColdStorage.acquireUse(for: distribution, support: supportDirectory)
+                    : nil
+                defer { withExtendedLifetime(runtimeUse) {} }
+                let sourceRuntime: ManagedWineRuntime
+                let runtimePreparation = Task { [wineVersionManager] in
+                    try await wineVersionManager.runtimeForLaunch(settings: graphicsSettings)
                 }
-                let managedEnvironment = try await wineRuntimeProvider.acquireGameEnvironment(gameID: game.id, runtime: sourceRuntime)
+                winePreparationTask = runtimePreparation
+                defer { winePreparationTask = nil }
+                do {
+                    sourceRuntime = try await withTaskCancellationHandler {
+                        try await runtimePreparation.value
+                    } onCancel: {
+                        runtimePreparation.cancel()
+                    }
+                } catch {
+                    if isCancellationRequested() || Task.isCancelled { throw CancellationError() }
+                    throw LaunchError.wineEnvironmentError(error.localizedDescription)
+                }
+                try Task.checkCancellation()
+                guard !isCancellationRequested() else { throw CancellationError() }
+
+                await logWriter.info("准备 Wine 环境: \(game.type.displayName)", module: "LaunchOrchestrator")
+                let managedEnvironment = try await wineRuntimeProvider.acquireGameEnvironment(
+                    gameID: game.id, runtime: sourceRuntime
+                )
+                withExtendedLifetime(runtimeUse) {}
+                runtimeUse = nil
                 let runtime = managedEnvironment.runtime
                 activeManagedRuntime = runtime
                 let prefixLease = managedEnvironment.lease
                 activePrefixLease = prefixLease
                 activePrefixQuiescenceVerified = false
+                // Older MiPlay versions can leave a transaction without
+                // participating in the installation read/write lease.
+                guard !FileManager.default.fileExists(atPath: resolvedURL.appendingPathComponent(SophonInstaller.transactionDirectoryName).path) else {
+                    throw LaunchError.recoveryRequired(L10n.text("游戏存在未完成的下载事务，请先恢复更新"))
+                }
                 try await wineRuntimeProvider.confirmGamePrefixStopped(runtime: runtime, lease: prefixLease)
                 activePrefixQuiescenceVerified = true
-                try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime.rootURL, prefixURL: prefixLease.prefix.url)
-                let supportDirectory = await fileSystemRepository.appSupportDirectory()
-                let graphicsBackend = try await wineVersionManager.graphicsBackend(for: game.id)
+                try recoverGraphics(runtime: runtime, prefixURL: prefixLease.prefix.url)
+                let graphicsBackend = graphicsSettings.backend
                 let graphicsStore = GraphicsComponentStore(supportDirectory: supportDirectory)
                 let graphicsComponent: GraphicsComponentStore.Component
-                if graphicsBackend == .dxmt {
+                if configuration == .compatibility {
+                    guard let bundledRoot = LaunchCompatibilityEnvironment.bundledAssetRootURL() else {
+                        throw LaunchError.graphicsComponents(L10n.text("未找到内置 DXMT 组件"))
+                    }
+                    graphicsComponent = try await graphicsStore.ensureBundledDXMTAvailable(
+                        bundledDirectory: bundledRoot.appendingPathComponent("dxmt", isDirectory: true)
+                    )
+                } else if graphicsBackend == .dxmt {
                     graphicsComponent = try await graphicsStore.prepareDXMT(
                         bundledDirectory: LaunchCompatibilityEnvironment.resolvedAssetSourceRootURL().appendingPathComponent("dxmt")
                     )
                 } else {
                     guard let imported = try await graphicsStore.selected(backend: .gptk) else {
-                        throw LaunchError.wineEnvironmentError("请先在通用设置的“GPTK”分组中导入组件")
+                        throw LaunchError.graphicsComponents(L10n.text("请先在“图形组件”页的 GPTK 分组导入组件"))
                     }
                     graphicsComponent = imported
                 }
@@ -219,50 +323,80 @@ actor GameLaunchSession {
                     runtime: runtime,
                     lease: prefixLease
                 ).path
-                // Registry preparation can leave Wine helpers running after
-                // wineboot returns. Drain this owned prefix before replacing
-                // renderer files that those helpers may still load or update.
-                try await wineRuntimeProvider.shutdownGamePrefix(runtime: runtime, lease: prefixLease)
-
                 guard let executablePath = game.type.firstExistingExecutable(at: resolvedURL.path) else {
-                    throw LaunchError.processLaunchFailed("未找到游戏可执行文件")
+                    throw LaunchError.gameFiles(L10n.text("未找到游戏可执行文件"))
+                }
+
+                let environmentSettings = configuration.environmentSettings(from: await wineVersionManager.gameEnvironmentSettings())
+                let launchProfile = LaunchCompatibilityEnvironment.profile(for: game.type)
+                let wantsVendorExtensions = environmentSettings.dlssCompatibility || launchProfile.requiresVendorExtensions
+                // Complete all registry work before draining the utility Wine
+                // server. A later registry command would recreate it without
+                // the game's synchronization mode and can break MSYNC startup.
+                try await GameLaunchPreparation.prepareRegistryAndDrainPrefix(
+                    gameType: game.type, wineBinary: wineBinary, prefix: prefix,
+                    enableVendorExtensions: wantsVendorExtensions,
+                    processManager: processManager
+                ) { [wineRuntimeProvider] in
+                    try await wineRuntimeProvider.shutdownGamePrefix(runtime: runtime, lease: prefixLease)
                 }
 
                 // Source: Docs/05-implementation/implementation-notes.md
                 // -> Launch Compatibility Environment -> staged before spawn.
-                let environmentSettings = await wineVersionManager.gameEnvironmentSettings()
-                let launchProfile = LaunchCompatibilityEnvironment.profile(for: game.type)
-                let wantsVendorExtensions = environmentSettings.dlssCompatibility || launchProfile.requiresVendorExtensions
-                let wineAudioDriver = LaunchCompatibilityEnvironment.bundledAssetRootURL()?
-                    .appendingPathComponent("wine-audio/\(runtime.identity)/winecoreaudio.so")
+                // No Wine utility may run after this drain: only the game can
+                // start the next server, after its renderer files are in place.
+                let compatibilityAssets = LaunchCompatibilityEnvironment.bundledAssetRootURL()
+                let wineProfile = WineCompatibilityCatalog.profile(for: runtime.identity)
+                var wineArtifacts = wineProfile?.bundledArtifacts(in: compatibilityAssets) ?? [:]
+                if game.type != .genshinImpact { wineArtifacts[.passwordFallback] = nil }
                 let graphicsStaging = try GraphicsRuntimeDeployment.stage(
                     component: graphicsComponent, runtimeRootURL: runtime.rootURL,
                     prefixURL: URL(fileURLWithPath: prefix, isDirectory: true),
-                    enableVendorExtensions: wantsVendorExtensions, wineAudioDriverURL: wineAudioDriver
+                    enableVendorExtensions: wantsVendorExtensions, wineRuntimeTag: runtime.identity,
+                    wineArtifacts: wineArtifacts,
+                    enableWineInputCompatibility: launchProfile.requiresDInputCompatibility,
+                    enableNativeDualSense: launchProfile.supportsNativeDualSenseHaptics,
+                    enableDualSenseDeviceLookup: game.type == .genshinImpact,
+                    acquireNativeDualSenseBridge: {
+                        nativeDualSenseSession = NativeDualSenseSession.acquire(in: supportDirectory)
+                        return nativeDualSenseSession != nil
+                    }
                 )
+                if !graphicsStaging.nativeDualSenseApplied {
+                    releaseNativeDualSenseSession()
+                }
+                if LaunchCompatibilityEnvironment.requiresGameFileWriteLease(gameType: game.type, gameDirectory: resolvedURL) {
+                    guard scopedAccess.resolvedLocation.scope == .readWrite, verifiedLease.access == .install else {
+                        throw LaunchError.directoryAuthorization(L10n.text("游戏目录没有写入授权"))
+                    }
+                }
                 var staging = LaunchCompatibilityEnvironment.stage(
                     gameType: game.type,
                     gameDirectory: URL(fileURLWithPath: resolvedURL.path, isDirectory: true),
                     prefixURL: URL(fileURLWithPath: prefix, isDirectory: true),
                     runtimeRootURL: runtime.rootURL,
                     enableVendorExtensions: false,
-                    stageRenderer: false
+                    stageRenderer: false,
+                    gameFileLease: verifiedLease
                 )
                 staging.stagedFileCount += graphicsStaging.stagedFileCount
                 staging.vendorExtensionsReady = graphicsStaging.vendorExtensionsReady
                 activeStagedGameFiles = staging.stagedGameFiles
+                stagedGameLocation = activeStagedGameFiles.isEmpty ? nil : scopedAccess.resolvedLocation
                 let missingLaunchAssets = LaunchCompatibilityEnvironment.missingRequiredLaunchAssets(for: game.type, staging: staging)
                 guard missingLaunchAssets.isEmpty else {
-                    throw LaunchError.wineEnvironmentError("启动兼容组件缺失或安装失败: \(missingLaunchAssets.joined(separator: ", "))")
+                    throw LaunchError.wineEnvironmentError(L10n.text("启动兼容组件缺失或安装失败: %@", String(describing: missingLaunchAssets.joined(separator: ", "))))
                 }
                 if launchProfile.requiresVendorExtensions, wantsVendorExtensions, !staging.vendorExtensionsReady {
-                    throw LaunchError.wineEnvironmentError("所选图形后端缺少崩铁所需的 NV 扩展组件")
+                    throw LaunchError.graphicsComponents(L10n.text("所选图形后端缺少崩铁所需的 NV 扩展组件"))
                 }
-                if launchProfile.cleansWebviewRegistry {
-                    try await GameLaunchPreparation.fixWebview(gameType: game.type, wineBinary: wineBinary, prefix: prefix, processManager: processManager)
-                }
-                if launchProfile.usesStarRailVendorRegistry, staging.vendorExtensionsReady {
-                    try await GameLaunchPreparation.prepareStarRailVendorRegistry(wineBinary: wineBinary, prefix: prefix, processManager: processManager)
+                let dualSenseReasonCode: String
+                if !launchProfile.supportsNativeDualSenseHaptics {
+                    dualSenseReasonCode = "nativeDualSenseDisabledByGameProfile"
+                } else if graphicsStaging.nativeDualSenseApplied {
+                    dualSenseReasonCode = "nativeDualSenseBridgeApplied"
+                } else {
+                    dualSenseReasonCode = "nativeDualSenseBridgeUnavailable"
                 }
                 await logWriter.record(.init(
                     level: staging.missingAssetNames.isEmpty ? .info : .warning,
@@ -279,10 +413,25 @@ actor GameLaunchSession {
                         "missingAssetCount": String(staging.missingAssetNames.count),
                         // 资产来源（bundledRuntimeAssets = 随包资源；干净安装据此确认）
                         "sourceID": staging.assetSource,
-                        "graphicsBackend": graphicsBackend.rawValue,
+                        "graphicsBackend": graphicsSettings.renderer.rawValue,
+                        "runtimeVariant": graphicsSettings.runtimeVariant.rawValue,
+                        "wineTag": runtime.tagName,
+                        "directX12Requested": String(graphicsSettings.useDirectX12),
+                        "directX12ArgumentApplied": String(launchProfile.directX12Argument(
+                            renderer: graphicsSettings.renderer, requested: graphicsSettings.useDirectX12
+                        ) != nil),
                         "graphicsComponent": graphicsComponent.id,
                         "graphicsVersion": graphicsComponent.displayName,
                         "wineAudioDriverApplied": String(graphicsStaging.wineAudioDriverApplied),
+                        "wineWindowDriverApplied": String(graphicsStaging.wineWindowDriverApplied),
+                        "wineWindowLoaderApplied": String(graphicsStaging.wineWindowLoaderApplied),
+                        "wineExitModuleApplied": String(graphicsStaging.wineExitModuleApplied),
+                        "wineExitCleanupBuiltIn": String(graphicsStaging.wineExitCleanupBuiltIn),
+                        "wineInputModuleApplied": String(graphicsStaging.wineInputModuleApplied),
+                        "winePasswordFallbackApplied": String(graphicsStaging.winePasswordFallbackApplied),
+                        "nativeDualSenseApplied": String(graphicsStaging.nativeDualSenseApplied),
+                        "dualSenseDeviceLookupApplied": String(graphicsStaging.dualSenseDeviceLookupApplied),
+                        "reasonCode": dualSenseReasonCode,
                         "durationMs": elapsedMilliseconds()
                     ]
                 ))
@@ -304,7 +453,9 @@ actor GameLaunchSession {
                 let invocation = LaunchCompatibilityEnvironment.launchInvocation(
                     gameType: game.type,
                     executablePath: executablePath,
-                    prefixURL: URL(fileURLWithPath: prefix, isDirectory: true)
+                    prefixURL: URL(fileURLWithPath: prefix, isDirectory: true),
+                    renderer: graphicsSettings.renderer,
+                    useDirectX12: graphicsSettings.useDirectX12
                 )
                 let options = await performanceOptionManager.getOptionsForLaunch(gameId: game.id)
                 let arguments = [invocation.program] + invocation.arguments + options.flatMap { $0.launchArguments ?? [] }
@@ -312,9 +463,15 @@ actor GameLaunchSession {
                     "WINEPREFIX": prefix,
                     "WINEDLLOVERRIDES": "winemenubuilder.exe=d"
                 ]
+                if let nativeDualSenseSession {
+                    environment["MIPLAY_DUALSENSE_DIR"] = nativeDualSenseSession.directory.path
+                }
                 let server = runtime.rootURL.appendingPathComponent("bin/wineserver")
                 if FileManager.default.isExecutableFile(atPath: server.path) {
                     environment["MIPLAY_WAIT_WINESERVER"] = server.path
+                    if runtime.gameID == game.id {
+                        environment["MIPLAY_GAME_EXECUTABLE"] = executablePath
+                    }
                 }
                 for (key, value) in LaunchCompatibilityEnvironment.additionalEnvironment(for: game.type) {
                     environment[key] = value
@@ -365,9 +522,12 @@ actor GameLaunchSession {
                 }
 
                 await logWriter.info("执行 Wine binary 启动游戏进程", module: "LaunchOrchestrator")
-                // Keep the saved LSFG preference; only DXMT currently has a
-                // validated frame-generation launch contract.
-                let lsfgSettings = graphicsBackend == .dxmt
+                let gameOutputLog: ApplicationLauncher.GameOutputLog? = if let context = GameLogContext.current {
+                    ApplicationLauncher.GameOutputLog(context: context, logs: await fileSystemRepository.logDirectory())
+                } else {
+                    nil
+                }
+                let lsfgSettings = configuration.allowsLSFG(runtimeTag: runtime.identity, backend: graphicsBackend)
                     ? try await wineVersionManager.lsfgSettings(for: game.id) : LSFGSettings()
                 try Task.checkCancellation()
                 guard !isCancellationRequested() else { throw CancellationError() }
@@ -394,8 +554,60 @@ actor GameLaunchSession {
                 guard !isCancellationRequested() else { throw LaunchError.cancelled }
                 environment = GraphicsLaunchEnvironment.applying(
                     component: graphicsComponent, vendorExtensions: staging.vendorExtensionsReady,
+                    useDLSSAdapterDescription: game.type == .zenlessZoneZero && graphicsSettings.useDirectX12,
+                    runtime: wineProfile?.graphicsEnvironment == .componentDirectories
+                        ? .componentDirectories(runtime.rootURL) : .crossOver,
                     to: LSFGLaunchEnvironment.removingInjection(from: environment)
                 )
+                let supportAssets = supportDirectory.appendingPathComponent("RuntimeAssets", isDirectory: true)
+                let registration = GameAppRegistration.prepare(
+                    gameType: game.type, executablePath: executablePath,
+                    runtimeRootURL: runtime.rootURL, assetRootURL: supportAssets, profile: wineProfile,
+                    driverApplied: graphicsStaging.wineWindowDriverApplied,
+                    loaderApplied: graphicsStaging.wineWindowLoaderApplied
+                )
+                environment.merge(registration.environment) { _, value in value }
+                let appBundle = registration.helper
+                await logWriter.record(.init(
+                    level: .info, module: "LaunchOrchestrator", eventName: "launch.game_app_registration",
+                    operationID: operationID, gameID: game.id, wineTag: runtime.tagName, phase: "prepared",
+                    result: registration.windowBundlePrepared ? "completed" : "unavailable",
+                    messageCode: "launch.game_app_registration_prepared",
+                    fields: ["wineWindowBundlePrepared": String(registration.windowBundlePrepared),
+                             "wineWindowLoaderApplied": String(graphicsStaging.wineWindowLoaderApplied)]
+                ))
+                if graphicsStaging.wineWindowDriverApplied, wineProfile?.providesMemoryDiagnostics == true {
+                    do {
+                        let memory = try GameMemoryDiagnostics.prepare(
+                            supportDirectory: supportDirectory, gameType: game.type,
+                            sessionID: operationID, graphics: graphicsSettings
+                        )
+                        environment.merge(memory.environment) { _, value in value }
+                        await logWriter.record(.init(
+                            level: .info, module: "LaunchOrchestrator", eventName: "launch.memory_diagnostics",
+                            operationID: operationID, gameID: game.id, phase: "prepared", result: "completed",
+                            messageCode: "launch.memory_diagnostics_automatic_prepared",
+                            fields: ["reasonCode": "guardedAutomaticRelief", "graphicsBackend": graphicsSettings.renderer.rawValue,
+                                     "automaticReliefRequested": String(memory.automaticRelief)]
+                        ))
+                    } catch {
+                        // Diagnostics never make an otherwise valid game launch fail.
+                        await logWriter.record(.init(
+                            level: .warning, module: "LaunchOrchestrator", eventName: "launch.memory_diagnostics",
+                            operationID: operationID, gameID: game.id, phase: "prepared", result: "unavailable",
+                            messageCode: "launch.memory_diagnostics_unavailable",
+                            fields: ["reasonCode": "privateDiagnosticsDirectoryUnavailable"]
+                        ))
+                    }
+                } else {
+                    await logWriter.record(.init(
+                        level: .info, module: "LaunchOrchestrator", eventName: "launch.memory_diagnostics",
+                        operationID: operationID, gameID: game.id, phase: "prepared", result: "unavailable",
+                        messageCode: "launch.memory_diagnostics_unavailable",
+                        fields: ["reasonCode": wineProfile?.providesMemoryDiagnostics == true
+                                 ? "wineWindowDriverUnavailable" : "noCompatibleMemoryDiagnostics"]
+                    ))
+                }
                 if let lsfgPlan {
                     await logWriter.record(.init(
                         level: .info, module: "LaunchOrchestrator", eventName: "launch.lsfg",
@@ -407,18 +619,12 @@ actor GameLaunchSession {
                                  "status": "requested; actual presentation is recorded by LSFGM_METAL_STATS"]
                     ))
                 }
-                let appBundle = LaunchCompatibilityEnvironment.prepareAppBundle(
-                    gameType: game.type,
-                    assetRootURL: supportDirectory.appendingPathComponent("RuntimeAssets", isDirectory: true)
-                )
-                // This short compatibility window must begin after shader
-                // compilation/preflight, immediately before spawning the game.
-                if launchProfile.usesStarRailNetworkWindow {
-                    try await GameLaunchPreparation.beginStarRailNetworkWindow(processManager: processManager)
-                    try Task.checkCancellation()
-                }
-                var applicationLaunch: (bundle: LaunchCompatibilityEnvironment.LaunchAppBundle, pid: pid_t)?
-                if let appBundle, await isManagedRuntimeLayout(runtime) {
+                try Task.checkCancellation()
+                guard !isCancellationRequested() else { throw CancellationError() }
+                var applicationLaunch: (bundle: GameAppRegistration.LaunchAppBundle, pid: pid_t)?
+                if var appBundle, await isManagedRuntimeLayout(runtime) {
+                    let routedLog = gameOutputLog?.prepareForLaunch() == true
+                    if routedLog, let gameOutputLog { appBundle.logURL = gameOutputLog.url }
                     // 与直接子进程路径共用同一个环境边界（剔除开发调试用的
                     // Metal 变量），再补上 GameLauncher 需要的三个路径。
                     var environmentOverrides = lsfgPlan?.applying(to: environment, entry: .universalLauncher) ?? environment
@@ -432,7 +638,8 @@ actor GameLaunchSession {
                             arguments: [wineBinary] + arguments,
                             environment: launchEnvironment,
                             logURL: appBundle.logURL,
-                            statusURL: appBundle.statusURL
+                            statusURL: appBundle.statusURL,
+                            logIsPrepared: routedLog
                         )
                         applicationLaunch = (appBundle, applicationPid)
                     } catch is CancellationError {
@@ -448,8 +655,8 @@ actor GameLaunchSession {
                 }
 
                 if let applicationLaunch {
-                    // 具名 bundle + LaunchServices：游戏在 Dock / 强制退出中以
-                    // 自身名字注册，而不是归入 MiPlay 名下。
+                    // The LaunchServices agent supervises the game. Wine owns
+                    // the window and its Dock entry.
                     let sessionID = UUID()
                     activeApplication = ActiveApplication(
                         sessionID: sessionID,
@@ -478,9 +685,17 @@ actor GameLaunchSession {
                     // lifetime boundary as the named LaunchServices bundle.
                     let helper = Bundle.main.resourceURL?.appendingPathComponent("GameLauncher")
                     let useHelper = environment["MIPLAY_WAIT_WINESERVER"] != nil && helper.map { FileManager.default.isExecutableFile(atPath: $0.path) } == true
-                    let directEnvironment = lsfgPlan?.applying(
+                    var directEnvironment = lsfgPlan?.applying(
                         to: environment, entry: useHelper ? .universalLauncher : .directWine
                     ) ?? environment
+                    let directLog = gameOutputLog?.prepareForLaunch() == true ? gameOutputLog : nil
+                    if useHelper {
+                        let status = ApplicationLauncher.DirectHelperStatus()
+                        directHelperStatus = status
+                        // An empty override also prevents reading or writing an inherited status path.
+                        directEnvironment["MIPLAY_LAUNCH_STATUS"] = status.statusURL?.path ?? ""
+                        if let directLog { directEnvironment["MIPLAY_LAUNCH_LOG"] = directLog.url.path }
+                    }
                     let launchedProcessID = try await processManager.launch(
                         executablePath: useHelper ? helper!.path : wineBinary,
                         arguments: useHelper ? [wineBinary] + arguments : arguments,
@@ -500,21 +715,35 @@ actor GameLaunchSession {
                     ))
                     processID = launchedProcessID
                     setCurrentProcess(launchedProcessID)
+                    activeDirectOutputLog = directLog
                     activeSecurityScopes[launchedProcessID] = scopedAccess
                     do {
                         try await processManager.waitUntilRunning(processID: launchedProcessID, timeout: 10)
                     } catch {
+                        let captured: String
                         do {
-                            _ = try await processManager.terminateAndWait(
+                            captured = try await processManager.terminateAndWait(
                                 processID: launchedProcessID,
                                 force: true,
                                 timeout: 5
-                            )
+                            ).output
+                            sessionProcessExited = true
                             activeSecurityScopes.removeValue(forKey: launchedProcessID)?.stop()
                         } catch {
                             // Keep the scope retained while termination is unconfirmed.
                             throw LaunchError.recoveryRequired(error.localizedDescription)
                         }
+                        if let processError = error as? ProcessManager.ProcessError,
+                           case .exitWithError(let code, let signal, let output) = processError {
+                            let capturedOutput = captured.isEmpty ? output : captured
+                            let completeOutput = directLog?.finishDirectOutput(capturedOutput) ?? capturedOutput
+                            if let exit = directHelperStatus?.exitResult(output: completeOutput) {
+                                throw LaunchError.processExited(exitCode: exit.statusCode,
+                                    signal: exit.terminatedBySignal ? exit.statusCode : nil, output: completeOutput)
+                            }
+                            throw LaunchError.processExited(exitCode: code, signal: signal, output: completeOutput)
+                        }
+                        _ = directLog?.finishDirectOutput(captured)
                         throw error
                     }
                 }
@@ -525,7 +754,7 @@ actor GameLaunchSession {
                         try await releasePrefixLease()
                     } catch {
                         throw LaunchError.recoveryRequired(
-                            "启动准备失败，且共享 prefix lease 释放未确认: \(error.localizedDescription)"
+                            L10n.text("启动准备失败，且共享 prefix lease 释放未确认: %@", String(describing: error.localizedDescription))
                         )
                     }
                 }
@@ -533,20 +762,21 @@ actor GameLaunchSession {
             }
 
             guard let processID else {
-                throw LaunchError.processLaunchFailed("启动进程标识缺失")
+                throw LaunchError.processLaunchFailed(L10n.text("启动进程标识缺失"))
             }
 
             if cancellationRequested {
-                try await cleanup(processID: processID, gameID: game.id)
+                try await cleanup(processID: processID)
                 return .failure(.cancelled)
             }
 
             do {
                 try await gameRegistry.recordLaunchConfirmed(id: game.id, date: Date())
             } catch {
-                do { try await cleanup(processID: processID, gameID: game.id) }
+                let failure = LaunchError.persistenceFailed(error.localizedDescription)
+                do { try await cleanup(processID: processID, failure: failure) }
                 catch let cleanupError { return .failure(.recoveryRequired(cleanupError.localizedDescription)) }
-                return .failure(.persistenceFailed(error.localizedDescription))
+                return .failure(failure)
             }
 
             await logWriter.info("已确认游戏进程正在运行: \(game.type.displayName)", module: "LaunchOrchestrator")
@@ -561,12 +791,12 @@ actor GameLaunchSession {
                 messageCode: "launch.running_confirmed",
                 fields: ["launchMode": "applicationBundle", "durationMs": elapsedMilliseconds()]
             ))
-            processMonitorTask = (processID, Task { [weak self] in
-                await self?.monitorProcess(processID: processID, game: game)
+            processMonitorTask = (processID, Task { [weak self, directHelperStatus] in
+                await self?.monitorProcess(processID: processID, game: game, directHelperStatus: directHelperStatus)
             })
             return .success(processId: processID)
         } catch is CancellationError {
-            return await cancelAfterFailure(gameID: game.id)
+            return await cancelAfterFailure()
         } catch let error as LaunchError {
             return await failLaunch(gameID: game.id, error: error)
         } catch let error as ProcessManager.ProcessError {
@@ -581,7 +811,19 @@ actor GameLaunchSession {
             default: return await failLaunch(gameID: game.id, error: .processLaunchFailed(error.localizedDescription))
             }
         } catch let error as GameFileSystemRepository.FileError {
-            return await failLaunch(gameID: game.id, error: .permissionDenied(error.localizedDescription))
+            switch error {
+            case .bookmarkMissing, .bookmarkResolutionFailed, .securityScopeDenied:
+                return await failLaunch(gameID: game.id, error: .directoryAuthorization(error.localizedDescription))
+            default:
+                return await failLaunch(gameID: game.id, error: .processLaunchFailed(error.localizedDescription))
+            }
+        } catch let error as WineRuntimeProvider.WineError {
+            if case .cancelled = error { return await cancelAfterFailure() }
+            return await failLaunch(gameID: game.id, error: .wineEnvironmentError(error.localizedDescription))
+        } catch let error as GraphicsComponentStore.Failure {
+            return await failLaunch(gameID: game.id, error: .graphicsComponents(error.localizedDescription))
+        } catch let error as GraphicsRuntimeDeployment.Failure {
+            return await failLaunch(gameID: game.id, error: .graphicsComponents(error.localizedDescription))
         } catch {
             return await failLaunch(gameID: game.id, error: .processLaunchFailed(error.localizedDescription))
         }
@@ -589,10 +831,11 @@ actor GameLaunchSession {
 
     public func cancelLaunch() async {
         cancellationRequested = true
+        winePreparationTask?.cancel()
         lsfgPreparationTask?.cancel()
         guard let processID = currentLaunchProcessID else { return }
         do {
-            try await cleanup(processID: processID, gameID: currentGameID)
+            try await cleanup(processID: processID)
             await logWriter.record(.init(
                 level: .warning,
                 module: "LaunchOrchestrator",
@@ -620,34 +863,43 @@ actor GameLaunchSession {
     }
 
     func hasActiveSession() -> Bool {
-        currentGameID != nil || currentLaunchProcessID != nil || activePrefixLease != nil || processRecoveryInProgress
+        currentGameID != nil || currentLaunchProcessID != nil || activePrefixLease != nil
+            || !activeStagedGameFiles.isEmpty || processRecoveryInProgress
     }
 
     private func isCancellationRequested() -> Bool { cancellationRequested }
+
+    private func recoverGraphics(runtime: ManagedWineRuntime, prefixURL: URL) throws {
+        try GraphicsRuntimeDeployment.recoverPending(runtimeRootURL: runtime.rootURL, prefixURL: prefixURL)
+    }
 
     private func setCurrentProcess(_ processID: UUID) { currentLaunchProcessID = processID }
 
     /// 会话收尾：清空进程/游戏守卫与"进程已退出"事实。四处正常收尾路径共用，
     /// 保证三者始终一起重置。
     private func endLaunchSession() {
+        Task { [wineVersionManager] in await wineVersionManager.pruneInactiveRuntimes() }
         currentLaunchProcessID = nil
         currentGameID = nil
+        activeDirectOutputLog = nil
+        installationLease = nil
         sessionProcessExited = false
         activeLaunchOperationID = nil
+        launchRegistration = nil
+        enteredLaunching = false
         preparationRecoveryRecordID = nil
     }
 
-    /// 只对 MiPlay 托管目录下的固定 runtime 启用 LaunchServices 启动；
-    /// 其他布局保持直接子进程路径。
+    /// Only launch approved managed layouts through the registered application.
     private func isManagedRuntimeLayout(_ runtime: ManagedWineRuntime) async -> Bool {
         // load(runtime:) has already verified this generation's managed paths
         // and manifest. Its game identity must match this lifecycle actor.
         if let owner = runtime.gameID { return owner == gameID }
-        let versionsDirectory = await wineVersionManager.wineVersionsDirectory()
-            .resolvingSymlinksInPath()
-            .standardizedFileURL
-        let expectedRoot = versionsDirectory
-            .appendingPathComponent(WineVersionManager.fixedRuntimeTag, isDirectory: true)
+        guard let distribution = WineRuntimeDescriptor.approved(tag: runtime.identity), distribution.variant.isSelectable else {
+            return false
+        }
+        let support = await fileSystemRepository.appSupportDirectory()
+        let expectedRoot = distribution.sourceRoot(support: support)
             .resolvingSymlinksInPath()
             .standardizedFileURL
         return runtime.rootURL.resolvingSymlinksInPath().standardizedFileURL == expectedRoot
@@ -655,14 +907,16 @@ actor GameLaunchSession {
 
     // MARK: - Lifecycle helpers
 
-    private func cleanup(processID: UUID, gameID: String?) async throws {
+    private func cleanup(processID: UUID, failure: LaunchError? = nil) async throws {
+        guard currentLaunchProcessID == processID else { return }
         let monitor = processMonitorTask.flatMap { $0.sessionID == processID ? $0.task : nil }
         do {
             if let application = activeApplication, application.sessionID == processID {
                 try await applicationLauncher.terminate(pid: application.pid, force: true, timeout: .seconds(8))
                 if monitor == nil { activeApplication = nil }
             } else {
-                _ = try await processManager.terminateAndWait(processID: processID, force: true, timeout: 8)
+                let result = try await processManager.terminateAndWait(processID: processID, force: true, timeout: 8)
+                if monitor == nil { _ = activeDirectOutputLog?.finishDirectOutput(result.output) }
             }
         } catch ProcessManager.ProcessError.processNotRunning {
             // The termination handler already finalized the process; this is clean.
@@ -675,35 +929,73 @@ actor GameLaunchSession {
         if let monitor {
             await monitor.value
             guard currentLaunchProcessID != processID else {
-                throw LaunchError.recoveryRequired("进程已结束，但退出状态或共享 prefix 清理尚未提交")
+                throw LaunchError.recoveryRequired(L10n.text("进程已结束，但退出状态或共享 prefix 清理尚未提交"))
             }
             if processMonitorTask?.sessionID == processID { processMonitorTask = nil }
             return
         }
-        if let gameID {
-            guard let currentGame = await gameRegistry.getGame(by: gameID) else {
-                throw LaunchError.persistenceFailed("游戏不存在，无法提交清理状态")
-            }
-            if currentGame.state == .launching || currentGame.state == .running {
-                do { try await gameRegistry.transitionGame(id: gameID, to: .installed) }
-                catch { throw LaunchError.persistenceFailed(error.localizedDescription) }
-            }
+        sessionProcessExited = true
+        do {
+            try await restoreAbortedLaunch(failure: failure)
+        } catch {
+            await recordPreparationRecoveryIfNeeded(detail: error.localizedDescription, failure: failure)
+            throw LaunchError.recoveryRequired(error.localizedDescription)
         }
-        // The process exit and business-state commit are complete. Only now
-        // release the scope, shared prefix lease and launch guard.
-        activeSecurityScopes.removeValue(forKey: processID)?.stop()
-        try await releasePrefixLease()
-        restoreStagedGameFiles()
-        endLaunchSession()
     }
 
-    private func restoreStagedGameFiles() {
-        LaunchCompatibilityEnvironment.restore(activeStagedGameFiles)
-        activeStagedGameFiles = []
+    private func restoreStagedGameFiles() async throws {
+        guard !activeStagedGameFiles.isEmpty else { return }
+        guard currentLaunchProcessID == nil || sessionProcessExited else {
+            throw LaunchError.recoveryRequired(L10n.text("请退出游戏后再修复文件"))
+        }
+        guard let location = stagedGameLocation, let lease = installationLease else {
+            throw LaunchError.permissionDenied(L10n.text("游戏目录授权尚未确认"))
+        }
+        guard let game = await gameRegistry.getGame(by: gameID) else {
+            throw LaunchError.recoveryRequired(L10n.text("游戏不存在"))
+        }
+        let files = activeStagedGameFiles
+        let unresolved = try await Task.detached { [fileSystemRepository] in
+            try await fileSystemRepository.withSecurityScopedAccess(location) { root, resolved in
+                guard resolved.scope == .readWrite, lease.access == .install, lease.matches(root) else {
+                    throw LaunchError.permissionDenied(L10n.text("游戏目录授权尚未确认"))
+                }
+                _ = try LaunchCompatibilityEnvironment.restoreGameFilesBeforeVerification(
+                    gameType: game.type, gameDirectory: root
+                )
+                if game.type == .honkaiStarRail {
+                    return LaunchCompatibilityEnvironment.pendingGameFileRestorations(
+                        gameType: game.type, gameDirectory: root
+                    )
+                }
+                // Unverified legacy .bak files belong to the regular integrity
+                // and repair flow. A current MiPlay staging operation must
+                // always leave its official file back in place.
+                return try files.filter { file in
+                    guard file.backupURL.pathExtension != "bak" else { return false }
+                    if try LaunchFileStamp.read(at: file.originalURL) == nil { return true }
+                    return try LaunchFileStamp.read(at: file.backupURL) != nil
+                }
+            }
+        }.value
+        activeStagedGameFiles = unresolved
+        guard unresolved.isEmpty else {
+            throw LaunchError.recoveryRequired(L10n.text("游戏文件校验失败：%@", unresolved[0].originalURL.path))
+        }
+        stagedGameLocation = nil
     }
 
     private func releasePrefixLease() async throws {
+        if !activeStagedGameFiles.isEmpty, Task.isCancelled {
+            // Finishing the owned Wine session is required before restoring
+            // the staged files. A cancelled launch must not cancel the shutdown waiter.
+            try await Task.detached { [self] in
+                try await releasePrefixLease()
+            }.value
+            return
+        }
         guard let lease = activePrefixLease else {
+            releaseNativeDualSenseSession()
             activeManagedRuntime = nil
             activePrefixQuiescenceVerified = false
             return
@@ -714,25 +1006,27 @@ actor GameLaunchSession {
                     runtime: runtime,
                     lease: lease
                 )
-                try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime.rootURL, prefixURL: lease.prefix.url)
+                try recoverGraphics(runtime: runtime, prefixURL: lease.prefix.url)
             }
             try await wineRuntimeProvider.releaseGamePrefixLease(lease)
+            releaseNativeDualSenseSession()
             activePrefixLease = nil
             activeManagedRuntime = nil
             activePrefixQuiescenceVerified = false
         } catch {
-            throw LaunchError.recoveryRequired("当前游戏 prefix lease 释放失败: \(error.localizedDescription)")
+            throw LaunchError.recoveryRequired(L10n.text("当前游戏 prefix lease 释放失败: %@", String(describing: error.localizedDescription)))
         }
     }
 
-    private func cancelAfterFailure(gameID: String) async -> LaunchResult {
-        if currentLaunchProcessID == nil || sessionProcessExited {
-            restoreStagedGameFiles()
-        }
+    private func releaseNativeDualSenseSession() {
+        nativeDualSenseSession?.release()
+        nativeDualSenseSession = nil
+    }
+
+    private func cancelAfterFailure() async -> LaunchResult {
         do {
-            if let processID = currentLaunchProcessID { try await cleanup(processID: processID, gameID: gameID) }
-            else { try await releasePrefixLease() }
-            currentGameID = nil
+            if let processID = currentLaunchProcessID { try await cleanup(processID: processID) }
+            else { try await restoreAbortedLaunch() }
             return .failure(.cancelled)
         } catch {
             await recordPreparationRecoveryIfNeeded(detail: error.localizedDescription)
@@ -740,15 +1034,33 @@ actor GameLaunchSession {
         }
     }
 
-    private func recordPreparationRecoveryIfNeeded(detail: String) async {
-        guard currentLaunchProcessID == nil, activePrefixLease != nil,
+    private func restoreAbortedLaunch(failure: LaunchError? = nil) async throws {
+        try await releasePrefixLease()
+
+        try await restoreStagedGameFiles()
+        if let launchRegistration {
+            try await gameRegistry.finishAbortedLaunch(
+                startingFrom: launchRegistration, enteredLaunching: enteredLaunching,
+                detail: failure?.localizedDescription, recoveryKind: failure?.recoveryKind
+            )
+        }
+        if let currentLaunchProcessID { activeSecurityScopes.removeValue(forKey: currentLaunchProcessID)?.stop() }
+        endLaunchSession()
+    }
+
+    private func recordPreparationRecoveryIfNeeded(detail: String, failure: LaunchError? = nil) async {
+        guard currentLaunchProcessID == nil || sessionProcessExited,
+              enteredLaunching || activePrefixLease != nil || !activeStagedGameFiles.isEmpty,
               let operationID = activeLaunchOperationID else { return }
         // Registry also retains an in-memory recovery fact when the durable
         // write fails. Keep its stable ID so that fact remains retryable.
         preparationRecoveryRecordID = "launch-preparation-\(operationID.uuidString)"
         do {
             let record = try await gameRegistry.recordLaunchPreparationRecovery(
-                gameID: gameID, operationID: operationID, detail: detail, environmentScope: "perGame"
+                gameID: gameID, operationID: operationID, detail: detail, environmentScope: "perGame",
+                startingFrom: enteredLaunching ? launchRegistration : nil,
+                gameProcessStarted: currentLaunchProcessID != nil,
+                failureDetail: failure?.localizedDescription, recoveryKind: failure?.recoveryKind
             )
             preparationRecoveryRecordID = record.id
         } catch {
@@ -757,9 +1069,6 @@ actor GameLaunchSession {
     }
 
     private func failLaunch(gameID: String, error: LaunchError) async -> LaunchResult {
-        if currentLaunchProcessID == nil || sessionProcessExited {
-            restoreStagedGameFiles()
-        }
         // An unconfirmed cleanup must keep the launching state as a guard
         // against a second side effect. The process/scope facts remain owned
         // by this orchestrator until a later recovery operation can confirm
@@ -771,38 +1080,14 @@ actor GameLaunchSession {
         }
 
         do {
-            try await releasePrefixLease()
-        } catch {
-            await recordPreparationRecoveryIfNeeded(detail: error.localizedDescription)
+            try await restoreAbortedLaunch(failure: error)
+        } catch let cleanupError {
+            await recordPreparationRecoveryIfNeeded(detail: cleanupError.localizedDescription, failure: error)
             await logWriter.error(
-                "启动失败后的共享 prefix lease 释放未确认: \(error.localizedDescription)",
+                "启动失败后的清理或状态回滚未确认: \(cleanupError.localizedDescription)",
                 module: "LaunchOrchestrator"
             )
-            return .failure(.recoveryRequired(error.localizedDescription))
-        }
-        endLaunchSession()
-        do {
-            if let state = (await gameRegistry.getGame(by: gameID))?.state,
-               state == .launching || state == .installed {
-                try await gameRegistry.transitionGame(id: gameID, to: .launchFailed)
-            }
-        } catch {
-            await logWriter.error("启动失败事实无法保存: \(error.localizedDescription)", module: "LaunchOrchestrator")
-            return .failure(.recoveryRequired(error.localizedDescription))
-        }
-        do {
-            try await gameRegistry.recordLaunchFailure(
-                id: gameID,
-                detail: error.localizedDescription
-            )
-        } catch {
-            await logWriter.error(
-                "启动诊断无法持久化: \(error.localizedDescription)",
-                module: "LaunchOrchestrator"
-            )
-            return .failure(.recoveryRequired(
-                "启动失败已确认，但诊断写入未确认: \(error.localizedDescription)"
-            ))
+            return .failure(.recoveryRequired(cleanupError.localizedDescription))
         }
         await logWriter.error("启动失败: \(error.localizedDescription)", module: "LaunchOrchestrator")
         await logWriter.record(.init(
@@ -818,7 +1103,7 @@ actor GameLaunchSession {
         return .failure(error)
     }
 
-    private func monitorProcess(processID: UUID, game: Game) async {
+    private func monitorProcess(processID: UUID, game: Game, directHelperStatus: ApplicationLauncher.DirectHelperStatus?) async {
         do {
             let statusCode: Int32
             let terminatedBySignal: Bool
@@ -835,46 +1120,64 @@ actor GameLaunchSession {
                 activeApplication = nil
             } else {
                 let result = try await processManager.waitForTermination(processID: processID)
-                statusCode = result.statusCode
-                terminatedBySignal = result.terminatedBySignal
-                output = result.output
+                // A helper's own termination status can contain a shell-style
+                // 128 + signal or belong to the helper itself. Prefer the
+                // protocol evidence, leaving the game status unknown if absent.
+                let exit = directHelperStatus?.exitResult(output: result.output)
+                statusCode = exit?.statusCode ?? result.statusCode
+                terminatedBySignal = exit?.terminatedBySignal ?? result.terminatedBySignal
+                output = activeDirectOutputLog?.finishDirectOutput(result.output) ?? result.output
             }
             // 退出等待已经返回：本会话的进程退出事实成立。后续的 wineserver 清理
             // 或状态提交失败都属于"进程已退出、清理未完成"，恢复入口据此允许重试。
             sessionProcessExited = true
-            // The game process is gone; restore the files staged aside for
-            // this launch regardless of how the exit fact is committed.
-            restoreStagedGameFiles()
+            let original = launchRegistration
+            let reportFailure = !isCancellationRequested()
+            let exit = reportFailure
+                ? GameExitDiagnostic.runningExit(statusCode: statusCode, terminatedBySignal: terminatedBySignal)
+                : .stopped
             do {
                 try await gameRegistry.commitProcessExit(
                     gameID: game.id,
                     processID: processID,
                     statusCode: statusCode,
                     terminatedBySignal: terminatedBySignal,
-                    output: output
+                    output: output,
+                    reportFailure: reportFailure,
+                    startingFrom: original
                 )
-                // The business exit fact is committed. Release the scope and
-                // lifecycle guard before any diagnostic await so observers
-                // never see Installed with an outstanding bookmark lease.
-                activeSecurityScopes.removeValue(forKey: processID)?.stop()
+                // Standard sessions release their bookmark as soon as the
+                // exit is committed. Game file restoration retains it through cleanup.
+                if activeStagedGameFiles.isEmpty {
+                    activeSecurityScopes.removeValue(forKey: processID)?.stop()
+                }
                 try await releasePrefixLease()
+
+                try await restoreStagedGameFiles()
+                activeSecurityScopes.removeValue(forKey: processID)?.stop()
                 if currentLaunchProcessID == processID {
                     endLaunchSession()
                 }
+                let report: (level: LogWriter.LogLevel, result: String, category: String, message: String) = switch exit {
+                case .normal: (.info, "completed", "none", "launch.exit_committed")
+                case .stopped: (.info, "completed", "none", "launch.exit_stopped")
+                case .statusUnavailable: (.warning, "unavailable", "unknown", "launch.exit_status_unavailable")
+                case .failed: (.warning, "failed", "processExitedAbnormally", "launch.exit_abnormal")
+                }
                 await logWriter.record(.init(
-                    level: statusCode == 0 && !terminatedBySignal ? .info : .warning,
+                    level: report.level,
                     module: "LaunchOrchestrator",
                     eventName: "launch.exit",
                     operationID: processID,
                     gameID: game.id,
                     phase: "exitCommitted",
-                    result: statusCode == 0 && !terminatedBySignal ? "completed" : "failed",
-                    errorCategory: statusCode == 0 && !terminatedBySignal ? "none" : "processExitedAbnormally",
-                    messageCode: statusCode == 0 && !terminatedBySignal ? "launch.exit_committed" : "launch.exit_abnormal",
-                    fields: ["exitCode": String(statusCode), "signal": terminatedBySignal ? "1" : "0"]
+                    result: report.result,
+                    errorCategory: report.category,
+                    messageCode: report.message,
+                    fields: [terminatedBySignal ? "signal" : "exitCode": String(statusCode)]
                 ))
             } catch {
-                let detail = "进程已退出，但游戏状态提交失败: \(error.localizedDescription)"
+                let detail = L10n.text("进程已退出，但游戏状态提交失败: %@", String(describing: error.localizedDescription))
                 do {
                     _ = try await gameRegistry.recordProcessExitRecovery(
                         gameID: game.id,
@@ -882,7 +1185,11 @@ actor GameLaunchSession {
                         statusCode: statusCode,
                         terminatedBySignal: terminatedBySignal,
                         detail: detail,
-                        environmentScope: "perGame"
+                        environmentScope: "perGame",
+                        startingFrom: original,
+                        failureDetail: exit == .failed
+                            ? GameExitDiagnostic.summary(statusCode: statusCode, terminatedBySignal: terminatedBySignal, output: output)
+                            : nil
                     )
                 } catch {
                     await logWriter.error("进程退出恢复事实无法保存: \(error.localizedDescription)", module: "LaunchOrchestrator")
@@ -904,11 +1211,6 @@ actor GameLaunchSession {
                 ))
                 return
             }
-            if statusCode == 0, !terminatedBySignal {
-                await logWriter.info("游戏进程正常退出: \(game.type.displayName)", module: "LaunchOrchestrator")
-            } else {
-                await logWriter.error("游戏进程异常退出: \(game.type.displayName)", module: "LaunchOrchestrator")
-            }
         } catch {
             await logWriter.error("游戏退出事实无法确认: \(error.localizedDescription)", module: "LaunchOrchestrator")
         }
@@ -929,7 +1231,7 @@ actor GameLaunchSession {
             hasActiveSession: currentLaunchProcessID != nil,
             sessionProcessExited: sessionProcessExited
         ) else {
-            throw LaunchError.recoveryRequired("启动进行中，暂缓执行状态恢复")
+            throw LaunchError.recoveryRequired(L10n.text("启动进行中，暂缓执行状态恢复"))
         }
         processRecoveryInProgress = true
         defer { processRecoveryInProgress = false }
@@ -939,8 +1241,9 @@ actor GameLaunchSession {
                 && ($0.kind == "processExit" || $0.kind == "restartReconciliation")
                 && LaunchOrchestrator.isLegacySharedRecovery($0) == legacyShared
         }) else {
-            throw LaunchError.recoveryRequired("退出恢复事实不存在或尚不可读取")
+            throw LaunchError.recoveryRequired(L10n.text("退出恢复事实不存在或尚不可读取"))
         }
+        try await prepareGameFileRecovery()
         // 顺序：先释放共享 prefix（幂等，已释放时内部直接返回），再提交退出事实。
         // 反过来的话，"提交成功但清理失败"会消费掉待恢复记录，使下一次重试无从入口。
         if activePrefixLease != nil {
@@ -949,8 +1252,9 @@ actor GameLaunchSession {
                 // A preparation failed while observing a prior session. Wait
                 // again and release the observation lease without sending -k.
                 try await wineRuntimeProvider.confirmGamePrefixStopped(runtime: runtime, lease: lease)
-                try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime.rootURL, prefixURL: lease.prefix.url)
+                try recoverGraphics(runtime: runtime, prefixURL: lease.prefix.url)
                 try await wineRuntimeProvider.releaseGamePrefixLease(lease)
+                releaseNativeDualSenseSession()
                 activePrefixLease = nil
                 activeManagedRuntime = nil
             } else {
@@ -958,45 +1262,71 @@ actor GameLaunchSession {
             }
         } else if legacyShared {
             guard let runtime = await wineVersionManager.validatedRuntime() else {
-                throw LaunchError.recoveryRequired("无法验证现有 Wine 环境，保留游戏会话恢复记录")
+                throw LaunchError.recoveryRequired(L10n.text("无法验证现有 Wine 环境，保留游戏会话恢复记录"))
             }
             let lease = try await wineVersionManager.acquireSharedPrefixLease()
             do {
                 try await wineRuntimeProvider.confirmSharedPrefixStopped(runtime: runtime, lease: lease)
-                try GraphicsRuntimeDeployment.recover(runtimeRootURL: runtime.rootURL, prefixURL: lease.prefix.url)
+                try recoverGraphics(runtime: runtime, prefixURL: lease.prefix.url)
                 try await wineRuntimeProvider.releaseSharedPrefixLease(lease)
             } catch {
                 // This lease is observation-only. Calling the orchestrator's
                 // normal release helper here would kill an unowned old game.
                 try? await wineRuntimeProvider.releaseSharedPrefixLease(lease)
-                throw LaunchError.recoveryRequired("现有游戏会话尚未恢复：\(error.localizedDescription)")
+                throw LaunchError.recoveryRequired(L10n.text("现有游戏会话尚未恢复：%@", String(describing: error.localizedDescription)))
             }
-        } else if let environment = try await wineRuntimeProvider.acquireExistingGameEnvironment(gameID: gameID) {
-            // Recovery must inspect the generation left by this game. Never
-            // clone or migrate it to the latest source runtime while its old
-            // Wine process could still be alive.
-            do {
-                try await wineRuntimeProvider.confirmGamePrefixStopped(runtime: environment.runtime, lease: environment.lease)
-                try GraphicsRuntimeDeployment.recover(runtimeRootURL: environment.runtime.rootURL, prefixURL: environment.lease.prefix.url)
-                try await wineRuntimeProvider.releaseGamePrefixLease(environment.lease)
-            } catch {
-                // This is observation-only. No -k is sent to a surviving child
-                // that the current application instance does not own.
-                try? await wineRuntimeProvider.releaseGamePrefixLease(environment.lease)
-                throw LaunchError.recoveryRequired("当前游戏会话尚未恢复：\(error.localizedDescription)")
+        } else {
+            let snapshots = try await wineRuntimeProvider.gameEnvironmentSnapshots(gameID: gameID)
+            if snapshots.isEmpty, record.phase != "preparationCleanup" || record.payload["gameProcessStarted"] != "false" {
+                throw LaunchError.recoveryRequired(L10n.text("当前游戏 Wine 环境缺失，无法确认旧会话已结束，请保留恢复记录"))
             }
-        } else if record.phase != "preparationCleanup" || record.payload["gameProcessStarted"] != "false" {
-            // A deleted environment does not prove a previously launched
-            // process stopped. Only an explicit no-process preparation fact
-            // permits resolving a recovery without an environment to inspect.
-            throw LaunchError.recoveryRequired("当前游戏 Wine 环境缺失，无法确认旧会话已结束，请保留恢复记录")
+            // The selected UI variant cannot hide a previous experimental
+            // session. Inspect both namespaces before restoring game files.
+            for snapshot in snapshots {
+                guard let variant = WineRuntimeDescriptor.approved(tag: snapshot.runtime.identity)?.variant,
+                      let environment = try await wineRuntimeProvider.acquireExistingGameEnvironment(gameID: gameID, variant: variant) else {
+                    throw LaunchError.recoveryRequired(L10n.text("无法验证现有 Wine 环境，保留游戏会话恢复记录"))
+                }
+                do {
+                    try await wineRuntimeProvider.confirmGamePrefixStopped(runtime: environment.runtime, lease: environment.lease)
+                    try recoverGraphics(runtime: environment.runtime, prefixURL: environment.lease.prefix.url)
+                    try await wineRuntimeProvider.releaseGamePrefixLease(environment.lease)
+                } catch {
+                    try? await wineRuntimeProvider.releaseGamePrefixLease(environment.lease)
+                    throw LaunchError.recoveryRequired(L10n.text("当前游戏会话尚未恢复：%@", String(describing: error.localizedDescription)))
+                }
+            }
         }
+
+        try await restoreStagedGameFiles()
         try await gameRegistry.retryProcessExitRecovery(recordID: recordID)
         if let processID = currentLaunchProcessID {
             activeSecurityScopes.removeValue(forKey: processID)?.stop()
         }
         activeApplication = nil
         endLaunchSession()
+    }
+
+    /// A restarted launcher reconstructs restoration from the installation.
+    private func prepareGameFileRecovery() async throws {
+        guard let game = await gameRegistry.getGame(by: gameID) else { return }
+        guard let location = game.location else { return }
+        let access = try fileSystemRepository.acquireSecurityScopedAccess(location)
+        defer { access.stop() }
+        let pendingFiles = LaunchCompatibilityEnvironment.pendingGameFileRestorations(
+            gameType: game.type, gameDirectory: access.url
+        )
+        guard !pendingFiles.isEmpty else { return }
+        guard access.resolvedLocation.scope == .readWrite,
+              let lease = try installationLease ?? GameInstallationLease.acquireIfAvailable(at: access.url, access: .install),
+              lease.access == .install, lease.matches(access.url) else {
+            throw LaunchError.recoveryRequired(L10n.text("安装目录正在使用，退出使用该目录的游戏后重试"))
+        }
+        installationLease = lease
+        if activeStagedGameFiles.isEmpty {
+            activeStagedGameFiles = pendingFiles
+            stagedGameLocation = access.resolvedLocation
+        }
     }
 
 }

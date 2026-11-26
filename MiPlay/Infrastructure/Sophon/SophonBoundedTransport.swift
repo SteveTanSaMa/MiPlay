@@ -3,17 +3,21 @@ import Foundation
 /// Bounded, chunk-oriented network receiver. It validates headers before
 /// accepting data and retains one session so adjacent ranges reuse connections.
 nonisolated final class SophonBoundedTransport: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    typealias ResponseLimit = @Sendable (HTTPURLResponse) throws -> Int
+
     private final class Operation {
         let continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
-        let limit: Int
+        var limit: Int
+        let responseLimit: ResponseLimit?
         let requiredStatus: Int?
         let expectedURL: URL
         var response: HTTPURLResponse?
         var data = Data()
         var failure: Error?
         init(_ continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>, limit: Int,
-             requiredStatus: Int?, expectedURL: URL) {
+             requiredStatus: Int?, expectedURL: URL, responseLimit: ResponseLimit?) {
             self.continuation = continuation; self.limit = limit; self.requiredStatus = requiredStatus; self.expectedURL = expectedURL
+            self.responseLimit = responseLimit
         }
     }
     private final class Cancellation: @unchecked Sendable {
@@ -46,7 +50,8 @@ nonisolated final class SophonBoundedTransport: NSObject, URLSessionDataDelegate
         return session
     }
 
-    func fetch(_ request: URLRequest, limit: Int, requiredStatus: Int? = nil) async throws -> (Data, HTTPURLResponse) {
+    func fetch(_ request: URLRequest, limit: Int, requiredStatus: Int? = nil,
+               responseLimit: ResponseLimit? = nil) async throws -> (Data, HTTPURLResponse) {
         guard let url = request.url, url.scheme == "https", url.host != nil, limit >= 0 else {
             throw SophonProtocolError.invalidResponse("受限下载地址无效")
         }
@@ -55,7 +60,7 @@ nonisolated final class SophonBoundedTransport: NSObject, URLSessionDataDelegate
             try await withCheckedThrowingContinuation { continuation in
                 let task = sharedSession().dataTask(with: request)
                 lock.lock()
-                operations[task.taskIdentifier] = Operation(continuation, limit: limit, requiredStatus: requiredStatus, expectedURL: url)
+                operations[task.taskIdentifier] = Operation(continuation, limit: limit, requiredStatus: requiredStatus, expectedURL: url, responseLimit: responseLimit)
                 lock.unlock()
                 cancellation.set(task)
                 task.resume()
@@ -74,9 +79,19 @@ nonisolated final class SophonBoundedTransport: NSObject, URLSessionDataDelegate
         guard let operation = operations[dataTask.taskIdentifier], let http = response as? HTTPURLResponse,
               http.url?.scheme == "https", http.url?.host == operation.expectedURL.host,
               http.url?.port == operation.expectedURL.port,
-              operation.requiredStatus.map({ http.statusCode == $0 }) ?? (200..<300).contains(http.statusCode),
-              response.expectedContentLength < 0 || response.expectedContentLength <= Int64(operation.limit) else {
+              operation.requiredStatus.map({ http.statusCode == $0 }) ?? (200..<300).contains(http.statusCode) else {
             if let operation = operations[dataTask.taskIdentifier] { operation.failure = SophonProtocolError.invalidResponse("下载响应头无效或内容过大") }
+            lock.unlock(); completionHandler(.cancel); return
+        }
+        do {
+            if let responseLimit = operation.responseLimit {
+                operation.limit = min(operation.limit, try responseLimit(http))
+            }
+            guard response.expectedContentLength < 0 || response.expectedContentLength <= Int64(operation.limit) else {
+                throw SophonProtocolError.invalidResponse("下载响应头无效或内容过大")
+            }
+        } catch {
+            operation.failure = error
             lock.unlock(); completionHandler(.cancel); return
         }
         operation.response = http
@@ -84,7 +99,7 @@ nonisolated final class SophonBoundedTransport: NSObject, URLSessionDataDelegate
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
-        guard let operation = operations[dataTask.taskIdentifier] else { lock.unlock(); return }
+        guard let operation = operations[dataTask.taskIdentifier], operation.failure == nil, operation.response != nil else { lock.unlock(); return }
         if data.count > operation.limit - operation.data.count {
             operation.failure = SophonProtocolError.corrupt("下载内容超过允许长度")
             lock.unlock(); dataTask.cancel(); return

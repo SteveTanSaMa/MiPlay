@@ -97,6 +97,13 @@ extension View {
         frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    func settingsHelp(_ notes: String...) -> some View {
+        let message = notes.joined(separator: "\n")
+        return contentShape(Rectangle())
+            .help(message)
+            .accessibilityHint(message)
+    }
+
     func settingsActionButton() -> some View {
         buttonStyle(.bordered)
             .focusEffectDisabled()

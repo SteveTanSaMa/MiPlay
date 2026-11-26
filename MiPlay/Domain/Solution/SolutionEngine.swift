@@ -22,13 +22,13 @@ public actor SolutionEngine {
 
         public var errorDescription: String? {
             switch self {
-            case .solutionNotApplicable(let gameID, let solutionID): return "方案 \(solutionID) 不适用于游戏 \(gameID)"
-            case .solutionUnavailable(let detail): return "兼容方案当前不可用: \(detail)"
-            case .backupFailed(let detail): return "文件备份失败: \(detail)"
-            case .executionFailed(let detail): return "方案执行失败: \(detail)"
-            case .rollbackFailed(let detail): return "方案回滚失败: \(detail)"
-            case .solutionNotFound(let id): return "方案未找到: \(id)"
-            case .invalidState(let detail): return "状态异常: \(detail)"
+            case .solutionNotApplicable(let gameID, let solutionID): return L10n.text("方案 %@ 不适用于游戏 %@", String(describing: solutionID), String(describing: gameID))
+            case .solutionUnavailable(let detail): return L10n.text("兼容方案当前不可用: %@", String(describing: detail))
+            case .backupFailed(let detail): return L10n.text("文件备份失败: %@", String(describing: detail))
+            case .executionFailed(let detail): return L10n.text("方案执行失败: %@", String(describing: detail))
+            case .rollbackFailed(let detail): return L10n.text("方案回滚失败: %@", String(describing: detail))
+            case .solutionNotFound(let id): return L10n.text("方案未找到: %@", String(describing: id))
+            case .invalidState(let detail): return L10n.text("状态异常: %@", String(describing: detail))
             }
         }
     }
@@ -117,12 +117,12 @@ public actor SolutionEngine {
             errorCategory: "resourceNotFound",
             messageCode: "solution.deferred_helper_unavailable"
         ))
-        throw SolutionError.solutionUnavailable("需要已签名并获用户批准的系统修改 helper；当前版本未注册")
+        throw SolutionError.solutionUnavailable(L10n.text("需要已签名并获用户批准的系统修改 helper；当前版本未注册"))
     }
 
     public func rollbackSolution(application: SolutionApplication, game: Game) async throws {
         guard application.state == .applied || application.state == .applying || application.state == .failed else {
-            throw SolutionError.invalidState("方案状态不允许回滚: \(application.state.rawValue)")
+            throw SolutionError.invalidState(L10n.text("方案状态不允许回滚: %@", String(describing: application.state.rawValue)))
         }
         await logWriter.record(.init(
             level: .error,
@@ -135,6 +135,6 @@ public actor SolutionEngine {
             errorCategory: "recoveryRequired",
             messageCode: "solution.rollback_helper_unavailable"
         ))
-        throw SolutionError.rollbackFailed("系统修改 helper 未注册，无法确认恢复状态")
+        throw SolutionError.rollbackFailed(L10n.text("系统修改 helper 未注册，无法确认恢复状态"))
     }
 }

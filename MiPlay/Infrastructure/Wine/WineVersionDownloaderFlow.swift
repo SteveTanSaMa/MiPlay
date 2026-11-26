@@ -28,7 +28,8 @@ extension WineVersionDownloader {
         asset: ApprovedAsset,
         staging: ManagedStaging,
         githubToken: String? = nil,
-        sessionID: UUID = UUID()
+        sessionID: UUID = UUID(),
+        retainedDiskImage: URL? = nil
     ) -> AsyncStream<DownloadPhase> {
         return AsyncStream { continuation in
             let lifecycle = StreamLifecycle()
@@ -87,7 +88,7 @@ extension WineVersionDownloader {
                     }
 
                     guard let archivePath = archivePath else {
-                        throw DownloaderError.downloadFailed("下载未完成")
+                        throw DownloaderError.downloadFailed(L10n.text("下载未完成"))
                     }
 
                     if let expectedSHA256 = asset.expectedSHA256 {
@@ -97,12 +98,13 @@ extension WineVersionDownloader {
 
                     // 3. 解压
                     continuation.yield(.extracting(progress: 0))
-                    let versionPath = try await self.extractArchive(
+                    let versionPath = try await self.extractVerifiedAssetContents(
                         archive: URL(fileURLWithPath: archivePath, isDirectory: false),
                         staging: staging,
-                        wineTag: asset.tagName,
-                        taskID: sessionID.uuidString,
-                        onExtractionProgress: { fraction in
+                        asset: asset,
+                        sessionID: sessionID,
+                        retainedDiskImage: retainedDiskImage,
+                        onProgress: { fraction in
                             continuation.yield(.extracting(progress: fraction))
                         }
                     )
@@ -119,7 +121,7 @@ extension WineVersionDownloader {
                         try await self.cleanup(staging: staging)
                         continuation.yield(.cancelled)
                     } catch {
-                        continuation.yield(.recoveryRequired("取消后的临时目录清理失败: \(error.localizedDescription)"))
+                        continuation.yield(.recoveryRequired(L10n.text("取消后的临时目录清理失败: %@", String(describing: error.localizedDescription))))
                     }
                     lifecycle.markFinished(); continuation.finish()
                 } catch {
@@ -130,7 +132,7 @@ extension WineVersionDownloader {
                             try await self.cleanup(staging: staging)
                             continuation.yield(.cancelled)
                         } catch {
-                            continuation.yield(.recoveryRequired("取消后的临时目录清理失败: \(error.localizedDescription)"))
+                            continuation.yield(.recoveryRequired(L10n.text("取消后的临时目录清理失败: %@", String(describing: error.localizedDescription))))
                         }
                     } else {
                         do {
@@ -142,7 +144,7 @@ extension WineVersionDownloader {
                                 continuation.yield(.failed(operationError))
                             }
                         } catch {
-                            continuation.yield(.recoveryRequired("\(operationError); 临时目录清理失败: \(error.localizedDescription)"))
+                            continuation.yield(.recoveryRequired(L10n.text("%@; 临时目录清理失败: %@", String(describing: operationError), String(describing: error.localizedDescription))))
                         }
                     }
                     lifecycle.markFinished(); continuation.finish()
@@ -170,7 +172,7 @@ extension WineVersionDownloader {
         }
         let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
         guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
-            throw DownloaderError.integrityCheckFailed("Wine 归档 SHA-256 不匹配")
+            throw DownloaderError.integrityCheckFailed(L10n.text("Wine 归档 SHA-256 不匹配"))
         }
     }
 

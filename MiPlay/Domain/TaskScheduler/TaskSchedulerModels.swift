@@ -16,6 +16,7 @@ public enum ScheduledTaskType: String, Codable, Sendable, CaseIterable {
     case solutionApply = "SolutionApply"
     case solutionRevert = "SolutionRevert"
     case versionCheck = "VersionCheck"
+    case gameRepair = "GameRepair"
     case integrityVerification = "IntegrityVerification"
     /// Legacy task name retained only for decoding old task history.
     @available(*, deprecated, message: "Use WineRuntimeSetup")
@@ -33,6 +34,7 @@ public enum ScheduledTaskType: String, Codable, Sendable, CaseIterable {
         .solutionApply,
         .solutionRevert,
         .versionCheck,
+        .gameRepair,
         .integrityVerification,
         .wineRuntimeSetup,
         .backgroundMediaLoad,
@@ -40,7 +42,12 @@ public enum ScheduledTaskType: String, Codable, Sendable, CaseIterable {
     ]
 
     nonisolated var isBackground: Bool {
-        self == .gamePredownload || self == .versionCheck || self == .integrityVerification || self == .backgroundMediaLoad || self == .wineCatalogQuery
+        switch self {
+        case .gameRepair, .gameInstall, .gameUpdate, .gamePredownload, .versionCheck, .integrityVerification, .backgroundMediaLoad, .wineCatalogQuery:
+            return true
+        default:
+            return false
+        }
     }
 
     nonisolated var isCancellable: Bool { self != .solutionRevert }
@@ -48,7 +55,7 @@ public enum ScheduledTaskType: String, Codable, Sendable, CaseIterable {
     nonisolated var priority: ScheduledPriority {
         switch self {
         case .gameLaunch: return .userBlocking
-        case .gameInstall, .gameUpdate, .gamePredownload, .solutionApply, .solutionRevert, .wineVersionDownload, .wineRuntimeSetup, .logExport: return .userInitiated
+        case .gameRepair, .gameInstall, .gameUpdate, .gamePredownload, .solutionApply, .solutionRevert, .wineVersionDownload, .wineRuntimeSetup, .logExport: return .userInitiated
         case .versionCheck, .integrityVerification, .backgroundMediaLoad, .wineCatalogQuery: return .background
         }
     }
@@ -87,6 +94,7 @@ public struct ScheduledTask: Codable, Sendable, Identifiable, Equatable {
     /// Once the installer enters this phase, it must finish committing or
     /// roll back. Cancellation is no longer an actionable user request.
     nonisolated public static let sophonCommitPhaseDescription = "正在安装游戏文件（此阶段无法取消）"
+    nonisolated public static let sophonWaitingForGameExitPhaseDescription = "更新已下载，等待游戏退出后安装"
     public let id: ScheduledTaskID
     public let intentID: UUID
     public let type: ScheduledTaskType
@@ -110,7 +118,7 @@ public struct ScheduledTask: Codable, Sendable, Identifiable, Equatable {
         }
         switch type {
         case .solutionRevert: return .notCancellable
-        case .gameLaunch, .gameInstall, .gameUpdate, .gamePredownload, .solutionApply, .wineVersionDownload, .wineRuntimeSetup: return .cleanupAfterSideEffect
+        case .gameLaunch, .gameRepair, .gameInstall, .gameUpdate, .gamePredownload, .solutionApply, .wineVersionDownload, .wineRuntimeSetup: return .cleanupAfterSideEffect
         case .versionCheck, .integrityVerification, .backgroundMediaLoad, .wineCatalogQuery, .logExport: return .beforeSideEffect
         }
     }
@@ -147,11 +155,13 @@ public struct TaskDownloadProgress: Sendable, Equatable {
     public let bytesReceived: Int64
     public let totalBytes: Int64
     public let speed: Double
+    public let isTransferring: Bool
 
-    nonisolated public init(bytesReceived: Int64, totalBytes: Int64, speed: Double) {
+    nonisolated public init(bytesReceived: Int64, totalBytes: Int64, speed: Double, isTransferring: Bool = false) {
         self.bytesReceived = bytesReceived
         self.totalBytes = totalBytes
         self.speed = speed
+        self.isTransferring = isTransferring
     }
 }
 

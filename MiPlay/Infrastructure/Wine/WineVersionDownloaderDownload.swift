@@ -117,7 +117,8 @@ extension WineVersionDownloader {
                             messageCode: "wine.asset.disk_space_insufficient",
                             fields: ["reasonCode": "diskSpaceInsufficient"]
                         ))
-                        continuation.yield(.failed("磁盘空间不足，需要至少 \(ByteCountFormatter.string(fromByteCount: Int64(neededSpace), countStyle: .file))"))
+                        let requiredSpace = ByteCountFormatter.string(fromByteCount: Int64(neededSpace), countStyle: .file)
+                        continuation.yield(.failed(L10n.text("磁盘空间不足，需要至少 %@", requiredSpace)))
                         lifecycle.markFinished(); continuation.finish()
                         return
                     }
@@ -135,7 +136,7 @@ extension WineVersionDownloader {
                         messageCode: "wine.asset.disk_space_check_failed",
                         fields: ["reasonCode": "diskSpaceCheckFailed"]
                     ))
-                    continuation.yield(.failed("磁盘空间检查失败: \(error.localizedDescription)"))
+                    continuation.yield(.failed(L10n.text("磁盘空间检查失败: %@", String(describing: error.localizedDescription))))
                     lifecycle.markFinished(); continuation.finish()
                     return
                 }
@@ -165,7 +166,7 @@ extension WineVersionDownloader {
                             continuation.yield(.cancelled)
                         } catch {
                             cleanupVerified = false
-                            continuation.yield(.recoveryRequired("取消后的临时归档清理失败: \(error.localizedDescription)"))
+                            continuation.yield(.recoveryRequired(L10n.text("取消后的临时归档清理失败: %@", String(describing: error.localizedDescription))))
                         }
                         await self.logWriter.record(.init(
                             level: .warning,
@@ -208,7 +209,7 @@ extension WineVersionDownloader {
                         continuation.yield(.cancelled)
                     } catch {
                         cleanupVerified = false
-                        continuation.yield(.recoveryRequired("取消后的临时归档清理失败: \(error.localizedDescription)"))
+                        continuation.yield(.recoveryRequired(L10n.text("取消后的临时归档清理失败: %@", String(describing: error.localizedDescription))))
                     }
                     await self.logWriter.record(.init(
                         level: .warning,
@@ -267,7 +268,7 @@ extension WineVersionDownloader {
                         errorCategory: "networkUnavailable",
                         messageCode: "wine.asset.http_response_missing"
                     ))
-                    continuation.yield(.failed("下载未收到最终 HTTP 响应"))
+                    continuation.yield(.failed(L10n.text("下载未收到最终 HTTP 响应")))
                     lifecycle.markFinished(); continuation.finish()
                     return
                 }
@@ -288,7 +289,7 @@ extension WineVersionDownloader {
                             messageCode: "wine.asset.redirect_cleanup_failed",
                             fields: ["cleanupVerified": "false"]
                         ))
-                        continuation.yield(.recoveryRequired("重定向来源不受信任，且临时归档清理失败: \(error.localizedDescription)"))
+                        continuation.yield(.recoveryRequired(L10n.text("重定向来源不受信任，且临时归档清理失败: %@", String(describing: error.localizedDescription))))
                         lifecycle.markFinished(); continuation.finish()
                         return
                     }
@@ -304,7 +305,7 @@ extension WineVersionDownloader {
                         errorCategory: "assetForbidden",
                         messageCode: "wine.asset.redirect_rejected"
                     ))
-                    continuation.yield(.failed("Wine asset 重定向到未批准来源: \(finalResponseURL.absoluteString)"))
+                    continuation.yield(.failed(L10n.text("Wine asset 重定向到未批准来源: %@", String(describing: finalResponseURL.absoluteString))))
                     lifecycle.markFinished(); continuation.finish()
                     return
                 }
@@ -322,7 +323,7 @@ extension WineVersionDownloader {
                         errorCategory: "networkUnavailable",
                         messageCode: "wine.asset.incomplete"
                     ))
-                    continuation.yield(.failed("下载未完成"))
+                    continuation.yield(.failed(L10n.text("下载未完成")))
                     lifecycle.markFinished(); continuation.finish()
                     return
                 }
@@ -362,11 +363,11 @@ extension WineVersionDownloader {
                                     messageCode: "wine.asset.verify_cleanup_failed",
                                     fields: ["cleanupVerified": "false"]
                                 ))
-                                continuation.yield(.failed("文件大小不匹配，且临时归档清理失败: \(error.localizedDescription)"))
+                                continuation.yield(.failed(L10n.text("文件大小不匹配，且临时归档清理失败: %@", String(describing: error.localizedDescription))))
                                 lifecycle.markFinished(); continuation.finish()
                                 return
                             }
-                            continuation.yield(.failed("文件大小不匹配: 预期 \(expectedSize), 实际 \(actualSize)"))
+                            continuation.yield(.failed(L10n.text("文件大小不匹配: 预期 %@, 实际 %@", String(describing: expectedSize), String(describing: actualSize))))
                             await self.logWriter.record(.init(
                                 level: .error,
                                 module: "WineVersionDownloader",
@@ -399,11 +400,11 @@ extension WineVersionDownloader {
                                 messageCode: "wine.asset.verify_cleanup_failed",
                                 fields: ["cleanupVerified": "false"]
                             ))
-                            continuation.yield(.failed("完整性校验失败，且临时归档清理失败: \(error.localizedDescription)"))
+                            continuation.yield(.failed(L10n.text("完整性校验失败，且临时归档清理失败: %@", String(describing: error.localizedDescription))))
                             lifecycle.markFinished(); continuation.finish()
                             return
                         }
-                        continuation.yield(.failed("完整性校验失败: \(error.localizedDescription)"))
+                        continuation.yield(.failed(L10n.text("完整性校验失败: %@", String(describing: error.localizedDescription))))
                         await self.logWriter.record(.init(
                             level: .error,
                             module: "WineVersionDownloader",
@@ -445,7 +446,7 @@ extension WineVersionDownloader {
                         continuation.yield(.cancelled)
                     } catch {
                         cleanupVerified = false
-                        continuation.yield(.recoveryRequired("取消后的临时归档清理失败: \(error.localizedDescription)"))
+                        continuation.yield(.recoveryRequired(L10n.text("取消后的临时归档清理失败: %@", String(describing: error.localizedDescription))))
                     }
                     await self.logWriter.record(.init(
                         level: .warning,

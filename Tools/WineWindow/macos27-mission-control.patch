@@ -1,0 +1,241 @@
+From 9869bf8e4da40d863ab4a2acf9c53f8ecda78195 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Wed, 23 Sep 2026 23:01:09 +0800
+Subject: [PATCH] winemac: Hide the Dock and menu bar instead of raising
+ fullscreen windows.
+
+On macOS 27 Mission Control breaks while a Wine window covers the screen.
+Wine lifts an active screen-covering window to NSStatusWindowLevel + 1 so
+that it sits above the menu bar and the Dock; the native WoW client covers
+the whole screen at level 0 instead, and Mission Control works with it.
+
+Leave a screen-covering window at its normal or floating level, skip the
+Dock floor for floating ones, and hide the Dock and menu bar through
+presentation options while the application is active and a visible window
+covers the screen with the menu bar. macOS restores both for other
+applications. Display capture keeps its shielding level. With separate
+Spaces, each display can show a menu bar, so use the fullscreen window's
+display. With shared Spaces, keep checking only the primary display.
+
+Native fullscreen Spaces are not used: AppKit keeps such a window below
+the camera housing of a notched display, and a mode switch that recreates
+the game window would leave and enter the Space every time.
+
+AppKit silently ignores -miniaturize: while the Dock is hidden through
+the presentation options. A fullscreen game that minimizes itself on
+focus loss, as Source does, would be minimized for Windows but stay on
+the screen with no Dock icon to restore it from, and never render again.
+Show the Dock and menu bar before every minimize Windows asks for; the
+next level pass hides them again while a window still covers the screen.
+---
+ dlls/winemac.drv/cocoa_app.h    |  2 ++
+ dlls/winemac.drv/cocoa_app.m    | 54 ++++++++++++++++++++++++++++++++++++++++-
+ dlls/winemac.drv/cocoa_window.h |  1 +
+ dlls/winemac.drv/cocoa_window.m | 50 ++++++++++++++++++++++----------------
+ 4 files changed, 85 insertions(+), 22 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index f9acd289460..6e6466b774b 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -137,6 +137,8 @@ enum {
+ 
+     - (WineWindow*) frontWineWindow;
+     - (void) adjustWindowLevels;
++    - (void) prepareToMiniaturize;
++    - (void) updateFullscreenPresentation;
+     - (void) updateFullscreenWindows;
+ 
+     - (BOOL) handleEvent:(NSEvent*)anEvent;
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 227d68b95a0..e0df45971f1 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -732,7 +732,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
+             NSInteger origLevel = [window level];
+             NSInteger newLevel = [window minimumLevelForActive:active];
+ 
+-            if (window.floating)
++            /* The Dock is hidden while a window covers the screen. */
++            if (window.floating && !window.fullscreen)
+             {
+                 if (minFloatingLevel <= maxNonfloatingLevel)
+                     minFloatingLevel = maxNonfloatingLevel + 1;
+@@ -807,6 +808,52 @@ static NSString* WineLocalizedString(unsigned int stringID)
+                     [window setLevel:newLevel];
+             }
+         }
++
++        [self updateFullscreenPresentation:active];
++    }
++
++    /* Hide the Dock and menu bar while the active application has a visible
++       fullscreen window on a screen with a menu bar. */
++    - (void) updateFullscreenPresentation:(BOOL)active
++    {
++        NSApplicationPresentationOptions current = [NSApp presentationOptions];
++        NSApplicationPresentationOptions options = NSApplicationPresentationDefault;
++        WineWindow* window;
++
++        /* AppKit owns the options of a window in native fullscreen. */
++        if (current & NSApplicationPresentationFullScreen) return;
++
++        if (active && ![NSApp isHidden] && ![self areDisplaysCaptured])
++        {
++            for (window in [NSApp windows])
++            {
++                if ([window isKindOfClass:[WineWindow class]] && [window isVisible] &&
++                    ![window isMiniaturized] && [window isOnActiveSpace] && [window coversMenuBarScreen])
++                {
++                    options = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
++                    break;
++                }
++            }
++        }
++
++        if (options != current)
++            [NSApp setPresentationOptions:options];
++    }
++
++    - (void) updateFullscreenPresentation
++    {
++        [self updateFullscreenPresentation:[NSApp isActive]];
++    }
++
++    /* AppKit silently ignores -miniaturize: while the Dock is hidden through
++       the presentation options, which would leave a window Windows considers
++       minimized on the screen with nothing to restore it from.  Show the Dock
++       and menu bar first; the next level pass hides them again if a window
++       still covers the screen. */
++    - (void) prepareToMiniaturize
++    {
++        if ([NSApp presentationOptions] == (NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar))
++            [NSApp setPresentationOptions:NSApplicationPresentationDefault];
+     }
+ 
+     - (void) adjustWindowLevels
+@@ -2501,6 +2548,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
+         [self releaseMouseCapture];
+     }
+ 
++    - (void) applicationDidHide:(NSNotification*)aNotification
++    {
++        [self updateFullscreenPresentation:NO];
++    }
++
+     - (void) applicationDidUnhide:(NSNotification*)aNotification
+     {
+         [self adjustWindowLevels];
+diff --git a/dlls/winemac.drv/cocoa_window.h b/dlls/winemac.drv/cocoa_window.h
+index 23ecd6dae2c..9d35be88a09 100644
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -102,6 +102,7 @@
+ 
+     - (NSInteger) minimumLevelForActive:(BOOL)active;
+     - (void) updateFullscreen;
++    - (BOOL) coversMenuBarScreen;
+ 
+     - (void) postKeyEvent:(NSEvent *)theEvent;
+     - (void) postBroughtForwardEvent;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 0c25db2072d..8a7cc425cdd 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1251,22 +1251,15 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+         else
+             level = NSNormalWindowLevel;
+ 
+-        if (active)
++        /* A window covering a screen keeps its level: raised above the menu
++           bar, it breaks Mission Control on macOS 27.  The controller hides
++           the Dock and menu bar instead, as native games do. */
++        if (active && (fullscreen || [self screen]) &&
++            [[WineApplicationController sharedController] areDisplaysCaptured])
+         {
+-            BOOL captured;
+-
+-            captured = (fullscreen || [self screen]) && [[WineApplicationController sharedController] areDisplaysCaptured];
+-
+-            if (captured || fullscreen)
+-            {
+-                if (captured)
+-                    level = CGShieldingWindowLevel() + 1; /* Need +1 or we don't get mouse moves */
+-                else
+-                    level = NSStatusWindowLevel + 1;
+-
+-                if (self.floating)
+-                    level++;
+-            }
++            level = CGShieldingWindowLevel() + 1; /* Need +1 or we don't get mouse moves */
++            if (self.floating)
++                level++;
+         }
+ 
+         return level;
+@@ -1353,14 +1346,12 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+                          */
+                         if (stage_manager_enabled())
+                         {
+-                            [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
+-                            [super miniaturize:nil];
++                            [self miniaturizeForWin32];
+                         }
+                     }
+                     else
+                     {
+-                        [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
+-                        [super miniaturize:nil];
++                        [self miniaturizeForWin32];
+                         discard |= event_mask_for_type(WINDOW_BROUGHT_FORWARD) |
+                                    event_mask_for_type(WINDOW_GOT_FOCUS) |
+                                    event_mask_for_type(WINDOW_LOST_FOCUS);
+@@ -1834,8 +1825,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+ 
+             if (pendingMinimize)
+             {
+-                [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
+-                [super miniaturize:nil];
++                [self miniaturizeForWin32];
+                 pendingMinimize = FALSE;
+             }
+ 
+@@ -1910,6 +1900,14 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+                                forWindow:self];
+     }
+ 
++    - (BOOL) coversMenuBarScreen
++    {
++        NSScreen* screen = [NSScreen screensHaveSeparateSpaces] ? [self screen] : [[NSScreen screens] firstObject];
++        NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
++
++        return screen && fullscreen && screen_covered_by_rect(contentRect, @[screen]);
++    }
++
+     - (void) updateFullscreen
+     {
+         NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
+@@ -2703,6 +2701,14 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+         [self sendEditMenuCommand:EDIT_COMMAND_UNDO];
+     }
+ 
++    /* Carry out a minimize that Windows asked for. */
++    - (void) miniaturizeForWin32
++    {
++        [[WineApplicationController sharedController] prepareToMiniaturize];
++        [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
++        [super miniaturize:nil];
++    }
++
+     - (void) miniaturize:(id)sender
+     {
+         /* When Stage Manager is enabled, miniaturize: just moves the app/window to
+@@ -3051,6 +3057,8 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+     - (void) windowDidChangeScreen:(NSNotification*)notification
+     {
+         [self checkWineDisplayLink];
++        if (fullscreen)
++            [[WineApplicationController sharedController] updateFullscreenPresentation];
+     }
+ 
+     - (void)windowDidDeminiaturize:(NSNotification *)notification

@@ -31,27 +31,27 @@ extension GameRegistry {
     /// Commits a user-selected URL only after bookmark creation and scoped validation.
     @discardableResult
     public func locateGame(type gameType: GameType, selectedURL: URL, installedVersion: String? = nil) async throws -> Game {
-        let gameID = gameType.rawValue
         guard let index = games.firstIndex(where: { $0.type == gameType }) else {
-            throw RegistrationError.gameNotFound(gameID)
+            throw RegistrationError.gameNotFound(gameType.rawValue)
         }
         let initialGame = games[index]
+        let gameID = initialGame.id
         guard ![GameBusinessState.running, .launching, .gameUpdating].contains(initialGame.state) else {
-            throw RegistrationError.recoveryRequired("请先结束运行中的游戏或完成更新。更新中断后，可在主窗口点击「继续更新」，并按提示选择原游戏目录。")
+            throw RegistrationError.recoveryRequired(L10n.text("请先结束运行中的游戏或完成更新。更新中断后，可在主窗口点击「继续更新」，并按提示选择原游戏目录。"))
         }
 
         var isDirectory: ObjCBool = false
         let isExisting = FileManager.default.fileExists(atPath: selectedURL.path, isDirectory: &isDirectory)
         guard isExisting else { throw RegistrationError.invalidPath(selectedURL.path) }
         guard isDirectory.boolValue else {
-            throw RegistrationError.invalidPath("请直接选择 \(gameType.displayName) 的游戏安装目录")
+            throw RegistrationError.invalidPath(L10n.text("请直接选择 %@ 的游戏安装目录", String(describing: gameType.displayName)))
         }
 
         // NSOpenPanel grants a temporary security scope for the selected URL.
         // Start it before creating the temporary bookmark; otherwise
         // URL.bookmarkData can fail for a sandboxed nested directory.
         guard selectedURL.startAccessingSecurityScopedResource() else {
-            throw RegistrationError.permissionRequired("无法取得所选游戏目录的安全访问权限")
+            throw RegistrationError.permissionRequired(L10n.text("无法取得所选游戏目录的安全访问权限"))
         }
         defer { selectedURL.stopAccessingSecurityScopedResource() }
 
@@ -93,14 +93,14 @@ extension GameRegistry {
                     do {
                         if try await installer.hasRecoverableTransaction(destination: candidate, game: gameType) {
                             guard recoveringDirectory == nil else {
-                                throw RegistrationError.recoveryRequired("所选目录包含多个下载事务，请直接选择需要恢复的游戏目录")
+                                throw RegistrationError.recoveryRequired(L10n.text("所选目录包含多个下载事务，请直接选择需要恢复的游戏目录"))
                             }
                             recoveringDirectory = candidate
                         }
                     } catch let error as RegistrationError { throw error }
                     catch {
                         if selectedCandidates.contains(candidate) {
-                            throw RegistrationError.recoveryRequired("无法验证下载事务：\(error.localizedDescription)")
+                            throw RegistrationError.recoveryRequired(L10n.text("无法验证下载事务：%@", String(describing: error.localizedDescription)))
                         }
                         // A sibling may belong to a different game. It is not
                         // a candidate unless its journal validates for this one.
@@ -141,16 +141,21 @@ extension GameRegistry {
 
         guard let index = games.firstIndex(where: { $0.type == gameType }),
               games[index].state == initialGame.state, games[index].location == initialGame.location else {
-            throw RegistrationError.recoveryRequired("选择目录期间游戏状态或授权发生变化，请重试")
+            throw RegistrationError.recoveryRequired(L10n.text("选择目录期间游戏状态或授权发生变化，请重试"))
         }
         let previous = games[index]
+        guard previous.location == initialGame.location,
+              ![GameBusinessState.running, .launching, .gameUpdating].contains(previous.state) else {
+            throw RegistrationError.recoveryRequired(L10n.text("请先结束运行中的游戏或完成更新。更新中断后，可在主窗口点击「继续更新」，并按提示选择原游戏目录。"))
+        }
         var updated = previous
         updated.location = validation.1
         updated.state = validation.2 ? .gameUpdating : .installed
         if let installedVersion { updated.version = installedVersion }
+        updated.clearLaunchFailure()
         games[index] = updated
         do {
-            try await persistLibrary()
+            try await persistLibrary(resolvingBookmarkRecoveryFor: gameID)
         } catch {
             games[index] = previous
             throw error
@@ -184,10 +189,10 @@ extension GameRegistry {
     public func reauthorizePendingGame(id: String, selectedURL: URL) async throws {
         guard let game = games.first(where: { $0.id == id }), game.state == .gameUpdating,
               let previousPath = game.location?.lastKnownPath else {
-            throw RegistrationError.recoveryRequired("此游戏没有需要重新授权的中断更新")
+            throw RegistrationError.recoveryRequired(L10n.text("此游戏没有需要重新授权的中断更新"))
         }
         guard selectedURL.startAccessingSecurityScopedResource() else {
-            throw RegistrationError.permissionRequired("无法取得所选游戏目录的安全访问权限")
+            throw RegistrationError.permissionRequired(L10n.text("无法取得所选游戏目录的安全访问权限"))
         }
         defer { selectedURL.stopAccessingSecurityScopedResource() }
         let selected = selectedURL.standardizedFileURL.resolvingSymlinksInPath()
@@ -195,31 +200,46 @@ extension GameRegistry {
         var isDirectory: ObjCBool = false
         guard selected.path == previous.path,
               FileManager.default.fileExists(atPath: selected.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw RegistrationError.invalidPath("请选择此前中断更新的同一个游戏目录")
+            throw RegistrationError.invalidPath(L10n.text("请选择此前中断更新的同一个游戏目录"))
         }
         let location = try fileSystemRepository.makeGameLocation(gameID: id, for: selectedURL, scope: .readWrite)
         let access = try fileSystemRepository.acquireSecurityScopedAccess(location)
         defer { access.stop() }
-        try await updateResolvedLocation(id: id, location: access.resolvedLocation)
+        guard access.resolvedLocation.scope == .readWrite,
+              access.resolvedLocation.resolutionState == .resolvable else {
+            throw RegistrationError.permissionRequired(L10n.text("游戏目录没有写入授权"))
+        }
+        guard access.url.standardizedFileURL.resolvingSymlinksInPath().path == previous.path else {
+            throw RegistrationError.invalidPath(L10n.text("请选择此前中断更新的同一个游戏目录"))
+        }
+        try await updateResolvedLocation(id: id, location: access.resolvedLocation, resolvingBookmarkRecovery: true)
     }
 
     /// Persists the bookmark and path returned by a scoped resolution. This is
     /// required after a stale bookmark is refreshed; the original bookmark is
     /// never silently retained as the long-term authorization fact.
     public func updateResolvedLocation(id: String, location: GameLocation) async throws {
+        try await updateResolvedLocation(id: id, location: location, resolvingBookmarkRecovery: false)
+    }
+
+    private func updateResolvedLocation(id: String, location: GameLocation, resolvingBookmarkRecovery: Bool) async throws {
         guard let index = games.firstIndex(where: { $0.id == id }) else {
             throw RegistrationError.gameNotFound(id)
         }
         guard location.gameID == id, location.bookmarkData != nil else {
-            throw RegistrationError.permissionRequired("解析后的授权凭据无效")
+            throw RegistrationError.permissionRequired(L10n.text("解析后的授权凭据无效"))
         }
         let previous = games[index]
         games[index].location = location
+        if previous.installPath != location.lastKnownPath ||
+            (previous.lastLaunchRecoveryKind == .directoryAuthorization && location.scope == .readWrite) {
+            games[index].clearLaunchFailure()
+        }
         do {
-            try await persistLibrary()
+            try await persistLibrary(resolvingBookmarkRecoveryFor: resolvingBookmarkRecovery ? id : nil)
         } catch {
             games[index] = previous
-            let detail = "stale bookmark 刷新写回失败: \(error.localizedDescription)"
+            let detail = L10n.text("stale bookmark 刷新写回失败: %@", String(describing: error.localizedDescription))
             await logWriter.record(.init(
                 level: .error,
                 module: "GameRegistry",
@@ -265,7 +285,9 @@ extension GameRegistry {
         processID: UUID,
         statusCode: Int32,
         terminatedBySignal: Bool,
-        output: String = ""
+        output: String = "",
+        reportFailure: Bool = true,
+        startingFrom original: Game? = nil
     ) async throws {
         guard let index = games.firstIndex(where: { $0.id == gameID }) else {
             throw RegistrationError.gameNotFound(gameID)
@@ -274,31 +296,30 @@ extension GameRegistry {
         // A version check may complete while the game is running. Do not
         // discard that fact, but only promote fresh evidence that still
         // matches the authorized on-disk config at the time of exit.
-        let target: GameBusinessState
-        if old.state == .updateAvailable || (old.state == .running && hasFreshUpdateEvidenceAtExit(for: old)) {
-            target = .updateAvailable
-        } else {
-            target = .installed
-        }
+        let target = stateAfterProcessExit(old, startingFrom: original)
         if old.state != target {
             games[index].state = try stateMachine.transition(from: old.state, to: target)
         }
-        if statusCode != 0 || terminatedBySignal {
-            games[index].lastLaunchFailure = GameExitDiagnostic.summary(
-                statusCode: statusCode,
-                terminatedBySignal: terminatedBySignal,
-                output: output
-            )
-        } else {
-            games[index].lastLaunchFailure = nil
-        }
+        let failure = reportFailure ? GameExitDiagnostic.failureAfterRunning(
+            statusCode: statusCode, terminatedBySignal: terminatedBySignal, output: output
+        ) : nil
+        games[index].lastLaunchFailure = failure
+        games[index].lastLaunchRecoveryKind = failure == nil ? nil : .process
         do {
             try await persistLibrary()
         } catch {
             games[index] = old
             throw RegistrationError.persistenceFailed(error.localizedDescription)
         }
-        emit(games[index])
+        emit(games[index], processExitFailure: failure)
+    }
+
+    private func stateAfterProcessExit(_ game: Game, startingFrom original: Game?) -> GameBusinessState {
+        if game.state == .updateAvailable || Self.keepsKnownUpdate(game, startingFrom: original)
+            || (game.state == .running && hasFreshUpdateEvidenceAtExit(for: game)) {
+            return .updateAvailable
+        }
+        return .installed
     }
 
     /// Fail closed: old, conflicting, relocated or unreadable evidence never
@@ -376,15 +397,19 @@ extension GameRegistry {
         statusCode: Int32,
         terminatedBySignal: Bool,
         detail: String,
-        environmentScope: String? = nil
+        environmentScope: String? = nil,
+        startingFrom original: Game? = nil,
+        failureDetail: String? = nil
     ) async throws -> RecoveryRecord {
-        let target = GameBusinessState.installed
+        let target = games.first(where: { $0.id == gameID }).map { stateAfterProcessExit($0, startingFrom: original) } ?? .installed
         var payload = [
             "processID": processID.uuidString,
             "statusCode": String(statusCode),
             "terminatedBySignal": String(terminatedBySignal)
         ]
         payload["wineEnvironmentScope"] = environmentScope
+        payload["launchFailure"] = failureDetail
+        if failureDetail != nil { payload["launchRecoveryKind"] = LaunchRecoveryKind.process.rawValue }
         let record = RecoveryRecord(
             kind: "processExit",
             gameID: gameID,
@@ -424,7 +449,7 @@ extension GameRegistry {
                 )
             }
             throw RegistrationError.recoveryRequired(
-                "进程退出恢复事实无法持久化 (\(record.id)): \(error.localizedDescription)"
+                L10n.text("进程退出恢复事实无法持久化 (%@): %@", String(describing: record.id), String(describing: error.localizedDescription))
             )
         }
         return record
@@ -437,16 +462,29 @@ extension GameRegistry {
         gameID: String,
         operationID: UUID,
         detail: String,
-        environmentScope: String = "perGame"
+        environmentScope: String = "perGame",
+        startingFrom original: Game? = nil,
+        gameProcessStarted: Bool = false,
+        failureDetail: String? = nil,
+        recoveryKind: LaunchRecoveryKind? = nil
     ) async throws -> RecoveryRecord {
+        let current = games.first(where: { $0.id == gameID })
+        let target = if let original, let current, current.state == .launching {
+            Self.abortedLaunchTarget(current: current, original: original)
+        } else {
+            current?.state ?? .installed
+        }
+        var payload = ["operationID": operationID.uuidString,
+                       "gameProcessStarted": String(gameProcessStarted),
+                       "wineEnvironmentScope": environmentScope]
+        payload["launchFailure"] = failureDetail
+        payload["launchRecoveryKind"] = recoveryKind?.rawValue
         let record = RecoveryRecord(
             id: "launch-preparation-\(operationID.uuidString)",
             kind: "restartReconciliation", gameID: gameID,
-            target: GameBusinessState.installed.rawValue,
+            target: target.rawValue,
             phase: "preparationCleanup", detail: detail,
-            payload: ["operationID": operationID.uuidString,
-                      "gameProcessStarted": "false",
-                      "wineEnvironmentScope": environmentScope]
+            payload: payload
         )
         do {
             if let existing = try await persistenceStore.readAppData().recoveryRecords.first(where: {
@@ -463,7 +501,7 @@ extension GameRegistry {
             catch {
                 await logWriter.error("启动准备恢复保护无法持久化: \(error.localizedDescription)", module: "GameRegistry")
             }
-            throw RegistrationError.recoveryRequired("启动准备恢复事实无法持久化 (\(record.id)): \(error.localizedDescription)")
+            throw RegistrationError.recoveryRequired(L10n.text("启动准备恢复事实无法持久化 (%@): %@", String(describing: record.id), String(describing: error.localizedDescription)))
         }
         return record
     }
@@ -488,12 +526,12 @@ extension GameRegistry {
             }) {
                 record = guardRecord
             } else {
-                throw RegistrationError.recoveryRequired("退出恢复事实不存在或已处理")
+                throw RegistrationError.recoveryRequired(L10n.text("退出恢复事实不存在或已处理"))
             }
         }
 
         guard record.kind == "processExit" || record.kind == "restartReconciliation" else {
-            throw RegistrationError.recoveryRequired("恢复事实类型不支持退出状态重试")
+            throw RegistrationError.recoveryRequired(L10n.text("恢复事实类型不支持退出状态重试"))
         }
         try await commitProcessExitRecovery(record)
     }
@@ -511,7 +549,7 @@ extension GameRegistry {
                 kind: "persistenceRecovery",
                 gameID: gameID,
                 phase: "readRecovery",
-                detail: "无法读取恢复保护事实: \(error.localizedDescription)"
+                detail: L10n.text("无法读取恢复保护事实: %@", String(describing: error.localizedDescription))
             )
             return [diagnostic]
         }
@@ -582,7 +620,7 @@ extension GameRegistry {
                 gameID: games[index].id,
                 target: GameBusinessState.launchFailed.rawValue,
                 phase: "restartReconciliation",
-                detail: "应用重启后无法验证旧游戏进程，已保守标记为启动失败",
+                detail: L10n.text("应用重启后无法验证旧游戏进程，已保守标记为启动失败"),
                 payload: payload
             )
             recoveries.append(record)
@@ -625,13 +663,22 @@ extension GameRegistry {
               let targetRaw = record.target,
               let recordedTarget = GameBusinessState(rawValue: targetRaw),
               let gameIndex = games.firstIndex(where: { $0.id == gameID }) else {
-            throw RegistrationError.recoveryRequired("退出恢复事实缺少有效游戏目标")
+            throw RegistrationError.recoveryRequired(L10n.text("退出恢复事实缺少有效游戏目标"))
         }
         // 已确认的退出事实统一恢复到可启动状态，兼容旧版本保存的异常退出记录。
-        let target: GameBusinessState = record.kind == "processExit" ? .installed : recordedTarget
+        let target: GameBusinessState = record.kind == "processExit" && recordedTarget != .updateAvailable ? .installed : recordedTarget
         let old = games[gameIndex]
         if old.state != target {
             games[gameIndex].state = try stateMachine.transition(from: old.state, to: target)
+        }
+        if record.kind == "processExit",
+           let statusCode = record.payload["statusCode"].flatMap(Int32.init),
+           let terminatedBySignal = record.payload["terminatedBySignal"].flatMap(Bool.init),
+           GameExitDiagnostic.runningExit(statusCode: statusCode, terminatedBySignal: terminatedBySignal) != .failed {
+            games[gameIndex].clearLaunchFailure()
+        } else if let failureDetail = record.payload["launchFailure"] {
+            games[gameIndex].lastLaunchFailure = failureDetail
+            games[gameIndex].lastLaunchRecoveryKind = record.payload["launchRecoveryKind"].flatMap(LaunchRecoveryKind.init(rawValue:))
         }
         let gamesSnapshot = games
         do {
@@ -647,23 +694,23 @@ extension GameRegistry {
             }
         } catch {
             games[gameIndex] = old
-            throw RegistrationError.recoveryRequired("退出状态重试写入失败: \(error.localizedDescription)")
+            throw RegistrationError.recoveryRequired(L10n.text("退出状态重试写入失败: %@", String(describing: error.localizedDescription)))
         }
 
         do {
             let verified = try await persistenceStore.readAppData()
             guard verified.games.first(where: { $0.id == gameID })?.state == target else {
-                throw RegistrationError.recoveryRequired("退出状态重试后重读状态不一致")
+                throw RegistrationError.recoveryRequired(L10n.text("退出状态重试后重读状态不一致"))
             }
             if let recordIndex = verified.recoveryRecords.firstIndex(where: { $0.id == record.id }),
                verified.recoveryRecords[recordIndex].resolvedAt == nil {
-                throw RegistrationError.recoveryRequired("退出恢复记录重试后仍未解决")
+                throw RegistrationError.recoveryRequired(L10n.text("退出恢复记录重试后仍未解决"))
             }
             try await persistenceStore.clearRecoveryGuard(id: record.id)
         } catch let error as RegistrationError {
             throw error
         } catch {
-            throw RegistrationError.recoveryRequired("退出恢复保护清除失败: \(error.localizedDescription)")
+            throw RegistrationError.recoveryRequired(L10n.text("退出恢复保护清除失败: %@", String(describing: error.localizedDescription)))
         }
         inMemoryRecoveryRecords.removeValue(forKey: record.id)
         games[gameIndex] = (try await persistenceStore.readAppData()).games.first(where: { $0.id == gameID }) ?? games[gameIndex]
@@ -676,6 +723,7 @@ extension GameRegistry {
         let previous = games[index]
         games[index].location = GameLocation.migrationRequired(gameID: id, path: newPath)
         games[index].state = .notInstalled
+        games[index].clearLaunchFailure()
         do { try await persistLibrary() }
         catch { games[index] = previous; throw error }
         emit(games[index])

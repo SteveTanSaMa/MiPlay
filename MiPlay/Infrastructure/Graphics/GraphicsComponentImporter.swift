@@ -15,7 +15,7 @@ actor GraphicsComponentImporter {
     nonisolated enum Failure: Error, LocalizedError, Sendable {
         case invalid(String)
         var errorDescription: String? {
-            switch self { case .invalid(let detail): return "图形组件导入失败：\(detail)" }
+            switch self { case .invalid(let detail): return L10n.text("图形组件导入失败：%@", String(describing: detail)) }
         }
     }
 
@@ -42,7 +42,7 @@ actor GraphicsComponentImporter {
         store: GraphicsComponentStore
     ) async throws -> Result {
         try Task.checkCancellation()
-        guard source.isFileURL else { throw Failure.invalid("请选择本地文件夹或磁盘镜像") }
+        guard source.isFileURL else { throw Failure.invalid(L10n.text("请选择本地文件夹或磁盘镜像")) }
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
         let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
@@ -50,7 +50,7 @@ actor GraphicsComponentImporter {
             return Result(component: try await store.importComponent(from: source, backend: backend), cleanupWarning: nil)
         }
         guard backend == .gptk, source.pathExtension.lowercased() == "dmg", values.isRegularFile == true else {
-            throw Failure.invalid(backend == .dxmt ? "DXMT 请选择组件文件夹" : "GPTK 请选择组件文件夹或 .dmg 镜像")
+            throw Failure.invalid(backend == .dxmt ? L10n.text("DXMT 请选择组件文件夹") : L10n.text("GPTK 请选择组件文件夹或 .dmg 镜像"))
         }
 
         let workspace = temporaryDirectory.appendingPathComponent("MiPlay-GraphicsImport-\(UUID().uuidString)", isDirectory: true)
@@ -70,7 +70,7 @@ actor GraphicsComponentImporter {
                 let nested = try Self.nestedEvaluationImages(in: volume)
                 if !nested.isEmpty {
                     guard depth == 0, nested.count == 1 else {
-                        throw Failure.invalid("镜像嵌套过多或包含多个评估环境，请直接选择需要的组件目录")
+                        throw Failure.invalid(L10n.text("镜像嵌套过多或包含多个评估环境，请直接选择需要的组件目录"))
                     }
                     image = nested[0]
                     continue
@@ -78,7 +78,7 @@ actor GraphicsComponentImporter {
                 imported = try await store.importComponent(from: volume, backend: backend)
                 break
             }
-            guard let imported else { throw Failure.invalid("镜像中未找到 GPTK 组件") }
+            guard let imported else { throw Failure.invalid(L10n.text("镜像中未找到 GPTK 组件")) }
             let warning = await cleanup(mounts: ownedMounts, workspace: workspace)
             return Result(component: imported, cleanupWarning: warning)
         } catch {
@@ -101,10 +101,35 @@ actor GraphicsComponentImporter {
         let volumes = try Self.mountPaths(in: Self.propertyList(from: output))
         if volumes.contains(where: { Self.samePath($0, mount) }), isMounted(mount) { return mount }
         let returnedMounts = volumes.filter(isMounted)
-        guard returnedMounts.count == 1 else { throw Failure.invalid("无法确认镜像挂载目录") }
+        guard returnedMounts.count == 1 else { throw Failure.invalid(L10n.text("无法确认镜像挂载目录")) }
         // The returned path may belong to an already mounted volume. It is not
         // added to ownedMounts and will never be passed to hdiutil detach.
         return returnedMounts[0]
+    }
+
+    /// The archive remains mounted only while the caller copies its assets.
+    func withReadOnlyDiskImage<T: Sendable>(_ image: URL, perform: @Sendable (URL) async throws -> T) async throws -> T {
+        let workspace = temporaryDirectory.appendingPathComponent("MiPlay-Image-\(UUID().uuidString)", isDirectory: true)
+            .resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let mount = workspace.appendingPathComponent("volume", isDirectory: true)
+        let result: T
+        do {
+            let volume = try await attach(image: image, at: mount)
+            var metadata = statfs()
+            guard statfs(volume.path, &metadata) == 0, metadata.f_flags & UInt32(MNT_RDONLY) != 0 else {
+                throw Failure.invalid(L10n.text("无法确认镜像挂载目录"))
+            }
+            try Task.checkCancellation()
+            result = try await perform(volume)
+        } catch {
+            if let warning = await cleanup(mounts: [mount], workspace: workspace) {
+                throw Failure.invalid("\(error.localizedDescription)；\(warning)")
+            }
+            throw error
+        }
+        if let warning = await cleanup(mounts: [mount], workspace: workspace) { throw Failure.invalid(warning) }
+        return result
     }
 
     private func existingMount(for image: URL) async throws -> URL? {
@@ -131,10 +156,10 @@ actor GraphicsComponentImporter {
                 catch { failures.append(mount.path) }
             }
             if mounts.contains(where: isMounted) {
-                return "临时镜像尚未卸载，请稍后在访达中推出；临时目录：\(workspace.path)"
+                return L10n.text("临时镜像尚未卸载，请稍后在访达中推出；临时目录：%@", String(describing: workspace.path))
             }
             try? FileManager.default.removeItem(at: workspace)
-            return failures.isEmpty ? nil : "临时镜像已退出，但卸载命令报告异常。"
+            return failures.isEmpty ? nil : L10n.text("临时镜像已退出，但卸载命令报告异常。")
         }.value
     }
 
@@ -144,7 +169,7 @@ actor GraphicsComponentImporter {
         guard let start = output.range(of: "<?xml")?.lowerBound ?? output.range(of: "<plist")?.lowerBound,
               let end = output.range(of: "</plist>", range: start..<output.endIndex)?.upperBound,
               let plist = try PropertyListSerialization.propertyList(from: Data(output[start..<end].utf8), format: nil) as? [String: Any] else {
-            throw Failure.invalid("磁盘工具未返回有效的挂载信息")
+            throw Failure.invalid(L10n.text("磁盘工具未返回有效的挂载信息"))
         }
         return plist
     }

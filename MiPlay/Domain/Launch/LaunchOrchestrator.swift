@@ -5,7 +5,10 @@ import Foundation
 public actor LaunchOrchestrator {
     public enum LaunchError: Error, LocalizedError, Sendable {
         case validationFailed([PreLaunchValidator.ValidationError])
+        case directoryAuthorization(String)
+        case gameFiles(String)
         case wineEnvironmentError(String)
+        case graphicsComponents(String)
         case processLaunchFailed(String)
         case processTimeout(String)
         case processExited(exitCode: Int32, signal: Int32? = nil, output: String)
@@ -15,23 +18,38 @@ public actor LaunchOrchestrator {
         case recoveryRequired(String)
         case cancelled
 
+        nonisolated var recoveryKind: LaunchRecoveryKind? {
+            switch self {
+            case .validationFailed(let failures): return failures.first?.recoveryKind ?? .process
+            case .directoryAuthorization: return .directoryAuthorization
+            case .gameFiles: return .gameFiles
+            case .wineEnvironmentError: return .wineEnvironment
+            case .graphicsComponents: return .graphicsComponents
+            case .recoveryRequired: return .cleanup
+            case .processLaunchFailed, .processTimeout, .processExited, .gameAlreadyRunning, .permissionDenied, .persistenceFailed:
+                return .process
+            case .cancelled: return nil
+            }
+        }
+
         public var errorDescription: String? {
             switch self {
-            case .validationFailed(let errors): return "启动校验失败: \(errors.map { $0.localizedDescription }.joined(separator: "; "))"
-            case .wineEnvironmentError(let detail): return "Wine 环境错误: \(detail)"
-            case .processLaunchFailed(let detail): return "进程启动失败: \(detail)"
-            case .processTimeout(let detail): return "进程确认超时: \(detail)"
+            case .validationFailed(let errors): return L10n.text("启动校验失败: %@", String(describing: errors.map { $0.localizedDescription }.joined(separator: "; ")))
+            case .gameFiles(let detail), .graphicsComponents(let detail): return detail
+            case .wineEnvironmentError(let detail): return L10n.text("Wine 环境错误: %@", detail)
+            case .processLaunchFailed(let detail), .permissionDenied(let detail): return L10n.text("进程启动失败: %@", detail)
+            case .processTimeout(let detail): return L10n.text("进程确认超时: %@", String(describing: detail))
             case .processExited(let code, let signal, let output):
                 return GameExitDiagnostic.summary(
                     statusCode: signal ?? code,
                     terminatedBySignal: signal != nil,
                     output: output
                 )
-            case .gameAlreadyRunning(let name): return "\(name) 已在运行"
-            case .permissionDenied(let detail): return "游戏目录权限未确认: \(detail)"
-            case .persistenceFailed(let detail): return "启动结果保存失败: \(detail)"
-            case .recoveryRequired(let detail): return "启动清理未确认: \(detail)"
-            case .cancelled: return "启动已取消，清理已确认"
+            case .gameAlreadyRunning(let name): return L10n.text("%@ 已在运行", String(describing: name))
+            case .directoryAuthorization(let detail): return L10n.text("游戏目录权限未确认: %@", detail)
+            case .persistenceFailed(let detail): return L10n.text("启动结果保存失败: %@", String(describing: detail))
+            case .recoveryRequired(let detail): return L10n.text("启动清理未确认: %@", String(describing: detail))
+            case .cancelled: return L10n.text("启动已取消，清理已确认")
             }
         }
     }
@@ -104,11 +122,22 @@ public actor LaunchOrchestrator {
         return created
     }
 
-    public func launch(game: Game) async -> LaunchResult {
+    public func launch(game: Game, configuration: GameLaunchConfiguration = .standard,
+                       verificationProgress: (@Sendable (Double?) async -> Void)? = nil) async -> LaunchResult {
         guard !legacyRecoveryInProgress else {
-            return .failure(.recoveryRequired("旧共享 Wine 环境正在恢复，请稍后再启动"))
+            return .failure(.recoveryRequired(L10n.text("旧共享 Wine 环境正在恢复，请稍后再启动")))
         }
-        return await session(for: game.id).launch(game: game)
+        let context = GameLogContext.resolve(for: game, using: fileSystemRepository)
+        return await GameLogContext.$current.withValue(context) {
+            await session(for: game.id).launch(game: game, configuration: configuration,
+                                               verificationProgress: verificationProgress)
+        }
+    }
+
+    /// Called with the per-game kernel lease held. If a previous MiPlay
+    /// process died while Wine survived, the lease alone no longer proves exit.
+    internal func confirmGameStoppedForUpdate(gameID: String) async throws {
+        try await wineRuntimeProvider.confirmGameStoppedForUpdate(gameID: gameID)
     }
 
     public func cancelLaunch(gameID: String) async {
@@ -131,19 +160,19 @@ public actor LaunchOrchestrator {
         guard let record = pending.first(where: { $0.id == recordID }),
               record.kind == "processExit" || record.kind == "restartReconciliation",
               let gameID = record.gameID else {
-            throw LaunchError.recoveryRequired("退出恢复事实不存在或尚不可读取")
+            throw LaunchError.recoveryRequired(L10n.text("退出恢复事实不存在或尚不可读取"))
         }
         let legacy = Self.isLegacySharedRecovery(record)
         if legacy {
-            guard !legacyRecoveryInProgress else { throw LaunchError.recoveryRequired("旧共享 Wine 环境正在恢复") }
+            guard !legacyRecoveryInProgress else { throw LaunchError.recoveryRequired(L10n.text("旧共享 Wine 环境正在恢复")) }
             legacyRecoveryInProgress = true
             defer { legacyRecoveryInProgress = false }
             for session in sessions.values where await session.hasActiveSession() {
-                throw LaunchError.recoveryRequired("游戏会话仍在进行，暂缓恢复旧共享 Wine 环境")
+                throw LaunchError.recoveryRequired(L10n.text("游戏会话仍在进行，暂缓恢复旧共享 Wine 环境"))
             }
             try await session(for: gameID).retryProcessExitRecovery(recordID: recordID, legacyShared: true)
         } else {
-            guard !legacyRecoveryInProgress else { throw LaunchError.recoveryRequired("旧共享 Wine 环境正在恢复") }
+            guard !legacyRecoveryInProgress else { throw LaunchError.recoveryRequired(L10n.text("旧共享 Wine 环境正在恢复")) }
             try await session(for: gameID).retryProcessExitRecovery(recordID: recordID, legacyShared: false)
         }
     }

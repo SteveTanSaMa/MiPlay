@@ -10,10 +10,7 @@ import Foundation
 // 图标来源：HoYoPlay（hyp-connect）公开接口 `getGames`，按 `biz`
 // （hk4e_cn / hkrpg_cn / nap_cn / *_global）取官方游戏图标 PNG。
 // 下载后转成 `.icns` 缓存到 `RuntimeAssets/GameIcons/<GameType>.icns`，
-// 由 `LaunchCompatibilityEnvironment.prepareAppBundle` 挂进游戏 `.app` bundle。
-//
-// 每一步都是 best-effort：网络或系统工具失败只记录日志，不影响启动；
-// 图标缺失时 bundle 保持无图标形态，下次启动自动重试（缓存命中即跳过）。
+// 下载或转换失败时可以使用可选的随包图标，游戏 App 仍可创建，后续继续补齐缓存。
 
 /// 官方游戏图标获取与转换。
 public actor GameIconProvider {
@@ -91,11 +88,11 @@ public actor GameIconProvider {
         } else {
             rootURL = await defaultAssetRootURL()
         }
-        let destinationURL = LaunchCompatibilityEnvironment.iconCacheURL(
+        let destinationURL = GameIconAssets.cacheURL(
             for: gameType,
             assetRootURL: rootURL
         )
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
+        if GameIconAssets.isUsable(destinationURL) {
             return destinationURL
         }
 
@@ -116,7 +113,7 @@ public actor GameIconProvider {
                 return nil
             }
             let data = try await networkProvider.requestData(from: iconURL)
-            guard !data.isEmpty else { throw NetworkDownloadProvider.NetworkError.serviceUnavailable("空图标响应") }
+            guard !data.isEmpty else { throw NetworkDownloadProvider.NetworkError.serviceUnavailable(L10n.text("空图标响应")) }
 
             let temporaryDirectory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("MiPlayIcon-\(UUID().uuidString)", isDirectory: true)
@@ -207,7 +204,7 @@ public actor GameIconProvider {
         let data = try await networkProvider.requestData(from: region.gamesListURL)
         let response = try JSONDecoder().decode(GamesResponse.self, from: data)
         guard response.retcode == 0, let games = response.data?.games else {
-            throw NetworkDownloadProvider.NetworkError.serviceUnavailable("游戏列表响应异常")
+            throw NetworkDownloadProvider.NetworkError.serviceUnavailable(L10n.text("游戏列表响应异常"))
         }
         var map: [String: String] = [:]
         for game in games {
@@ -244,17 +241,19 @@ public actor GameIconProvider {
                 timeout: 30
             )
         }
+        let convertedURL = workDirectory.appendingPathComponent("AppIcon.icns")
+        _ = try await processManager.launchAndWait(
+            executablePath: "/usr/bin/iconutil",
+            arguments: ["-c", "icns", iconsetURL.path, "-o", convertedURL.path],
+            timeout: 30
+        )
+        guard GameIconAssets.isUsable(convertedURL) else {
+            throw NetworkDownloadProvider.NetworkError.serviceUnavailable(L10n.text("iconutil 未生成 icns"))
+        }
         try FileManager.default.createDirectory(
             at: destinationURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        _ = try await processManager.launchAndWait(
-            executablePath: "/usr/bin/iconutil",
-            arguments: ["-c", "icns", iconsetURL.path, "-o", destinationURL.path],
-            timeout: 30
-        )
-        guard FileManager.default.fileExists(atPath: destinationURL.path) else {
-            throw NetworkDownloadProvider.NetworkError.serviceUnavailable("iconutil 未生成 icns")
-        }
+        try Data(contentsOf: convertedURL).write(to: destinationURL, options: .atomic)
     }
 }

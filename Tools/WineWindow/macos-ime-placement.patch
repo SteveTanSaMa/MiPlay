@@ -1,0 +1,224 @@
+diff --git a/dlls/winemac.drv/cocoa_window.h b/dlls/winemac.drv/cocoa_window.h
+index 9ff8d7d..5269dc5 100644
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -62,6 +62,9 @@
+ 
+     void* himc;
+     BOOL commandDone;
++    NSRect imeCompositionRect;
++    NSPoint imeClickLocation;
++    BOOL hasIMEClickLocation;
+ 
+     NSSize savedContentMinSize;
+     NSSize savedContentMaxSize;
+@@ -105,6 +108,9 @@
+     - (void) updateFullscreen;
+     - (BOOL) coversMenuBarScreen;
+ 
++    - (void) setIMECompositionRect:(NSRect)rect;
++    - (NSRect) imeCandidateRect;
++
+     - (void) postKeyEvent:(NSEvent *)theEvent;
+     - (void) postBroughtForwardEvent;
+ 
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 483df7b..bdc06e1 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -926,19 +926,11 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+ 
+     - (NSRect) firstRectForCharacterRange:(NSRange)aRange actualRange:(NSRangePointer)actualRange
+     {
+-        NSRect ret;
+-
+-        aRange = NSIntersectionRange(aRange, NSMakeRange(0, [markedText length]));
+-
+-        pthread_mutex_lock(&ime_composition_rect_mutex);
+-        ret = NSRectFromCGRect(cgrect_mac_from_win(ime_composition_rect));
+-        pthread_mutex_unlock(&ime_composition_rect_mutex);
+-
+-        [[WineApplicationController sharedController] flipRect:&ret];
++        WineWindow* window = (WineWindow*)[self window];
+ 
+         if (actualRange)
+-            *actualRange = aRange;
+-        return ret;
++            *actualRange = NSIntersectionRange(aRange, NSMakeRange(0, [markedText length]));
++        return [window imeCandidateRect];
+     }
+ 
+     - (NSUInteger) characterIndexForPoint:(NSPoint)aPoint
+@@ -2540,10 +2532,48 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
+             [[WineApplicationController sharedController] windowGotFocus:self];
+     }
+ 
++    - (void) setIMECompositionRect:(NSRect)rect
++    {
++        if (NSEqualRects(imeCompositionRect, rect)) return;
++        imeCompositionRect = rect;
++        [[[self contentView] inputContext] invalidateCharacterCoordinates];
++    }
++
++    - (NSRect) imeCandidateRect
++    {
++        NSView* view = [self contentView];
++        NSRect bounds = [view convertRect:view.bounds toView:nil];
++        NSRect rect = imeCompositionRect;
++
++        if (!NSIntersectsRect(rect, NSInsetRect(bounds, -2, -2)))
++        {
++            NSPoint point = imeClickLocation;
++
++            /* Some games draw their own text field and expose no Win32 caret. */
++            if (!hasIMEClickLocation || !NSPointInRect(point, bounds))
++                point = NSMakePoint(NSMidX(bounds), NSMinY(bounds) + 20);
++            rect = NSMakeRect(point.x, point.y - 12, 1, 16);
++        }
++        return [self convertRectToScreen:rect];
++    }
++
+     - (void) sendEvent:(NSEvent*)event
+     {
+         NSEventType type = event.type;
+ 
++        if (type == NSEventTypeLeftMouseDown)
++        {
++            NSView* view = [self contentView];
++            NSPoint point = event.locationInWindow;
++
++            if (NSPointInRect(point, [view convertRect:view.bounds toView:nil]))
++            {
++                imeClickLocation = point;
++                hasIMEClickLocation = TRUE;
++                [self setIMECompositionRect:NSZeroRect];
++            }
++        }
++
+         /* NSWindow consumes certain key-down events as part of Cocoa's keyboard
+            interface control.  For example, Control-Tab switches focus among
+            views.  We want to bypass that feature, so directly route key-down
+@@ -4224,6 +4254,18 @@ bool macdrv_send_keydown_to_input_source(int keyc, unsigned int flags, int repea
+     return ret;
+ }
+ 
++void macdrv_set_cocoa_ime_rect(macdrv_window w, CGRect rect)
++{
++    WineWindow* window = (WineWindow*)w;
++
++    OnMainThreadAsync(^{
++        NSRect screen = NSRectFromCGRect(cgrect_mac_from_win(rect));
++
++        [[WineApplicationController sharedController] flipRect:&screen];
++        [window setIMECompositionRect:[window convertRectFromScreen:screen]];
++    });
++}
++
+ void macdrv_clear_ime_text(void)
+ {
+     OnMainThreadAsync(^{
+diff --git a/dlls/winemac.drv/event.c b/dlls/winemac.drv/event.c
+index d9ae30b..87cc5b4 100644
+--- a/dlls/winemac.drv/event.c
++++ b/dlls/winemac.drv/event.c
+@@ -36,9 +36,6 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(event);
+ WINE_DECLARE_DEBUG_CHANNEL(imm);
+ 
+-pthread_mutex_t ime_composition_rect_mutex = PTHREAD_MUTEX_INITIALIZER;
+-CGRect ime_composition_rect;
+-
+ /* return the name of an Mac event */
+ static const char *dbgstr_event(int type)
+ {
+@@ -300,11 +297,13 @@ static BOOL query_drag_drop_drag(macdrv_query *query)
+  */
+ BOOL macdrv_SetIMECompositionRect(HWND hwnd, RECT rect)
+ {
++    struct macdrv_win_data *data = get_win_data(hwnd);
++    BOOL found = data && data->cocoa_window;
++
+     TRACE("hwnd %p, rect %s\n", hwnd, wine_dbgstr_rect(&rect));
+-    pthread_mutex_lock(&ime_composition_rect_mutex);
+-    ime_composition_rect = cgrect_from_rect(rect);
+-    pthread_mutex_unlock(&ime_composition_rect_mutex);
+-    return TRUE;
++    if (found) macdrv_set_cocoa_ime_rect(data->cocoa_window, cgrect_from_rect(rect));
++    release_win_data(data);
++    return found;
+ }
+ 
+ 
+diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+index 223fc98..4937d1d 100644
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -30,8 +30,11 @@
+ 
+ #include "config.h"
+ 
++#include <math.h>
++
+ #include "macdrv.h"
+ #include "winuser.h"
++#include "imm.h"
+ #include "wine/server.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(keyboard);
+@@ -1249,6 +1252,34 @@ void macdrv_hotkey_press(const macdrv_event *event)
+ }
+ 
+ 
++static void update_ime_cursor_position(void)
++{
++    GUITHREADINFO info = {.cbSize = sizeof(info)};
++    IMECHARPOSITION pos = {.dwSize = sizeof(pos)};
++    HWND focus;
++    UINT dpi, monitor_dpi;
++    RECT rect;
++
++    /* Ask on the owning Windows thread before AppKit reads the candidate position. */
++    if (!NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info) || !(focus = info.hwndFocus) ||
++        NtUserGetWindowThread(focus, NULL) != GetCurrentThreadId() ||
++        !send_message(focus, WM_IME_REQUEST, IMR_QUERYCHARPOSITION, (LPARAM)&pos))
++        return;
++
++    dpi = NTUSER_DPI_CONTEXT_GET_DPI(NtUserGetWindowDpiAwarenessContext(focus));
++    rect = (RECT){pos.pt.x, pos.pt.y, pos.pt.x + 1, pos.pt.y + min(max(pos.cLineHeight, 1), 1024)};
++    NtUserMapWindowPoints(0, focus, (POINT*)&rect, 2, dpi);
++    if (dpi && (monitor_dpi = NtUserGetWinMonitorDpi(focus, MDT_DEFAULT)) && dpi != monitor_dpi)
++    {
++        double scale = (double)monitor_dpi / dpi;
++        rect.left = lround(rect.left * scale);
++        rect.top = lround(rect.top * scale);
++        rect.right = max(rect.left + 1, lround(rect.right * scale));
++        rect.bottom = max(rect.top + 1, lround(rect.bottom * scale));
++    }
++    NtUserCallTwoParam((ULONG_PTR)focus, (ULONG_PTR)&rect, NtUserCallTwoParam_SetIMECompositionRect);
++}
++
+ /***********************************************************************
+  *              ImeProcessKey (MACDRV.@)
+  */
+@@ -1308,6 +1339,7 @@ UINT macdrv_ImeProcessKey(HIMC himc, UINT wparam, UINT lparam, const BYTE *key_s
+     if (keyc >= ARRAY_SIZE(thread_data->keyc2vkey)) return 0;
+ 
+     TRACE("flags 0x%08x keyc 0x%04x\n", flags, keyc);
++    update_ime_cursor_position();
+     ret = (UINT)macdrv_send_keydown_to_input_source(keyc, flags, repeat, himc);
+     NtUserMsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE | QS_SENDMESSAGE, 0);
+     TRACE("returning %u\n", ret);
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index e06eb12..06ac7d4 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -605,8 +605,7 @@ extern void macdrv_set_status_item_image(macdrv_status_item s, CGImageRef cgimag
+ extern void macdrv_set_status_item_tooltip(macdrv_status_item s, CFStringRef cftip);
+ 
+ /* ime */
+-extern pthread_mutex_t ime_composition_rect_mutex;
+-extern CGRect ime_composition_rect;
++extern void macdrv_set_cocoa_ime_rect(macdrv_window w, CGRect rect);
+ extern void macdrv_clear_ime_text(void);
+ 
+ /* CrossOver Hack #20512 */

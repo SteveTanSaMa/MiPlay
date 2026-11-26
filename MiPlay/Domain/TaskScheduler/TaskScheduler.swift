@@ -9,7 +9,7 @@ import Foundation
 // Source: Architecture Design -> ADR 008 -> task facts are separate from business outcome
 // Task contracts are kept in TaskSchedulerModels.swift; this file owns the actor.
 
-/// Actor-owned task catalog with foreground serialization and background tasks.
+/// Actor-owned task catalog with per-game launches and exclusive foreground maintenance.
 public actor TaskScheduler {
     public enum SchedulerError: Error, LocalizedError, Sendable {
         case taskNotFound(ScheduledTaskID)
@@ -23,15 +23,15 @@ public actor TaskScheduler {
 
         public var errorDescription: String? {
             switch self {
-            case .taskNotFound(let id): return "任务未找到: \(id.id)"
-            case .conflict(_, let other, let reason): return "任务冲突: \(reason) (\(other.id))"
-            case .notCancellable(let id): return "任务不可取消: \(id.id)"
-            case .unsupported(let type): return "任务类型当前未实现: \(type.rawValue)"
-            case .invalidRequest(let detail): return "任务参数无效: \(detail)"
+            case .taskNotFound(let id): return L10n.text("任务未找到: %@", String(describing: id.id))
+            case .conflict(_, let other, let reason): return L10n.text("任务冲突: %@ (%@)", String(describing: reason), String(describing: other.id))
+            case .notCancellable(let id): return L10n.text("任务不可取消: %@", String(describing: id.id))
+            case .unsupported(let type): return L10n.text("任务类型当前未实现: %@", String(describing: type.rawValue))
+            case .invalidRequest(let detail): return L10n.text("任务参数无效: %@", String(describing: detail))
             case .wineAssetHTTPFailure(let statusCode, let detail):
-                return "Wine 下载资源 HTTP 错误 \(statusCode): \(detail)"
-            case .persistenceFailed(let detail): return "任务持久化失败: \(detail)"
-            case .recoveryRequired(let detail): return "任务需要恢复: \(detail)"
+                return L10n.text("Wine 下载资源 HTTP 错误 %@: %@", String(describing: statusCode), String(describing: detail))
+            case .persistenceFailed(let detail): return L10n.text("任务持久化失败: %@", String(describing: detail))
+            case .recoveryRequired(let detail): return L10n.text("任务需要恢复: %@", String(describing: detail))
             }
         }
     }
@@ -47,9 +47,12 @@ public actor TaskScheduler {
     /// 进度 tick 的落盘节流时间戳（见 `phase(_:_:progress:downloadProgress:)`）。
     internal var lastProgressPersistAt: [ScheduledTaskID: ContinuousClock.Instant] = [:]
     internal var queue: [ScheduledTaskID] = []
-    internal var activeForeground: ScheduledTaskID?
+    internal var activeForeground: Set<ScheduledTaskID> = []
     internal var activeBackground: Set<ScheduledTaskID> = []
     internal var activeResources: Set<String> = []
+    internal var applyingUpdates: Set<ScheduledTaskID> = []
+    internal var launchFileRecoveryTasks: Set<ScheduledTaskID> = []
+    internal var launchCancellationRequests: Set<ScheduledTaskID> = []
     /// Resources remain held after a terminal fact failed to persist. This is
     /// deliberately separate from active execution so unrelated work may run,
     /// while conflicting side effects remain blocked until recovery succeeds.
@@ -69,6 +72,7 @@ public actor TaskScheduler {
     internal let integrityVerifier: FileIntegrityVerifier
     internal let versionChecker: VersionChecker?
     internal let wineVersionManager: WineVersionManager?
+    internal let sophonSession: URLSession
     internal let backgroundMediaService: BackgroundMediaService?
     internal let persistenceStore: PersistenceStore
     internal let logWriter: LogWriter
@@ -82,7 +86,8 @@ public actor TaskScheduler {
         persistenceStore: PersistenceStore? = nil,
         logWriter: LogWriter,
         wineVersionManager: WineVersionManager? = nil,
-        backgroundMediaService: BackgroundMediaService? = nil
+        backgroundMediaService: BackgroundMediaService? = nil,
+        sophonSession: URLSession = .shared
     ) {
         self.launchOrchestrator = launchOrchestrator
         self.solutionEngine = solutionEngine
@@ -90,6 +95,7 @@ public actor TaskScheduler {
         self.integrityVerifier = integrityVerifier
         self.versionChecker = versionChecker
         self.wineVersionManager = wineVersionManager
+        self.sophonSession = sophonSession
         self.backgroundMediaService = backgroundMediaService
         self.persistenceStore = persistenceStore ?? PersistenceStore()
         self.logWriter = logWriter
@@ -156,12 +162,12 @@ public actor TaskScheduler {
                 else if type == .gameUpdate { interruptedPhase = "更新中断，可继续更新" }
                 else if type == .gameInstall { interruptedPhase = "安装中断，可继续安装" }
                 else { interruptedPhase = "应用退出时任务被中断" }
-                let resumeDescription = type == .gameUpdate ? "继续更新" : (type == .gameInstall ? "继续安装" : "继续下载")
+                let resumeDescription = type == .gameUpdate ? L10n.text("继续更新") : (type == .gameInstall ? L10n.text("继续安装") : L10n.text("继续下载"))
                 task.phaseDescription = wasInterrupted ? interruptedPhase : record.phase
                 task.progress = wasInterrupted ? nil : record.progress
                 task.outcome = wasInterrupted ? nil : record.outcome
-                task.error = wasInterrupted ? (record.error ?? "应用退出时任务被中断") : record.error
-                task.recovery = wasInterrupted ? (record.recovery ?? (isGameDownload ? resumeDescription : "请检查状态后手动重试")) : record.recovery
+                task.error = wasInterrupted ? (record.error ?? L10n.text("应用退出时任务被中断")) : record.error
+                task.recovery = wasInterrupted ? (record.recovery ?? (isGameDownload ? resumeDescription : L10n.text("请检查状态后手动重试"))) : record.recovery
                 task.startedAt = record.startedAt
                 task.endedAt = wasInterrupted ? (record.endedAt ?? Date()) : record.endedAt
                 tasks[task.id] = task
@@ -184,7 +190,7 @@ public actor TaskScheduler {
                             taskID: record.id,
                             target: WineVersionManager.fixedRuntimeTag,
                             phase: "interrupted",
-                            detail: "应用退出时固定 Wine runtime setup 未完成，未自动重试",
+                            detail: L10n.text("应用退出时固定 Wine runtime setup 未完成，未自动重试"),
                             payload: [
                                 "runtimeIdentity": WineVersionManager.fixedRuntimeTag,
                                 "prefixIdentity": WineVersionManager.sharedPrefixIdentity,
@@ -226,30 +232,49 @@ public actor TaskScheduler {
         context: [String: String] = [:],
         intentID: UUID = UUID()
     ) async throws -> TaskReceipt {
+        var context = context
         await initialize()
-        guard type == .gameLaunch || type == .gameInstall || type == .gameUpdate || type == .gamePredownload || type == .solutionApply || type == .solutionRevert || type == .versionCheck || type == .integrityVerification || type == .wineRuntimeSetup || type == .backgroundMediaLoad || type == .logExport else {
+        guard type == .gameRepair || type == .gameLaunch || type == .gameInstall || type == .gameUpdate || type == .gamePredownload || type == .solutionApply || type == .solutionRevert || type == .versionCheck || type == .integrityVerification || type == .wineRuntimeSetup || type == .backgroundMediaLoad || type == .logExport else {
             throw SchedulerError.unsupported(type)
+        }
+        if type == .gameRepair {
+            guard let gameId, let game = await gameRegistry.getGame(by: gameId), let evidence = game.lastIntegrity,
+                  !evidence.repairPaths(for: game).isEmpty, let version = game.version, let digest = evidence.locationDigest else {
+                throw SchedulerError.invalidRequest(L10n.text("游戏版本或目录已变化，请重新校验"))
+            }
+            guard game.state == .installed || game.state == .updateAvailable || game.state == .launchFailed else {
+                throw SchedulerError.invalidRequest(L10n.text("请退出游戏后再修复文件"))
+            }
+            if let active = tasks.values.first(where: { $0.type == .gameRepair && $0.gameId == gameId && ($0.state == .pending || $0.state == .running) }) {
+                return makeReceipt(active)
+            }
+            context["repairVersion"] = version
+            context["repairTarget"] = digest
         }
         if type == .gameInstall {
             guard let encoded = context["installBookmark"], Data(base64Encoded: encoded) != nil else {
-                throw SchedulerError.invalidRequest("安装目录缺少授权")
+                throw SchedulerError.invalidRequest(L10n.text("安装目录缺少授权"))
             }
         }
         if type == .wineRuntimeSetup || type == .logExport {
             guard gameId == nil else {
-                throw SchedulerError.invalidRequest("全局任务不应包含 Game ID")
+                throw SchedulerError.invalidRequest(L10n.text("全局任务不应包含 Game ID"))
             }
         } else {
             guard gameId != nil else {
-                throw SchedulerError.invalidRequest("任务缺少 Game ID")
+                throw SchedulerError.invalidRequest(L10n.text("任务缺少 Game ID"))
             }
         }
         if type == .gameInstall || type == .gameUpdate || type == .gamePredownload {
             guard let gameId, let game = await gameRegistry.getGame(by: gameId) else {
-                throw SchedulerError.invalidRequest("游戏不存在")
+                throw SchedulerError.invalidRequest(L10n.text("游戏不存在"))
             }
             guard Self.allowsContentTask(type, context: context, capabilities: game.type.definition.contentCapabilities) else {
-                throw SchedulerError.invalidRequest("此游戏暂不支持该下载操作")
+                throw SchedulerError.invalidRequest(L10n.text("此游戏暂不支持该下载操作"))
+            }
+            if type == .gameUpdate, context["recoveryOnly"] != "true", context["updateLocationBookmark"] == nil,
+               let bookmark = game.location?.bookmarkData {
+                context["updateLocationBookmark"] = bookmark.base64EncodedString()
             }
         }
         if type == .gameLaunch, let gameId {
@@ -258,7 +283,7 @@ public actor TaskScheduler {
                 $0.gameID == gameId || LaunchOrchestrator.recoveryBlocksLaunch($0, gameID: gameId)
             }) {
                 throw SchedulerError.recoveryRequired(
-                    "游戏存在未完成恢复事实: \(recovery.detail)"
+                    L10n.text("游戏存在未完成恢复事实: %@", String(describing: recovery.detail))
                 )
             }
         }
@@ -270,15 +295,15 @@ public actor TaskScheduler {
                 throw SchedulerError.conflict(
                     taskId: ScheduledTaskID(),
                     conflictingTaskId: existing.id,
-                    reason: "sharedWinePrefix 正在被占用"
+                    reason: L10n.text("sharedWinePrefix 正在被占用")
                 )
             }
         }
         if type == .wineRuntimeSetup {
-            guard wineVersionManager != nil else { throw SchedulerError.invalidRequest("Wine 版本管理器未配置") }
+            guard wineVersionManager != nil else { throw SchedulerError.invalidRequest(L10n.text("Wine 版本管理器未配置")) }
             if let runtimeIdentity = context["runtimeIdentity"],
                runtimeIdentity != WineVersionManager.fixedRuntimeTag {
-                throw SchedulerError.invalidRequest("Wine runtime 不是当前固定目标")
+                throw SchedulerError.invalidRequest(L10n.text("Wine runtime 不是当前固定目标"))
             }
             if let existing = tasks.values.first(where: {
                 $0.type == .wineRuntimeSetup &&
@@ -290,7 +315,7 @@ public actor TaskScheduler {
                 throw SchedulerError.conflict(
                     taskId: ScheduledTaskID(),
                     conflictingTaskId: existing.id,
-                    reason: "wineRuntime/sharedWinePrefix 正在处理固定 setup"
+                    reason: L10n.text("wineRuntime/sharedWinePrefix 正在处理固定 setup")
                 )
             }
             do {
@@ -306,21 +331,21 @@ public actor TaskScheduler {
                             || $0.target == WineVersionManager.sharedPrefixIdentity)
                 }
                 if blocked {
-                    throw SchedulerError.recoveryRequired("固定 Wine runtime/shared prefix 存在未完成恢复事实")
+                    throw SchedulerError.recoveryRequired(L10n.text("固定 Wine runtime/shared prefix 存在未完成恢复事实"))
                 }
             } catch let error as SchedulerError {
                 throw error
             } catch {
-                throw SchedulerError.recoveryRequired("无法读取固定 Wine 恢复状态: \(error.localizedDescription)")
+                throw SchedulerError.recoveryRequired(L10n.text("无法读取固定 Wine 恢复状态: %@", String(describing: error.localizedDescription)))
             }
         }
         if type == .solutionApply || type == .solutionRevert, context["solutionId"] == nil && context["applicationId"] == nil {
-            throw SchedulerError.invalidRequest("方案任务缺少方案 ID")
+            throw SchedulerError.invalidRequest(L10n.text("方案任务缺少方案 ID"))
         }
         if type == .solutionApply,
            let solutionID = context["solutionId"],
            await solutionEngine.getSolution(id: solutionID) == nil {
-            throw SchedulerError.invalidRequest("方案当前为 Deferred 或不在发布清单中")
+            throw SchedulerError.invalidRequest(L10n.text("方案当前为 Deferred 或不在发布清单中"))
         }
 
         if let existing = tasks.values.first(where: {
@@ -370,12 +395,13 @@ public actor TaskScheduler {
         guard task.state == .pending || task.state == .running else { throw SchedulerError.taskNotFound(taskId) }
         guard task.cancellationPolicy != .notCancellable else { throw SchedulerError.notCancellable(taskId) }
 
-        if task.state == .pending {
+        let isGameDownload = task.type == .gameInstall || task.type == .gameUpdate || task.type == .gamePredownload
+        if task.state == .pending, executionTasks[taskId] == nil || (!isGameDownload && task.type != .gameRepair && task.type != .integrityVerification) {
             queue.removeAll { $0 == taskId }
             task.state = .cancelled
             task.endedAt = Date()
             task.outcome = "cancelledBeforeStart"
-            task.phaseDescription = "已取消，未产生副作用"
+            task.phaseDescription = task.type == .gamePredownload ? "预下载已暂停" : "已取消，未产生副作用"
             try await commit(task)
             await recordTaskEvent(
                 task,
@@ -390,9 +416,16 @@ public actor TaskScheduler {
         }
 
         if task.type == .gameLaunch {
+            launchCancellationRequests.insert(taskId)
             // Let LaunchOrchestrator return its concrete cancellation/recovery
             // result so cleanup failure cannot be reported as cancelled.
-            if let gameID = task.gameId { await launchOrchestrator.cancelLaunch(gameID: gameID) }
+            if launchFileRecoveryTasks.contains(taskId) {
+                executionTasks[taskId]?.cancel()
+            } else if let gameID = task.gameId {
+                await launchOrchestrator.cancelLaunch(gameID: gameID)
+                guard let latest = tasks[taskId], latest.state == .running else { return }
+                task = latest
+            }
         } else if task.type == .wineRuntimeSetup {
             if let sessionID = wineSessionIDs[taskId] {
                 await wineVersionManager?.cancelDownload(taskID: sessionID)
@@ -404,7 +437,7 @@ public actor TaskScheduler {
         } else {
             executionTasks[taskId]?.cancel()
         }
-        task.phaseDescription = task.type == .gameInstall || task.type == .gameUpdate ? "正在暂停…" : "正在清理"
+        task.phaseDescription = isGameDownload ? "正在暂停…" : "正在清理"
         task.revision += 1
         tasks[taskId] = task
         emit(task, persistence: .memoryOnly)
@@ -425,10 +458,10 @@ public actor TaskScheduler {
     public func retryPersistence(taskId: ScheduledTaskID) async throws -> ScheduledTask {
         await initialize()
         guard recoveryHeldTasks.contains(taskId), var task = tasks[taskId] else {
-            throw SchedulerError.recoveryRequired("没有可重试的任务持久化恢复事实")
+            throw SchedulerError.recoveryRequired(L10n.text("没有可重试的任务持久化恢复事实"))
         }
         guard task.state == .failed else {
-            throw SchedulerError.recoveryRequired("任务当前不是待恢复的失败状态")
+            throw SchedulerError.recoveryRequired(L10n.text("任务当前不是待恢复的失败状态"))
         }
 
         task.recovery = nil
@@ -437,7 +470,7 @@ public actor TaskScheduler {
         do {
             try await commit(task)
         } catch {
-            task.recovery = "结果持久化仍然失败: \(error.localizedDescription)"
+            task.recovery = L10n.text("结果持久化仍然失败: %@", String(describing: error.localizedDescription))
             tasks[taskId] = task
             emit(task, persistence: .recoveryRequired)
             throw error

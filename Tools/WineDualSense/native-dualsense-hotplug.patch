@@ -1,0 +1,533 @@
+--- a/dlls/mmdevapi/devenum.c
++++ b/dlls/mmdevapi/devenum.c
+@@ -76,7 +76,6 @@
+ 
+ static MMDevEnumImpl enumerator;
+ static struct list device_list = LIST_INIT(device_list);
+-static BOOL dualsense_endpoint_ready;
+ static CRITICAL_SECTION device_list_lock;
+ static CRITICAL_SECTION_DEBUG device_list_lock_debug =
+ {
+@@ -85,6 +84,31 @@
+     0, 0, { (DWORD_PTR)(__FILE__ ": device_list_lock") }
+ };
+ static CRITICAL_SECTION device_list_lock = { &device_list_lock_debug, -1, 0, 0, 0, 0 };
++
++/* Enumeration and the notification worker share the same endpoint state and
++ * enqueue changes under device_list_lock. The worker alone delivers them. */
++struct miplay_endpoint_change
++{
++    struct list entry;
++    MMDevice *device;
++    DWORD state;
++    BOOL added;
++};
++
++static struct list miplay_endpoint_changes = LIST_INIT(miplay_endpoint_changes);
++static LONG miplay_subscribers;
++
++static void miplay_queue_endpoint_change(MMDevice *device, BOOL added)
++{
++    struct miplay_endpoint_change *change;
++
++    if (!InterlockedCompareExchange(&miplay_subscribers, 0, 0)) return;
++    if (!(change = malloc(sizeof(*change)))) return;
++    change->device = device;
++    change->state = device->state;
++    change->added = added;
++    list_add_tail(&miplay_endpoint_changes, &change->entry);
++}
+ 
+ typedef struct MMDevColImpl
+ {
+@@ -159,19 +183,22 @@
+ 
+ static struct list devices_cache = LIST_INIT( devices_cache );
+ 
++static BOOL miplay_hotplug_enabled(void)
++{
++    DWORD saved = GetLastError();
++    BOOL enabled = !lstrcmpW(drvs.module_name, L"winecoreaudio.drv") &&
++                   GetEnvironmentVariableW(L"MIPLAY_DUALSENSE_DIR", NULL, 0) > 1;
++    SetLastError(saved);
++    return enabled;
++}
++
+ static BOOL miplay_is_dualsense_render( const char *name, EDataFlow flow )
+ {
+     static const char dualsense[] = "AppleUSBAudioEngine:Sony Interactive Entertainment:DualSense Wireless Controller:";
+     static const char edge[] = "AppleUSBAudioEngine:Sony Interactive Entertainment:DualSense Edge Wireless Controller:";
+-    DWORD saved;
+-    BOOL enabled;
+-
+-    if (flow != eRender || (strncmp( name, dualsense, sizeof(dualsense) - 1 ) &&
+-                            strncmp( name, edge, sizeof(edge) - 1 ))) return FALSE;
+-    saved = GetLastError();
+-    enabled = GetEnvironmentVariableW( L"MIPLAY_DUALSENSE_DIR", NULL, 0 ) > 1;
+-    SetLastError( saved );
+-    return enabled;
++
++    return flow == eRender && (!strncmp(name, dualsense, sizeof(dualsense) - 1) ||
++                             !strncmp(name, edge, sizeof(edge) - 1)) && miplay_hotplug_enabled();
+ }
+ 
+ static struct device *find_device_in_cache( const GUID *guid )
+@@ -529,27 +556,47 @@
+     return NULL;
+ }
+ 
++/* The caller must hold device_list_lock. */
++static MMDevice *find_mmdevice(const GUID *id, EDataFlow flow)
++{
++    MMDevice *device;
++
++    LIST_FOR_EACH_ENTRY(device, &device_list, MMDevice, entry)
++        if (device->flow == flow && IsEqualGUID(&device->devguid, id)) return device;
++
++    return NULL;
++}
++
++static void miplay_change_device_state(MMDevice *device, DWORD state)
++{
++    WCHAR guidstr[39];
++    HKEY key;
++
++    if (device->state == state) return;
++    device->state = state;
++    StringFromGUID2(&device->devguid, guidstr, ARRAY_SIZE(guidstr));
++    if (!RegOpenKeyExW(key_render, guidstr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &key))
++    {
++        RegSetValueExW(key, L"DeviceState", 0, REG_DWORD, (const BYTE *)&state, sizeof(state));
++        RegCloseKey(key);
++    }
++    miplay_queue_endpoint_change(device, FALSE);
++}
++
+ /* Creates or updates the state of a device
+  * If GUID is null, a random guid will be assigned
+  * and the device will be created
+  */
+-static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DWORD state, BOOL setdefault)
++static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DWORD state,
++                                 BOOL setdefault, BOOL miplay_synthetic)
+ {
+     HKEY key, root;
+-    MMDevice *device, *cur = NULL;
++    MMDevice *cur = find_mmdevice(id, flow);
+     WCHAR guidstr[39];
+ 
+     static const PROPERTYKEY deviceinterface_key = {
+         {0x233164c8, 0x1b2c, 0x4c7d, {0xbc, 0x68, 0xb6, 0x71, 0x68, 0x7a, 0x25, 0x67}}, 1
+     };
+-
+-    LIST_FOR_EACH_ENTRY(device, &device_list, MMDevice, entry)
+-    {
+-        if (device->flow == flow && IsEqualGUID(&device->devguid, id)){
+-            cur = device;
+-            break;
+-        }
+-    }
+ 
+     if(!cur){
+         /* No device found, allocate new one */
+@@ -570,6 +617,7 @@
+     cur->drv_id = wcsdup(name);
+ 
+     cur->state = state;
++    cur->miplay_synthetic = miplay_synthetic;
+ 
+     StringFromGUID2(&cur->devguid, guidstr, ARRAY_SIZE(guidstr));
+ 
+@@ -585,13 +633,8 @@
+         if (!RegCreateKeyExW(key, L"Properties", 0, NULL, 0, KEY_WRITE|KEY_READ|KEY_WOW64_64KEY, NULL, &keyprop, NULL))
+         {
+             PROPVARIANT pv;
+-            const struct device *cached = find_device_in_cache(id);
+-
+-            /* The driver supplies a four-channel full-range mask only for the
+-             * synthetic DualSense Bluetooth render endpoint. */
+-            BOOL miplay_synthetic = state == DEVICE_STATE_ACTIVE && cached && cached->miplay_dualsense &&
+-                                    SUCCEEDED(set_driver_prop_value(id, flow, &PKEY_AudioEndpoint_FullRangeSpeakers));
+-            if (miplay_synthetic) dualsense_endpoint_ready = TRUE;
++            if (miplay_synthetic)
++                set_driver_prop_value(id, flow, &PKEY_AudioEndpoint_FullRangeSpeakers);
+ 
+             pv.vt = VT_LPWSTR;
+             pv.pwszVal = cur->drv_id;
+@@ -712,7 +755,7 @@
+             && pv.vt == VT_LPWSTR)
+         {
+             MMDevice_Create(pv.pwszVal, &guid, curflow,
+-                    DEVICE_STATE_NOTPRESENT, FALSE);
++                    DEVICE_STATE_NOTPRESENT, FALSE, FALSE);
+             CoTaskMemFree(pv.pwszVal);
+         }
+     } while (1);
+@@ -755,6 +798,7 @@
+ static HRESULT load_driver_endpoints(EDataFlow flow, BOOL refresh_dualsense)
+ {
+     struct get_endpoint_ids_params params;
++    MMDevice *dev;
+     UINT i;
+ 
+     params.flow = flow;
+@@ -764,37 +808,64 @@
+         free(params.endpoints);
+         params.endpoints = malloc(params.size);
+         if (!params.endpoints) return E_OUTOFMEMORY;
+-        __wine_unix_call(drvs.module_unixlib, get_endpoint_ids, &params);
++        if (__wine_unix_call(drvs.module_unixlib, get_endpoint_ids, &params))
++            params.result = E_FAIL;
+     } while (params.result == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+ 
+     if (FAILED(params.result))
+         goto end;
+ 
++    if (refresh_dualsense)
++        LIST_FOR_EACH_ENTRY(dev, &device_list, MMDevice, entry) dev->miplay_present_in_scan = FALSE;
++
+     for (i = 0; i < params.num; i++) {
+         GUID guid = GUID_NULL;
+-        MMDevice *dev;
+         const WCHAR *name = (WCHAR *)((char *)params.endpoints + params.endpoints[i].name);
+         const char *dev_name = (char *)params.endpoints + params.endpoints[i].device;
+-
+-        if (refresh_dualsense && !miplay_is_dualsense_render(dev_name, flow)) continue;
++        BOOL candidate = miplay_is_dualsense_render(dev_name, flow);
++        BOOL synthetic = FALSE;
++
++        if (refresh_dualsense && !candidate) continue;
+         get_device_guid(flow, dev_name, &guid);
+         if (IsEqualGUID(&guid, &GUID_NULL)) continue;
+ 
++        if (candidate)
++        {
++            /* The CoreAudio bridge supplies this property only for synthetic
++             * endpoints. Real USB DualSense audio stays on the normal path. */
++            PROPVARIANT speakers = {VT_EMPTY};
++            synthetic = SUCCEEDED(get_driver_prop_value(&guid, &PKEY_AudioEndpoint_FullRangeSpeakers, &speakers)) &&
++                        speakers.vt == VT_UI4 && speakers.ulVal == KSAUDIO_SPEAKER_QUAD;
++            PropVariantClear(&speakers);
++        }
++
+         if (refresh_dualsense)
+         {
+-            PROPVARIANT speakers = {VT_EMPTY};
+-            BOOL synthetic = SUCCEEDED(get_driver_prop_value(&guid, &PKEY_AudioEndpoint_FullRangeSpeakers, &speakers)) &&
+-                             speakers.vt == VT_UI4 && speakers.ulVal == KSAUDIO_SPEAKER_QUAD;
+-            PropVariantClear(&speakers);
+             if (!synthetic) continue;
+-        }
+-
+-        dev = MMDevice_Create(name, &guid, flow, DEVICE_STATE_ACTIVE, !refresh_dualsense && params.default_idx == i);
++            if ((dev = find_mmdevice(&guid, flow)) && dev->miplay_synthetic)
++            {
++                dev->miplay_present_in_scan = TRUE;
++                miplay_change_device_state(dev, DEVICE_STATE_ACTIVE);
++                continue;
++            }
++        }
++
++        dev = MMDevice_Create(name, &guid, flow, DEVICE_STATE_ACTIVE,
++                              !refresh_dualsense && !synthetic && params.default_idx == i, synthetic);
+         if (!dev) continue;
+         set_format(dev);
+         if (refresh_dualsense)
++        {
++            dev->miplay_present_in_scan = TRUE;
++            miplay_queue_endpoint_change(dev, TRUE);
+             miplay_log_dualsense_endpoint(dev, MIPLAY_DUALSENSE_REFRESHED, "endpoint_refresh", "listed", S_OK);
+-    }
++        }
++    }
++
++    if (refresh_dualsense)
++        LIST_FOR_EACH_ENTRY(dev, &device_list, MMDevice, entry)
++            if (dev->miplay_synthetic && !dev->miplay_present_in_scan)
++                miplay_change_device_state(dev, DEVICE_STATE_NOTPRESENT);
+ 
+ end:
+     free(params.endpoints);
+@@ -1249,7 +1320,6 @@
+ static HRESULT WINAPI MMDevEnum_EnumAudioEndpoints(IMMDeviceEnumerator *iface, EDataFlow flow, DWORD mask, IMMDeviceCollection **devices)
+ {
+     MMDevEnumImpl *This = impl_from_IMMDeviceEnumerator(iface);
+-    WCHAR refresh[2];
+     HRESULT hr;
+     TRACE("(%p)->(%u,%lu,%p)\n", This, flow, mask, devices);
+     if (!devices)
+@@ -1260,11 +1330,8 @@
+     if (mask & ~DEVICE_STATEMASK_ALL)
+         return E_INVALIDARG;
+     EnterCriticalSection(&device_list_lock);
+-    /* WineBus can publish the Bluetooth controller after MMDevice's first scan.
+-     * Genshin asks for the active render list when it registers its motion output. */
+-    if (!dualsense_endpoint_ready && flow != eCapture && (mask & DEVICE_STATE_ACTIVE) &&
+-        GetEnvironmentVariableW(L"MIPLAY_DUALSENSE_REFRESH_ENDPOINTS", refresh, ARRAY_SIZE(refresh)) == 1 &&
+-        refresh[0] == '1' && GetEnvironmentVariableW(L"MIPLAY_DUALSENSE_DIR", NULL, 0) > 1)
++    /* A game's HID handler can enumerate audio before the next watcher tick. */
++    if (flow != eCapture && miplay_hotplug_enabled())
+         load_driver_endpoints(eRender, TRUE);
+     hr = MMDevCol_Create(devices, flow, mask);
+     LeaveCriticalSection(&device_list_lock);
+@@ -1401,6 +1468,7 @@
+ 
+ static struct list g_notif_clients = LIST_INIT(g_notif_clients);
+ static HANDLE g_notif_thread;
++static HANDLE g_notif_wakeup;
+ 
+ static CRITICAL_SECTION g_notif_lock;
+ static CRITICAL_SECTION_DEBUG g_notif_lock_debug =
+@@ -1410,6 +1478,54 @@
+       0, 0, { (DWORD_PTR)(__FILE__ ": g_notif_lock") }
+ };
+ static CRITICAL_SECTION g_notif_lock = { &g_notif_lock_debug, -1, 0, 0, 0, 0 };
++
++static void miplay_notify_endpoint_changes(void)
++{
++    struct list changes = LIST_INIT(changes);
++    struct miplay_endpoint_change *change, *next;
++    struct NotificationClientWrapper *wrapper;
++    IMMNotificationClient **clients;
++    unsigned int count, i = 0;
++
++    EnterCriticalSection(&g_notif_lock);
++    EnterCriticalSection(&device_list_lock);
++    count = list_count(&g_notif_clients);
++    if (!count || list_empty(&miplay_endpoint_changes) || !(clients = malloc(count * sizeof(*clients))))
++    {
++        LeaveCriticalSection(&device_list_lock);
++        LeaveCriticalSection(&g_notif_lock);
++        return;
++    }
++    list_move_tail(&changes, &miplay_endpoint_changes);
++    LeaveCriticalSection(&device_list_lock);
++
++    LIST_FOR_EACH_ENTRY(wrapper, &g_notif_clients, struct NotificationClientWrapper, entry)
++    {
++        clients[i++] = wrapper->client;
++        IMMNotificationClient_AddRef(wrapper->client);
++    }
++    LeaveCriticalSection(&g_notif_lock);
++
++    /* Callback handlers may enumerate devices or open the new endpoint. */
++    LIST_FOR_EACH_ENTRY_SAFE(change, next, &changes, struct miplay_endpoint_change, entry)
++    {
++        WCHAR *id;
++
++        if (SUCCEEDED(IMMDevice_GetId(&change->device->IMMDevice_iface, &id)))
++        {
++            for (i = 0; i < count; ++i)
++            {
++                if (change->added) IMMNotificationClient_OnDeviceAdded(clients[i], id);
++                IMMNotificationClient_OnDeviceStateChanged(clients[i], id, change->state);
++            }
++            CoTaskMemFree(id);
++        }
++        list_remove(&change->entry);
++        free(change);
++    }
++    for (i = 0; i < count; ++i) IMMNotificationClient_Release(clients[i]);
++    free(clients);
++}
+ 
+ static void notify_clients(EDataFlow flow, ERole role, const WCHAR *id)
+ {
+@@ -1485,12 +1601,26 @@
+     return TRUE;
+ }
+ 
+-static DWORD WINAPI notif_thread_proc(void *user)
+-{
+-    HKEY key;
++/* The caller holds g_notif_lock, so a new registration can safely start its
++ * own worker as soon as this one relinquishes ownership. */
++static void close_notif_worker(void)
++{
++    CloseHandle(g_notif_thread);
++    CloseHandle(g_notif_wakeup);
++    g_notif_thread = g_notif_wakeup = NULL;
++}
++
++static DWORD WINAPI notif_thread_proc(void *module)
++{
++    HKEY key = NULL;
++    HANDLE events[2] = {NULL, g_notif_wakeup};
+     WCHAR reg_key[256];
+     WCHAR out_name[64], vout_name[64], in_name[64], vin_name[64];
+-    DWORD size;
++    DWORD size, wait, timeout, result;
++    ULONGLONG now, next_refresh = 0;
++    BOOL hotplug = miplay_hotplug_enabled();
++    BOOL closed = FALSE;
++    HRESULT com = hotplug ? CoInitializeEx(NULL, COINIT_MULTITHREADED) : E_FAIL;
+ 
+     SetThreadDescription(GetCurrentThread(), L"wine_mmdevapi_notification");
+ 
+@@ -1498,11 +1628,12 @@
+     lstrcatW(reg_key, L"\\");
+     lstrcatW(reg_key, drvs.module_name);
+ 
+-    if(RegCreateKeyExW(HKEY_CURRENT_USER, reg_key, 0, NULL, 0,
+-                MAXIMUM_ALLOWED, NULL, &key, NULL) != ERROR_SUCCESS){
+-        ERR("RegCreateKeyEx failed: %lu\n", GetLastError());
+-        return 1;
+-    }
++    if ((result = RegCreateKeyExW(HKEY_CURRENT_USER, reg_key, 0, NULL, 0, MAXIMUM_ALLOWED, NULL, &key, NULL)))
++    {
++        ERR("RegCreateKeyEx failed: %lu\n", result);
++        goto done;
++    }
++    if (!(events[0] = CreateEventW(NULL, FALSE, FALSE, NULL))) goto done;
+ 
+     size = sizeof(out_name);
+     if(RegQueryValueExW(key, L"DefaultOutput", 0, NULL, (BYTE*)out_name, &size) != ERROR_SUCCESS)
+@@ -1520,17 +1651,49 @@
+     if(RegQueryValueExW(key, L"DefaultVoiceInput", 0, NULL, (BYTE*)vin_name, &size) != ERROR_SUCCESS)
+         vin_name[0] = 0;
+ 
+-    while(1){
+-        if(RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET,
+-                    NULL, FALSE) != ERROR_SUCCESS){
+-            ERR("RegNotifyChangeKeyValue failed: %lu\n", GetLastError());
+-            RegCloseKey(key);
+-            g_notif_thread = NULL;
+-            return 1;
+-        }
+-
++    if ((result = RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, events[0], TRUE)))
++    {
++        ERR("RegNotifyChangeKeyValue failed: %lu\n", result);
++        goto done;
++    }
++
++    for (;;)
++    {
+         EnterCriticalSection(&g_notif_lock);
+-
++        if (list_empty(&g_notif_clients))
++        {
++            close_notif_worker();
++            closed = TRUE;
++        }
++        LeaveCriticalSection(&g_notif_lock);
++        if (closed) break;
++
++        timeout = INFINITE;
++        if (hotplug)
++        {
++            now = GetTickCount64();
++            if (now >= next_refresh)
++            {
++                EnterCriticalSection(&device_list_lock);
++                load_driver_endpoints(eRender, TRUE);
++                LeaveCriticalSection(&device_list_lock);
++                miplay_notify_endpoint_changes();
++                next_refresh = GetTickCount64() + 250;
++            }
++            now = GetTickCount64();
++            timeout = now < next_refresh ? next_refresh - now : 0;
++        }
++
++        wait = WaitForMultipleObjects(ARRAY_SIZE(events), events, FALSE, timeout);
++        if (wait == WAIT_OBJECT_0 + 1 || wait == WAIT_TIMEOUT) continue;
++        if (wait != WAIT_OBJECT_0) break;
++        if ((result = RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, events[0], TRUE)))
++        {
++            ERR("RegNotifyChangeKeyValue failed: %lu\n", result);
++            break;
++        }
++
++        EnterCriticalSection(&g_notif_lock);
+         notify_if_changed(eRender, eConsole, key, L"DefaultOutput",
+                 out_name, &MMDevice_def_play->IMMDevice_iface);
+         notify_if_changed(eRender, eCommunications, key, L"DefaultVoiceOutput",
+@@ -1543,11 +1706,17 @@
+         LeaveCriticalSection(&g_notif_lock);
+     }
+ 
+-    RegCloseKey(key);
+-
+-    g_notif_thread = NULL;
+-
+-    return 0;
++done:
++    if (key) RegCloseKey(key);
++    if (events[0]) CloseHandle(events[0]);
++    if (!closed)
++    {
++        EnterCriticalSection(&g_notif_lock);
++        close_notif_worker();
++        LeaveCriticalSection(&g_notif_lock);
++    }
++    if (SUCCEEDED(com)) CoUninitialize();
++    FreeLibraryAndExitThread(module, 0);
+ }
+ 
+ static HRESULT WINAPI MMDevEnum_RegisterEndpointNotificationCallback(IMMDeviceEnumerator *iface, IMMNotificationClient *client)
+@@ -1569,11 +1738,24 @@
+     EnterCriticalSection(&g_notif_lock);
+ 
+     list_add_tail(&g_notif_clients, &wrapper->entry);
+-
+-    if(!g_notif_thread){
+-        g_notif_thread = CreateThread(NULL, 0, notif_thread_proc, NULL, 0, NULL);
+-        if(!g_notif_thread)
++    InterlockedIncrement(&miplay_subscribers);
++
++    if (!g_notif_thread)
++    {
++        HMODULE module;
++
++        g_notif_wakeup = CreateEventW(NULL, FALSE, FALSE, NULL);
++        if (g_notif_wakeup && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
++                                                (const WCHAR *)notif_thread_proc, &module))
++        {
++            if (!(g_notif_thread = CreateThread(NULL, 0, notif_thread_proc, module, 0, NULL))) FreeLibrary(module);
++        }
++        if (!g_notif_thread)
++        {
+             ERR("CreateThread failed: %lu\n", GetLastError());
++            if (g_notif_wakeup) CloseHandle(g_notif_wakeup);
++            g_notif_wakeup = NULL;
++        }
+     }
+ 
+     LeaveCriticalSection(&g_notif_lock);
+@@ -1585,6 +1767,7 @@
+ {
+     MMDevEnumImpl *This = impl_from_IMMDeviceEnumerator(iface);
+     struct NotificationClientWrapper *wrapper;
++    struct miplay_endpoint_change *change, *next;
+ 
+     TRACE("(%p)->(%p)\n", This, client);
+ 
+@@ -1597,6 +1780,17 @@
+         if(wrapper->client == client){
+             list_remove(&wrapper->entry);
+             free(wrapper);
++            if (!InterlockedDecrement(&miplay_subscribers))
++            {
++                EnterCriticalSection(&device_list_lock);
++                LIST_FOR_EACH_ENTRY_SAFE(change, next, &miplay_endpoint_changes, struct miplay_endpoint_change, entry)
++                {
++                    list_remove(&change->entry);
++                    free(change);
++                }
++                LeaveCriticalSection(&device_list_lock);
++                if (g_notif_wakeup) SetEvent(g_notif_wakeup);
++            }
+             LeaveCriticalSection(&g_notif_lock);
+             return S_OK;
+         }
+--- a/dlls/mmdevapi/mmdevapi_private.h
++++ b/dlls/mmdevapi/mmdevapi_private.h
+@@ -110,6 +110,8 @@
+     DWORD state;
+     GUID devguid;
+     WCHAR *drv_id;
++    BOOL miplay_synthetic;
++    BOOL miplay_present_in_scan;
+ 
+     struct list entry;
+ } MMDevice;

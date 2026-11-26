@@ -13,7 +13,7 @@ nonisolated enum DXMTReleaseArchive {
 
     static func entries(from listing: String) throws -> [Entry] {
         let lines = listing.split(whereSeparator: \.isNewline)
-        guard !lines.isEmpty, lines.count <= 2_000 else { throw DXMTReleaseFailure.invalid("组件归档为空或条目过多") }
+        guard !lines.isEmpty, lines.count <= 2_000 else { throw DXMTReleaseFailure.invalid(L10n.text("组件归档为空或条目过多")) }
         var result: [Entry] = []
         var paths = Set<String>()
         var total: Int64 = 0
@@ -21,7 +21,7 @@ nonisolated enum DXMTReleaseArchive {
             let fields = line.split(maxSplits: 8, whereSeparator: { $0 == " " || $0 == "\t" })
             guard fields.count == 9, let kind = fields[0].first, kind == "-" || kind == "d",
                   let size = Int64(fields[4]), size >= 0, size <= 256 * 1024 * 1024 else {
-                throw DXMTReleaseFailure.invalid("组件归档包含链接、特殊文件或无效条目")
+                throw DXMTReleaseFailure.invalid(L10n.text("组件归档包含链接、特殊文件或无效条目"))
             }
             let original = String(fields[8])
             var path = original.hasPrefix("./") ? String(original.dropFirst(2)) : original
@@ -30,9 +30,9 @@ nonisolated enum DXMTReleaseArchive {
             guard !path.isEmpty, !path.hasPrefix("/"), path.count <= 240,
                   path.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 47, 95].contains($0) }),
                   path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
-                  paths.insert(path).inserted else { throw DXMTReleaseFailure.invalid("组件归档路径无效或重复") }
+                  paths.insert(path).inserted else { throw DXMTReleaseFailure.invalid(L10n.text("组件归档路径无效或重复")) }
             total += size
-            guard total <= 512 * 1024 * 1024 else { throw DXMTReleaseFailure.invalid("组件归档展开体积过大") }
+            guard total <= 512 * 1024 * 1024 else { throw DXMTReleaseFailure.invalid(L10n.text("组件归档展开体积过大")) }
             result.append(Entry(path: original, regular: kind == "-", size: size))
         }
         return result
@@ -56,7 +56,7 @@ nonisolated enum DXMTReleaseArchive {
             if files.contains(where: { $0.path == unix }) { members["winemetal.so"] = unix }
             guard requiredWindows.allSatisfy({ members[$0] != nil }), members["winemetal.so"] != nil else { continue }
             let nvCount = optionalWindows.filter { members[$0] != nil }.count
-            guard nvCount == 0 || nvCount == 2 else { throw DXMTReleaseFailure.invalid("发布包中的 NV 扩展不完整") }
+            guard nvCount == 0 || nvCount == 2 else { throw DXMTReleaseFailure.invalid(L10n.text("发布包中的 NV 扩展不完整")) }
             for name in ["LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING"] {
                 let path = root + name
                 if files.contains(where: { $0.path == path }) { members[name] = path }
@@ -64,7 +64,7 @@ nonisolated enum DXMTReleaseArchive {
             packages.append(members)
         }
         guard packages.count == 1, let package = packages.first else {
-            throw DXMTReleaseFailure.invalid("发布包中未找到唯一且完整的 x86_64 DXMT 组件")
+            throw DXMTReleaseFailure.invalid(L10n.text("发布包中未找到唯一且完整的 x86_64 DXMT 组件"))
         }
         return package
     }
@@ -90,7 +90,7 @@ nonisolated enum DXMTReleaseArchive {
             let values = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard values.isRegularFile == true, values.isSymbolicLink != true,
                   source.resolvingSymlinksInPath().path.hasPrefix(extracted.resolvingSymlinksInPath().path + "/") else {
-                throw DXMTReleaseFailure.invalid("解压后的组件文件越界或不是普通文件")
+                throw DXMTReleaseFailure.invalid(L10n.text("解压后的组件文件越界或不是普通文件"))
             }
             try fm.copyItem(at: source, to: flat.appendingPathComponent(name))
         }

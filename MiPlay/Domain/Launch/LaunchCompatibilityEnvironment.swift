@@ -5,6 +5,8 @@
 //  Created by Steve Tan on 2026/10/5.
 //
 
+import CryptoKit
+import Darwin
 import Foundation
 
 // Source: Architecture Design -> Service Contract -> LaunchOrchestrator
@@ -39,7 +41,14 @@ enum LaunchCompatibilityEnvironment {
         let cleansWebviewRegistry: Bool
         let requiresVendorExtensions: Bool
         let usesStarRailVendorRegistry: Bool
-        let usesStarRailNetworkWindow: Bool
+        let supportsNativeDualSenseHaptics: Bool
+        let requiresDInputCompatibility: Bool
+        let directX12LaunchArgument: String?
+
+        func directX12Argument(renderer: GameRenderer, requested: Bool) -> String? {
+            guard requested, renderer == .gptk else { return nil }
+            return directX12LaunchArgument
+        }
     }
 
     nonisolated static func profile(for gameType: GameType) -> GameLaunchProfile {
@@ -47,15 +56,20 @@ enum LaunchCompatibilityEnvironment {
         case .genshinImpact:
             return .init(route: .steamStub, stagesGameDriver: true, cleansWebviewRegistry: false,
                          requiresVendorExtensions: false, usesStarRailVendorRegistry: false,
-                         usesStarRailNetworkWindow: false)
+                         supportsNativeDualSenseHaptics: true, requiresDInputCompatibility: false,
+                         directX12LaunchArgument: nil)
         case .honkaiStarRail:
+            // Keep Sony's native Bluetooth input while Star Rail's DirectInput
+            // compatibility with the USB haptics bridge needs further sampling.
             return .init(route: .jadeite, stagesGameDriver: false, cleansWebviewRegistry: true,
                          requiresVendorExtensions: true, usesStarRailVendorRegistry: true,
-                         usesStarRailNetworkWindow: true)
+                         supportsNativeDualSenseHaptics: false, requiresDInputCompatibility: true,
+                         directX12LaunchArgument: nil)
         case .zenlessZoneZero:
             return .init(route: .steamStub, stagesGameDriver: true, cleansWebviewRegistry: true,
                          requiresVendorExtensions: false, usesStarRailVendorRegistry: false,
-                         usesStarRailNetworkWindow: false)
+                         supportsNativeDualSenseHaptics: true, requiresDInputCompatibility: false,
+                         directX12LaunchArgument: "-use-d3d12")
         }
     }
 
@@ -88,10 +102,12 @@ enum LaunchCompatibilityEnvironment {
     struct StagedGameFile: Sendable, Equatable {
         var originalURL: URL
         var backupURL: URL
+        var gameDirectoryURL: URL?
 
-        nonisolated init(originalURL: URL, backupURL: URL) {
+        nonisolated init(originalURL: URL, backupURL: URL, gameDirectoryURL: URL? = nil) {
             self.originalURL = originalURL
             self.backupURL = backupURL
+            self.gameDirectoryURL = gameDirectoryURL
         }
     }
 
@@ -105,16 +121,6 @@ enum LaunchCompatibilityEnvironment {
             self.program = program
             self.arguments = arguments
         }
-    }
-
-    /// A named `.app` bundle launched through LaunchServices so the game
-    /// process chain registers under the game's own name in the Dock and the
-    /// Force Quit window. The GameLauncher entry writes the game's output and
-    /// exit status to the two files below.
-    struct LaunchAppBundle: Sendable, Equatable {
-        var bundleURL: URL
-        var logURL: URL
-        var statusURL: URL
     }
 
     nonisolated private static let rendererFileNames = ["d3d10core.dll", "d3d11.dll", "dxgi.dll"]
@@ -162,14 +168,6 @@ enum LaunchCompatibilityEnvironment {
         return "appSupportRuntimeAssets"
     }
 
-    /// 官方游戏图标的缓存位置（`GameIconProvider` 下载并转换，bundle 组装时读取）。
-    /// 始终落在可写的 App Support 目录，不会写进应用包。
-    nonisolated static func iconCacheURL(for gameType: GameType, assetRootURL: URL = defaultAssetRootURL()) -> URL {
-        assetRootURL
-            .appendingPathComponent("GameIcons", isDirectory: true)
-            .appendingPathComponent("\(gameType.rawValue).icns", isDirectory: false)
-    }
-
     // MARK: - Staging
 
     nonisolated static func stage(
@@ -180,6 +178,7 @@ enum LaunchCompatibilityEnvironment {
         assetRootURL: URL = resolvedAssetSourceRootURL(),
         enableVendorExtensions: Bool = false,
         stageRenderer: Bool = true,
+        gameFileLease: GameInstallationLease? = nil,
         fileManager: FileManager = .default
     ) -> StagingResult {
         var stagedFileCount = 0
@@ -297,19 +296,39 @@ enum LaunchCompatibilityEnvironment {
 
         }
 
-        // 5. The game-bundled Vulkan runtime loader conflicts with the DXMT
-        // renderer; it is moved aside for the launch and restored on exit.
-        if let relativePath = bundledVulkanRelativePath(for: gameType) {
-            let vulkanURL = gameDirectory.appendingPathComponent(relativePath)
-            let backupURL = URL(fileURLWithPath: vulkanURL.path + ".bak")
-            if fileManager.fileExists(atPath: vulkanURL.path) {
-                try? fileManager.removeItem(at: backupURL)
-                if (try? fileManager.moveItem(at: vulkanURL, to: backupURL)) != nil {
-                    stagedGameFiles.append(StagedGameFile(originalURL: vulkanURL, backupURL: backupURL))
+        // 5. Move conflicting game helpers aside for this session. A previous
+        // backup must survive a failed or interrupted launch.
+        let suffix = ".miplay-launch-bak"
+        let gameRoot = gameDirectory.resolvingSymlinksInPath()
+        for relativePath in temporaryGameFilePaths(for: gameType) {
+            let original = gameRoot.appendingPathComponent(relativePath)
+            let backup = URL(fileURLWithPath: original.path + suffix)
+            var attemptedMove = false
+            do {
+                let originalStamp = try LaunchFileStamp.read(at: original)
+                let backupStamp = try LaunchFileStamp.read(at: backup)
+                if let originalStamp {
+                    guard backupStamp == nil else { throw POSIXError(.EEXIST) }
+                    if let gameFileLease {
+                        guard gameFileLease.access == .install, gameFileLease.matches(gameRoot) else { throw POSIXError(.EACCES) }
+                    }
+                    attemptedMove = true
+                    try moveGameFile(from: original, to: backup, expected: originalStamp, gameDirectory: gameRoot,
+                                     allowExFATRenameFallback: gameFileLease?.access == .install)
+                    stagedGameFiles.append(.init(originalURL: original, backupURL: backup, gameDirectoryURL: gameRoot))
                     stagedFileCount += 1
+                } else if backupStamp != nil {
+                    guard gameType == .honkaiStarRail else { throw POSIXError(.EEXIST) }
+                    stagedGameFiles.append(.init(originalURL: original, backupURL: backup, gameDirectoryURL: gameRoot))
                 }
-            } else if fileManager.fileExists(atPath: backupURL.path) {
-                stagedGameFiles.append(StagedGameFile(originalURL: vulkanURL, backupURL: backupURL))
+            } catch {
+                missingAssetNames.append(relativePath)
+                // A rename can commit before the directory flush reports an
+                // error. Keep that file in the session's rollback work.
+                if attemptedMove, (try? LaunchFileStamp.read(at: original)) == nil,
+                   (try? LaunchFileStamp.read(at: backup)) != nil {
+                    stagedGameFiles.append(.init(originalURL: original, backupURL: backup, gameDirectoryURL: gameRoot))
+                }
             }
         }
 
@@ -360,101 +379,116 @@ enum LaunchCompatibilityEnvironment {
         )
     }
 
-    /// Best-effort restore of the game files staged aside for the launch.
+    /// Return unfinished work so the session retains its recovery guard.
+    @discardableResult
     nonisolated static func restore(
         _ stagedGameFiles: [StagedGameFile],
         fileManager: FileManager = .default
-    ) {
+    ) -> [StagedGameFile] {
+        var unresolved: [StagedGameFile] = []
         for file in stagedGameFiles {
-            guard !fileManager.fileExists(atPath: file.originalURL.path),
-                  fileManager.fileExists(atPath: file.backupURL.path) else { continue }
-            try? fileManager.moveItem(at: file.backupURL, to: file.originalURL)
+            do {
+                guard let backup = try LaunchFileStamp.read(at: file.backupURL) else {
+                    if try LaunchFileStamp.read(at: file.originalURL) == nil { unresolved.append(file) }
+                    continue
+                }
+                try moveGameFile(from: file.backupURL, to: file.originalURL, expected: backup,
+                                 gameDirectory: file.gameDirectoryURL)
+            } catch {
+                unresolved.append(file)
+            }
+        }
+        return unresolved
+    }
+
+    /// The same installation lease covers verification, staging and rollback.
+    nonisolated static func requiresGameFileWriteLease(gameType: GameType, gameDirectory: URL) -> Bool {
+        if gameType == .honkaiStarRail { return true }
+        let root = gameDirectory.resolvingSymlinksInPath()
+        return temporaryGameFilePaths(for: gameType).contains {
+            let original = root.appendingPathComponent($0)
+            return ["", ".miplay-launch-bak", ".bak"].contains { suffix in
+                var info = stat()
+                return lstat(original.path + suffix, &info) == 0
+            }
         }
     }
 
-    // MARK: - Named app bundle（Dock / 强制退出中的游戏身份）
-
-    /// Creates or refreshes the per-game `.app` bundle used for the
-    /// LaunchServices launch. The bundle carries the game's display name and a
-    /// GameLauncher entry (shipped in Resources) that execs the managed Wine
-    /// runtime. Every write is idempotent; a missing launcher resource or a
-    /// failed write returns nil and the caller falls back to the direct spawn.
-    nonisolated static func prepareAppBundle(
-        gameType: GameType,
-        assetRootURL: URL = defaultAssetRootURL(),
-        launcherResourceURL: URL? = Bundle.main.url(forResource: "GameLauncher", withExtension: nil),
-        fileManager: FileManager = .default
-    ) -> LaunchAppBundle? {
-        guard let launcherResourceURL,
-              fileManager.fileExists(atPath: launcherResourceURL.path) else { return nil }
-
-        let executableName = gameType.rawValue
-        let launchRootURL = assetRootURL.deletingLastPathComponent()
-            .appendingPathComponent("LaunchApps", isDirectory: true)
-        let bundleURL = launchRootURL.appendingPathComponent("\(executableName).app", isDirectory: true)
-        let contentsURL = bundleURL.appendingPathComponent("Contents", isDirectory: true)
-        let macOSURL = contentsURL.appendingPathComponent("MacOS", isDirectory: true)
-        let resourcesURL = contentsURL.appendingPathComponent("Resources", isDirectory: true)
-
-        do {
-            try fileManager.createDirectory(at: macOSURL, withIntermediateDirectories: true)
-            try fileManager.createDirectory(at: resourcesURL, withIntermediateDirectories: true)
-
-            let executableURL = macOSURL.appendingPathComponent(executableName)
-            // 每次启动都会重建 bundle；入口程序没变（大小 + 修改时间一致）时不重复拷贝。
-            if !isSameFileIdentity(launcherResourceURL, executableURL, fileManager: fileManager) {
-                try? fileManager.removeItem(at: executableURL)
-                try fileManager.copyItem(at: launcherResourceURL, to: executableURL)
+    /// Only consult the old, non-namespaced Vulkan backup if this installation
+    /// has neither its original file nor a newer MiPlay backup.
+    nonisolated static func pendingGameFileRestorations(gameType: GameType, gameDirectory: URL) -> [StagedGameFile] {
+        let root = gameDirectory.resolvingSymlinksInPath()
+        return temporaryGameFilePaths(for: gameType).flatMap { relativePath -> [StagedGameFile] in
+            let original = root.appendingPathComponent(relativePath)
+            func candidate(_ suffix: String) -> StagedGameFile? {
+                let backup = URL(fileURLWithPath: original.path + suffix)
+                var info = stat()
+                guard lstat(backup.path, &info) == 0 else { return nil }
+                return StagedGameFile(originalURL: original, backupURL: backup, gameDirectoryURL: root)
             }
-            try fileManager.setAttributes(
-                [.posixPermissions: 0o755],
-                ofItemAtPath: executableURL.path
-            )
-
-            let infoPlist: [String: Any] = [
-                "CFBundleInfoDictionaryVersion": "6.0",
-                "CFBundleName": gameType.displayName,
-                "CFBundleDisplayName": gameType.displayName,
-                "CFBundleExecutable": executableName,
-                "CFBundleIdentifier": "dev.miplay.game.\(executableName)",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-                "LSApplicationCategoryType": "public.app-category.games",
-            ]
-            var plist = infoPlist
-            // 官方图标（若有缓存）：由 `GameIconProvider` 从 HoYoPlay API 获取并
-            // 转成 .icns，这里只负责把它挂进 bundle。
-            let iconName = "AppIcon"
-            let bundleIconURL = resourcesURL.appendingPathComponent("\(iconName).icns")
-            let cachedIconURL = iconCacheURL(for: gameType, assetRootURL: assetRootURL)
-            if fileManager.fileExists(atPath: cachedIconURL.path) {
-                plist["CFBundleIconFile"] = iconName
-                if !isSameFileIdentity(cachedIconURL, bundleIconURL, fileManager: fileManager) {
-                    try? fileManager.removeItem(at: bundleIconURL)
-                    try? fileManager.copyItem(at: cachedIconURL, to: bundleIconURL)
-                }
-            } else {
-                plist["CFBundleIconFile"] = nil
+            if gameType == .honkaiStarRail {
+                var suffixes = [".miplay-launch-bak", ".yaagl-cx-bak"]
+                if relativePath.hasSuffix("vulkan-1.dll") { suffixes.append(".bak") }
+                return suffixes.compactMap(candidate)
             }
-            let plistData = try PropertyListSerialization.data(
-                fromPropertyList: plist,
-                format: .xml,
-                options: 0
-            )
-            let plistURL = contentsURL.appendingPathComponent("Info.plist")
-            if (try? Data(contentsOf: plistURL)) != plistData {
-                try plistData.write(to: plistURL, options: .atomic)
-            }
-
-            return LaunchAppBundle(
-                bundleURL: bundleURL,
-                logURL: resourcesURL.appendingPathComponent("launch.log"),
-                statusURL: resourcesURL.appendingPathComponent("launch.status")
-            )
-        } catch {
-            return nil
+            if let managed = candidate(".miplay-launch-bak") { return [managed] }
+            var info = stat()
+            guard lstat(original.path, &info) != 0, errno == ENOENT,
+                  let legacy = candidate(".bak") else { return [] }
+            return [legacy]
         }
+    }
+
+    nonisolated static func restoreGameFilesBeforeVerification(gameType: GameType, gameDirectory: URL) throws -> Bool {
+        try !restoreGameFilePathsBeforeVerification(gameType: gameType, gameDirectory: gameDirectory).isEmpty
+    }
+
+    /// A caller holding the exclusive installation lease can omit these exact
+    /// verified files from a subsequent official repair download.
+    nonisolated static func restoreGameFilePathsBeforeVerification(gameType: GameType, gameDirectory: URL) throws -> Set<String> {
+        let pending = pendingGameFileRestorations(gameType: gameType, gameDirectory: gameDirectory)
+        guard !pending.isEmpty else { return [] }
+        guard Set(pending.map(\.originalURL)).count == pending.count else { throw POSIXError(.EEXIST) }
+        let root = gameDirectory.resolvingSymlinksInPath()
+        let manifest = root.appendingPathComponent("pkg_version")
+        guard let manifestStamp = try LaunchFileStamp.read(at: manifest) else { throw POSIXError(.ENOENT) }
+        let entries = try VersionChecker.parsePkgVersion(Data(contentsOf: manifest))
+        var verified: [(StagedGameFile, LaunchFileStamp, String)] = []
+        for file in pending {
+            let legacyVulkan = gameType != .honkaiStarRail && file.backupURL.pathExtension == "bak"
+            guard try LaunchFileStamp.read(at: file.originalURL) == nil else {
+                throw FileIntegrityVerifier.VerificationError.readFailed(file.originalURL.path)
+            }
+            // Older launchers used a generic .bak name. A stale, unrelated
+            // backup stays in place so integrity verification can offer repair.
+            if legacyVulkan {
+                var info = stat()
+                guard lstat(file.backupURL.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
+            }
+            guard let stamp = try LaunchFileStamp.read(at: file.backupURL) else { throw POSIXError(.ENOENT) }
+            let relativePath = String(file.originalURL.path.dropFirst(root.path.count + 1))
+            let matches = entries.filter { $0.remoteName == relativePath }
+            guard matches.count == 1, let entry = matches.first, entry.fileSize > 0,
+                  stamp.size == UInt64(entry.fileSize) else {
+                if legacyVulkan { continue }
+                throw FileIntegrityVerifier.VerificationError.readFailed(file.backupURL.path)
+            }
+            let hasher = try StreamingFileHasher<Insecure.MD5>(path: file.backupURL.path)
+            defer { hasher.close() }
+            let hash = try hasher.hash(length: stamp.size + 1)
+            guard try LaunchFileStamp.read(at: file.backupURL) == stamp else { throw POSIXError(.ESTALE) }
+            guard hash.bytes == stamp.size, hash.digest == entry.md5.lowercased() else {
+                if legacyVulkan { continue }
+                throw FileIntegrityVerifier.VerificationError.readFailed(file.backupURL.path)
+            }
+            verified.append((file, stamp, relativePath))
+        }
+        guard try LaunchFileStamp.read(at: manifest) == manifestStamp else { throw POSIXError(.ESTALE) }
+        for (file, stamp, _) in verified {
+            try moveGameFile(from: file.backupURL, to: file.originalURL, expected: stamp, gameDirectory: root,
+                             allowExFATRenameFallback: true)
+        }
+        return Set(verified.map { $0.2 })
     }
 
     // MARK: - Launch resolution
@@ -467,22 +501,33 @@ enum LaunchCompatibilityEnvironment {
         gameType: GameType,
         executablePath: String,
         prefixURL: URL,
+        renderer: GameRenderer = .dxmt,
+        useDirectX12: Bool = false,
         fileManager: FileManager = .default
     ) -> LaunchInvocation {
+        // YAAGL nap/program-launch-game.ts (780ef1a, 2026-11-19): only
+        // ZZZ advertises D3D12. Pass its flag to the game, after any wrapper.
+        let graphicsArguments = profile(for: gameType)
+            .directX12Argument(renderer: renderer, requested: useDirectX12)
+            .map { [$0] } ?? []
         let steamStubURL = prefixURL.appendingPathComponent("drive_c/windows/system32/steam.exe")
         if usesSteamCompatibilityStub(for: gameType),
            fileManager.fileExists(atPath: steamStubURL.path) {
             return LaunchInvocation(
                 program: "C:\\windows\\system32\\steam.exe",
-                arguments: [windowsPath(for: executablePath)]
+                arguments: [windowsPath(for: executablePath)] + graphicsArguments
             )
         }
         if profile(for: gameType).route == .jadeite {
-            return LaunchInvocation(program: windowsPath(for: jadeiteDirectory(prefixURL: prefixURL).appendingPathComponent("jadeite.exe").path), arguments: [windowsPath(for: executablePath)])
+            let launcher = jadeiteDirectory(prefixURL: prefixURL).appendingPathComponent("jadeite.exe")
+            return LaunchInvocation(
+                program: windowsPath(for: launcher.path),
+                arguments: [windowsPath(for: executablePath), "--", "-disable-gpu-skinning"] + graphicsArguments
+            )
         }
         return LaunchInvocation(
             program: executablePath,
-            arguments: cloudLaunchArguments(for: gameType)
+            arguments: cloudLaunchArguments(for: gameType) + graphicsArguments
         )
     }
 
@@ -510,7 +555,7 @@ enum LaunchCompatibilityEnvironment {
         case .jadeite: required = jadeiteFileNames
         case .steamStub: required = ["steam64.exe", "steam32.exe", "lsteamclient64.dll", "lsteamclient32.dll"]
         }
-        return staging.missingAssetNames.filter { required.contains($0) }
+        return staging.missingAssetNames.filter { required.contains($0) || temporaryGameFilePaths(for: gameType).contains($0) }
     }
 
     /// 直启需要的附加参数（目前只有原神使用；对照 YAAGL 的 `config.bat`）。
@@ -548,6 +593,71 @@ enum LaunchCompatibilityEnvironment {
 
     // MARK: - Private
 
+    nonisolated private static func temporaryGameFilePaths(for gameType: GameType) -> [String] {
+        bundledVulkanRelativePath(for: gameType).map { [$0] } ?? []
+    }
+
+    nonisolated private static func moveGameFile(from source: URL, to destination: URL,
+                                                expected: LaunchFileStamp,
+                                                gameDirectory: URL? = nil,
+                                                allowExFATRenameFallback: Bool = false) throws {
+        let parent = source.deletingLastPathComponent()
+        guard destination.deletingLastPathComponent() == parent else { throw POSIXError(.EINVAL) }
+        let root = gameDirectory ?? parent
+        guard parent.path == root.path || parent.path.hasPrefix(root.path + "/"),
+              let canonical = realpath(root.path, nil) else { throw POSIXError(.EINVAL) }
+        defer { free(canonical) }
+        // Foundation preserves the system /var alias. Canonicalize only the
+        // authorized root, then refuse symlinked directories within the game.
+        var directory = open(canonical, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(directory) }
+        let components = parent.path.dropFirst(root.path.count).split(separator: "/")
+        for component in components {
+            guard component != ".", component != ".." else { throw POSIXError(.EINVAL) }
+            let child = openat(directory, String(component), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            guard child >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            close(directory)
+            directory = child
+        }
+        var ownedParent = stat(), currentParent = stat()
+        guard fstat(directory, &ownedParent) == 0, stat(parent.path, &currentParent) == 0,
+              ownedParent.st_dev == currentParent.st_dev, ownedParent.st_ino == currentParent.st_ino else {
+            throw POSIXError(.ESTALE)
+        }
+        var value = stat()
+        guard fstatat(directory, source.lastPathComponent, &value, AT_SYMLINK_NOFOLLOW) == 0,
+              try LaunchFileStamp(value) == expected else { throw POSIXError(.ESTALE) }
+        if renameatx_np(directory, source.lastPathComponent, directory, destination.lastPathComponent, UInt32(RENAME_EXCL)) != 0 {
+            let renameError = errno
+            var volume = statfs()
+            guard allowExFATRenameFallback, renameError == ENOTSUP, fstatfs(directory, &volume) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: renameError) ?? .EIO)
+            }
+            let fileSystem = withUnsafeBytes(of: &volume.f_fstypename) {
+                String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+            }
+            guard fileSystem == "exfat" else { throw POSIXError(.ENOTSUP) }
+            // exFAT cannot perform RENAME_EXCL. Callers hold the exclusive
+            // installation lease through both staging and restoration, so
+            // cooperating game writers cannot create the target between checks.
+            guard fstatat(directory, destination.lastPathComponent, &value, AT_SYMLINK_NOFOLLOW) != 0 else {
+                throw POSIXError(.EEXIST)
+            }
+            guard errno == ENOENT,
+                  fstatat(directory, source.lastPathComponent, &value, AT_SYMLINK_NOFOLLOW) == 0,
+                  try LaunchFileStamp(value) == expected,
+                  stat(parent.path, &currentParent) == 0,
+                  ownedParent.st_dev == currentParent.st_dev, ownedParent.st_ino == currentParent.st_ino else {
+                throw POSIXError(.ESTALE)
+            }
+            guard renameat(directory, source.lastPathComponent, directory, destination.lastPathComponent) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        guard fsync(directory) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
     nonisolated private static func bundledVulkanRelativePath(for gameType: GameType) -> String? {
         switch gameType {
         case .genshinImpact: return "YuanShen_Data/Plugins/vulkan-1.dll"
@@ -556,7 +666,7 @@ enum LaunchCompatibilityEnvironment {
         }
     }
 
-    nonisolated private static func windowsPath(for unixPath: String) -> String {
+    nonisolated static func windowsPath(for unixPath: String) -> String {
         "Z:" + unixPath.replacingOccurrences(of: "/", with: "\\")
     }
 
@@ -588,7 +698,7 @@ enum LaunchCompatibilityEnvironment {
     }
 
     /// 源与目标的（大小 + 修改时间）一致即视为同一版本文件。
-    nonisolated private static func isSameFileIdentity(_ firstURL: URL, _ secondURL: URL, fileManager: FileManager) -> Bool {
+    nonisolated static func isSameFileIdentity(_ firstURL: URL, _ secondURL: URL, fileManager: FileManager) -> Bool {
         guard let first = try? fileManager.attributesOfItem(atPath: firstURL.path),
               let second = try? fileManager.attributesOfItem(atPath: secondURL.path),
               let firstSize = first[.size] as? UInt64,
