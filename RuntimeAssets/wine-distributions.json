@@ -1,77 +1,30 @@
 {
   "schemaVersion": 1,
-  "defaultTag": "wine-crossover-11.0-1-signed",
-  "cdc": {
-    "legacyTargetTag": "wineforge-11.22-0.6.0.9",
-    "wineForgeBaselineTag": "wineforge-11.22-0.6.0.9"
-  },
+  "defaultTag": "wineforge-11.22-0.6.0.9",
   "defaultTagsByFamily": {
-    "crossover": "wine-crossover-11.0-1-signed",
     "wineforge": "wineforge-11.22-0.6.0.9"
   },
   "distributions": {
-    "wine-crossover-11.0-1-signed": {
-      "family": "crossover",
-      "selectionID": "stable",
-      "displayName": "稳定版 11.0-1",
-      "selectable": true,
-      "source": {
-        "id": "officialGitHub",
-        "repository": "yaagl/anime-game-wine",
-        "releaseTag": "wine-crossover-11.0-1-signed",
-        "strategy": "githubReleaseMetadata",
-        "redirectHosts": ["objects.githubusercontent.com", "release-assets.githubusercontent.com"]
-      },
-      "asset": {
-        "name": "wine-crossover-11.0-1-osx64-signed.tar.xz",
-        "size": 456021524,
-        "sha256": "89fa7e90fb626523a90d5867a03c6be785d017176739c6320a3b86c7838c3a35"
-      },
-      "archive": {
-        "kind": "tarXZ",
-        "enginePath": "wine"
-      },
-      "supportsColdStorage": false
-    },
-    "wine-11-22-alpha1": {
-      "family": "yaagl",
-      "selectionID": "wine1122ARM64",
-      "displayName": "wine-11-22-alpha1",
-      "selectable": false,
-      "minimumMacOS": {"major": 26, "minor": 4, "patch": 0},
-      "nativeArchitecture": "arm64",
-      "usesARM64Graphics": true,
-      "source": {
-        "id": "officialGitHub",
-        "repository": "yaagl/anime-game-wine",
-        "releaseTag": "wine-11-22-alpha1",
-        "strategy": "pinnedAsset",
-        "redirectHosts": ["objects.githubusercontent.com", "release-assets.githubusercontent.com"]
-      },
-      "asset": {
-        "name": "wine-11.22-alpha-1-arm64.tar.xz",
-        "size": 106382964,
-        "sha256": "45480533a1b4bb7cbf6d1dc2ae05dee4546b2e655dd064b661621c3efd506ba1"
-      },
-      "archive": {
-        "kind": "tarXZ",
-        "enginePath": "wine"
-      },
-      "supportsColdStorage": false
-    },
     "wineforge-11.22-0.6.0.9": {
       "family": "wineforge",
       "selectionID": "wine1122X86_64",
       "displayName": "Wine 11.22 x86_64（WineForge）",
       "selectable": true,
-      "minimumMacOS": {"major": 26, "minor": 0, "patch": 0},
+      "minimumMacOS": {
+        "major": 26,
+        "minor": 0,
+        "patch": 0
+      },
       "nativeArchitecture": "x86_64",
       "source": {
         "id": "wineForgeGitHub",
         "repository": "Alien4042x/WineForge",
         "releaseTag": "0.6.0.9",
         "strategy": "pinnedAsset",
-        "redirectHosts": ["objects.githubusercontent.com", "release-assets.githubusercontent.com"]
+        "redirectHosts": [
+          "objects.githubusercontent.com",
+          "release-assets.githubusercontent.com"
+        ]
       },
       "asset": {
         "name": "WineForge.dmg",
@@ -85,13 +38,140 @@
         "teamID": "58HZ49VDDX"
       },
       "supportsColdStorage": true,
-      "officialArchiveCacheName": "WineForge-11.22-official.dmg",
-      "differential": {
-        "baselineTag": "wine-crossover-11.0-1-signed",
-        "name": "WineForge-11.22-4KiB.cdc.zst",
-        "size": 140144979,
-        "sha256": "238ae9a3dccbae66fff6aa68985cdbd37159f59fb636e3410b4a861563b21c30"
-      }
+      "officialArchiveCacheName": "WineForge-11.22-official.dmg"
+    },
+    "wine-11-22-alpha1": {
+      "family": "yaagl",
+      "selectionID": "wine1122ARM64",
+      "displayName": "Wine 11.22 Alpha 1（ARM64 + CrossArch，实验性）",
+      "selectable": true,
+      "minimumMacOS": {
+        "major": 26,
+        "minor": 4,
+        "patch": 0
+      },
+      "nativeArchitecture": "arm64",
+      "usesARM64Graphics": true,
+      "source": {
+        "id": "officialGitHub",
+        "repository": "yaagl/anime-game-wine",
+        "releaseTag": "wine-11-22-alpha1",
+        "strategy": "pinnedAsset",
+        "redirectHosts": [
+          "objects.githubusercontent.com",
+          "release-assets.githubusercontent.com"
+        ]
+      },
+      "asset": {
+        "name": "wine-11.22-alpha-1-arm64.tar.xz",
+        "size": 106382964,
+        "sha256": "45480533a1b4bb7cbf6d1dc2ae05dee4546b2e655dd064b661621c3efd506ba1"
+      },
+      "archive": {
+        "kind": "tarXZ",
+        "enginePath": "wine"
+      },
+      "supportsColdStorage": false
+    },
+    "wineforge-12.0-rc2-0.6.11": {
+      "family": "wineforge",
+      "selectionID": "wine120rc2X86_64",
+      "displayName": "Wine 12.0-rc2 x86_64（WineForge）",
+      "selectable": true,
+      "minimumMacOS": {
+        "major": 26,
+        "minor": 0,
+        "patch": 0
+      },
+      "nativeArchitecture": "x86_64",
+      "source": {
+        "id": "wineForgeGitHub",
+        "repository": "Alien4042x/WineForge",
+        "releaseTag": "0.6.11",
+        "strategy": "pinnedAsset",
+        "redirectHosts": [
+          "objects.githubusercontent.com",
+          "release-assets.githubusercontent.com"
+        ]
+      },
+      "asset": {
+        "name": "WineForge.dmg",
+        "size": 236586821,
+        "sha256": "a66c848303c456d17956722475b7817425be3bd124a5ed2cdc74881972b8b401"
+      },
+      "archive": {
+        "kind": "diskImage",
+        "appPath": "WineForge.app",
+        "enginePath": "Contents/Resources/Engine/WineForgeCore",
+        "teamID": "58HZ49VDDX"
+      },
+      "supportsColdStorage": true,
+      "officialArchiveCacheName": "WineForge-12.0-rc2-official.dmg"
+    },
+    "cxpreview-1123-arm64": {
+      "family": "cxpreview",
+      "selectionID": "cxPreview1123ARM64",
+      "displayName": "CrossOver Wine 11.23（ARM64 · CrossArch · GPTK，实验性）",
+      "selectable": true,
+      "minimumMacOS": {
+        "major": 27,
+        "minor": 0,
+        "patch": 0
+      },
+      "nativeArchitecture": "arm64",
+      "usesARM64Graphics": true,
+      "source": {
+        "id": "localBuild",
+        "repository": "MathiasKowoll/MacGameFix",
+        "releaseTag": "v2.1.0",
+        "strategy": "pinnedAsset",
+        "redirectHosts": []
+      },
+      "asset": {
+        "name": "wine-source-crossover-preview-20261211.tar.xz",
+        "size": 49341452,
+        "sha256": "19d0b30d10adb560dc51ef66a08d79e9dc932ea11a7e7e4824fbb3e744404b8b"
+      },
+      "archive": {
+        "kind": "tarXZ",
+        "enginePath": "wine"
+      },
+      "supportsColdStorage": true
+    },
+    "metalsharp-16-arm64": {
+      "family": "metalsharp",
+      "selectionID": "metalSharp16ARM64",
+      "displayName": "MetalSharp Wine 16.0（ARM64 · CrossArch，实验性）",
+      "selectable": true,
+      "minimumMacOS": {
+        "major": 27,
+        "minor": 0,
+        "patch": 0
+      },
+      "nativeArchitecture": "arm64",
+      "usesARM64Graphics": true,
+      "source": {
+        "id": "officialGitHub",
+        "repository": "metalsharp/MetalSharp-Wine",
+        "releaseTag": "v16.0",
+        "strategy": "pinnedAsset",
+        "redirectHosts": [
+          "objects.githubusercontent.com",
+          "release-assets.githubusercontent.com"
+        ]
+      },
+      "asset": {
+        "name": "MetalSharp-Wine-16.0-arm64.zip",
+        "size": 1591293597,
+        "sha256": "df8a2f93ec853f5a87065ced30041900238e8be8a7bac155476d0621c8bd9dc1"
+      },
+      "archive": {
+        "kind": "signedZip",
+        "appPath": "MetalSharp-Wine.app",
+        "enginePath": "Contents",
+        "teamID": "TQK8H7V7RP"
+      },
+      "supportsColdStorage": false
     }
   }
 }

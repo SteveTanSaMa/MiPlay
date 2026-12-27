@@ -15,6 +15,7 @@ nonisolated public enum LaunchRecoveryKind: String, Codable, Sendable {
     case graphicsComponents
     case diskSpace
     case systemCompatibility
+    case networkPreparation
     case pendingUpdate
     case cleanup
     case process
@@ -24,6 +25,8 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
     public let id: String
     public let type: GameType
     public var location: GameLocation?
+    public var clientRegion: GameClientRegion
+    private var alternateClientLocations: [String: GameLocation]
     public var state: GameBusinessState
     public var version: String?
     public var lastIntegrity: IntegritySummary?
@@ -39,7 +42,21 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
         get { location?.lastKnownPath }
         set {
             location = newValue.map { GameLocation.migrationRequired(gameID: id, path: $0) }
+            clientRegion = .unknown
         }
+    }
+
+    /// The active authorization also lives in `location` so existing launch
+    /// and download operations continue to have a single directory binding.
+    nonisolated public var savedClientLocations: [GameClientRegion: GameLocation] {
+        var locations: [GameClientRegion: GameLocation] = [:]
+        for (key, saved) in alternateClientLocations {
+            if let region = GameClientRegion(rawValue: key), saved.gameID == id, saved.bookmarkData != nil {
+                locations[region] = saved
+            }
+        }
+        if let location, location.gameID == id, location.bookmarkData != nil { locations[clientRegion] = location }
+        return locations
     }
 
     nonisolated public init(
@@ -76,6 +93,7 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
         id: String,
         type: GameType,
         location: GameLocation?,
+        clientRegion: GameClientRegion = .unknown,
         state: GameBusinessState,
         version: String?,
         lastIntegrity: IntegritySummary? = nil,
@@ -89,6 +107,8 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
         self.id = id
         self.type = type
         self.location = location
+        self.clientRegion = clientRegion
+        self.alternateClientLocations = [:]
         self.state = state
         self.version = version
         self.lastIntegrity = lastIntegrity
@@ -111,6 +131,8 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
         } else {
             location = nil
         }
+        clientRegion = try container.decodeIfPresent(GameClientRegion.self, forKey: .clientRegion) ?? .unknown
+        alternateClientLocations = try container.decodeIfPresent([String: GameLocation].self, forKey: .alternateClientLocations) ?? [:]
         state = try container.decodeIfPresent(GameBusinessState.self, forKey: .state) ?? .notInstalled
         version = try container.decodeIfPresent(String.self, forKey: .version)
         lastIntegrity = try container.decodeIfPresent(IntegritySummary.self, forKey: .lastIntegrity)
@@ -128,6 +150,10 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
         try container.encode(id, forKey: .id)
         try container.encode(type, forKey: .type)
         try container.encodeIfPresent(location, forKey: .location)
+        if clientRegion != .unknown { try container.encode(clientRegion, forKey: .clientRegion) }
+        if !alternateClientLocations.isEmpty {
+            try container.encode(alternateClientLocations, forKey: .alternateClientLocations)
+        }
         try container.encode(state, forKey: .state)
         try container.encodeIfPresent(version, forKey: .version)
         try container.encodeIfPresent(lastIntegrity, forKey: .lastIntegrity)
@@ -140,7 +166,31 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, type, location, installPath, state, version, lastIntegrity, lastMetadata, metadataFailure, lastLaunchFailure, lastLaunchRecoveryKind, lastLaunchDate, solutionApplications
+        case id, type, location, installPath, clientRegion, alternateClientLocations, state, version, lastIntegrity, lastMetadata, metadataFailure, lastLaunchFailure, lastLaunchRecoveryKind, lastLaunchDate, solutionApplications
+    }
+
+    nonisolated mutating func activateClient(at next: GameLocation, region: GameClientRegion,
+                                            installedVersion: String?, recovering: Bool) {
+        let changesClient = clientRegion != region || location?.lastKnownPath != next.lastKnownPath
+        if let location, location.bookmarkData != nil, clientRegion != region {
+            alternateClientLocations[clientRegion.rawValue] = location
+        }
+        alternateClientLocations = alternateClientLocations.filter { key, saved in
+            guard key != region.rawValue, saved.bookmarkData != next.bookmarkData else { return false }
+            return saved.lastKnownPath == nil || saved.lastKnownPath != next.lastKnownPath
+        }
+        location = next
+        clientRegion = region
+        state = recovering ? .gameUpdating : .installed
+        if changesClient {
+            version = nil
+            lastIntegrity = nil
+            lastLaunchDate = nil
+        }
+        if let installedVersion { version = installedVersion }
+        lastMetadata = nil
+        metadataFailure = nil
+        clearLaunchFailure()
     }
 
     nonisolated mutating func clearLaunchFailure() {
@@ -152,7 +202,7 @@ public struct Game: Codable, Sendable, Identifiable, Equatable {
 }
 
 /// The last successfully committed metadata snapshot for one Game ID.
-public struct GameMetadata: Codable, Sendable, Equatable {
+nonisolated public struct GameMetadata: Codable, Sendable, Equatable {
     public let gameID: String
     public let locationRevision: Int?
     public let readAt: Date
@@ -178,7 +228,7 @@ public struct GameMetadata: Codable, Sendable, Equatable {
     }
 }
 
-public struct IntegritySummary: Codable, Sendable, Equatable {
+nonisolated public struct IntegritySummary: Codable, Sendable, Equatable {
     public let version: String?
     public let locationDigest: String?
     public let errors: [String]?

@@ -1,0 +1,440 @@
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -69,7 +69,192 @@
+ - (void) setContextId:(CAContextID)contextId;
+ 
+ @end
++
++
++static BOOL miplay_hidden_titlebar_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *value = getenv("MIPLAY_HIDDEN_TITLEBAR");
++        enabled = value && *value && strcmp(value, "0") != 0;
++    }
++    return enabled;
++}
++
++static BOOL miplay_hidden_titlebar_windowed(NSWindow *window)
++{
++    NSUInteger style;
++
++    if (!window || !miplay_hidden_titlebar_enabled()) return NO;
++    style = window.styleMask;
++    return (style & NSWindowStyleMaskTitled) && !(style & NSWindowStyleMaskFullScreen);
++}
++
++static void miplay_set_buttons_hidden(NSWindow *window, BOOL hidden)
++{
++    for (NSWindowButton kind = NSWindowCloseButton; kind <= NSWindowZoomButton; kind++)
++    {
++        NSButton *button = [window standardWindowButton:kind];
++        if (button && button.hidden != hidden) button.hidden = hidden;
++    }
++}
++
++static BOOL miplay_in_corner(NSWindow *window, NSPoint point)
++{
++    NSRect bounds = [window.contentView convertRect:window.contentView.bounds toView:nil];
++    return NSPointInRect(point, NSMakeRect(NSMinX(bounds), NSMaxY(bounds) - 36, 88, 36));
++}
++
++static void miplay_apply_hidden_titlebar(NSWindow *window)
++{
++    NSUInteger style;
++
++    if (!window || !miplay_hidden_titlebar_enabled() ||
++        !(window.styleMask & NSWindowStyleMaskTitled))
++        return;
++
++    style = window.styleMask;
++    /* Fullscreen windows still report Titled. FullSizeContentView there makes
++     * the game's Metal content extend under the system fullscreen chrome and
++     * can leave the scene black while the UI overlay still draws. */
++    if (style & NSWindowStyleMaskFullScreen)
++    {
++        if (style & NSWindowStyleMaskFullSizeContentView)
++            window.styleMask = style & ~NSWindowStyleMaskFullSizeContentView;
++        return;
++    }
++    if (!(style & NSWindowStyleMaskFullSizeContentView))
++    {
++        style |= NSWindowStyleMaskFullSizeContentView;
++        window.styleMask = style;
++    }
++    miplay_set_buttons_hidden(window, YES);
++    if (!window.titlebarAppearsTransparent) window.titlebarAppearsTransparent = YES;
++    if (window.titleVisibility != NSWindowTitleHidden) window.titleVisibility = NSWindowTitleHidden;
++    if (window.toolbar) window.toolbar = nil;
++    if ([[window title] length]) window.title = @"";
++    if (!window.movable) [window setMovable:YES];
++    if (!window.movableByWindowBackground) [window setMovableByWindowBackground:YES];
++}
++
++/* Reassert the style at the point Wine/AppKit changes it. This avoids polling
++ * or repeatedly rebuilding the titlebar, which can disturb standard buttons. */
++@implementation WineWindow (MiPlayHiddenTitlebar)
++
++- (void)miplayEndHover
++{
++    if (!miplayHoverPending && !miplayButtonsShown) return;
++    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(miplayCheckHover) object:nil];
++    miplayHoverPending = miplayButtonsShown = NO;
++    if (miplay_hidden_titlebar_windowed(self)) miplay_set_buttons_hidden(self, YES);
++}
++
++- (BOOL)miplayCanReveal
++{
++    return self.isKeyWindow && self.isVisible && ![NSEvent pressedMouseButtons] &&
++        [NSWindow windowNumberAtPoint:[NSEvent mouseLocation] belowWindowWithWindowNumber:0] == self.windowNumber;
++}
++
++- (void)miplayCheckHover
++{
++    if (!miplay_hidden_titlebar_windowed(self) || ![self miplayCanReveal] ||
++        !miplay_in_corner(self, self.mouseLocationOutsideOfEventStream))
++    {
++        [self miplayEndHover];
++        return;
++    }
++    miplayHoverPending = NO;
++    miplayButtonsShown = YES;
++    miplay_set_buttons_hidden(self, NO);
++    /* Leaving the window entirely may deliver the next move to another app. */
++    [self performSelector:@selector(miplayCheckHover) withObject:nil afterDelay:0.15];
++}
++
++- (void)miplayUpdateHover:(NSPoint)point
++{
++    if (!miplay_hidden_titlebar_windowed(self) || !self.isKeyWindow || !miplay_in_corner(self, point))
++    {
++        [self miplayEndHover];
++        return;
++    }
++    if (miplayHoverPending || miplayButtonsShown) return;
++    miplayHoverPending = YES;
++    [self performSelector:@selector(miplayCheckHover) withObject:nil afterDelay:1.5];
++}
++
++- (NSButton *)miplayWindowButton:(NSPoint)point
++{
++    static const NSWindowButton buttons[] = {
++        NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton
++    };
++    NSView *root, *hit;
++    if (!miplay_hidden_titlebar_windowed(self)) return nil;
++    root = self.contentView;
++    while (root.superview) root = root.superview;
++    hit = [root hitTest:point];
++    if (!hit) return nil;
++    for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i)
++    {
++        NSButton *button = [self standardWindowButton:buttons[i]];
++        if (button && button.enabled && !button.hidden && (hit == button || [hit isDescendantOf:button])) return button;
++    }
++    return nil;
++}
++
++- (void)setStyleMask:(NSWindowStyleMask)styleMask
++{
++    if (miplay_hidden_titlebar_enabled() && (styleMask & NSWindowStyleMaskTitled))
++    {
++        if (styleMask & NSWindowStyleMaskFullScreen)
++            styleMask &= ~NSWindowStyleMaskFullSizeContentView;
++        else
++            styleMask |= NSWindowStyleMaskFullSizeContentView;
++    }
++    /* Keep Wine's NSWindowStyleMaskClosable bit and AppKit's close-button
++     * target/action unchanged; only add/remove the content-view style bit. */
++    if (styleMask != self.styleMask) [super setStyleMask:styleMask];
++}
++
++- (void)setTitlebarAppearsTransparent:(BOOL)transparent
++{
++    if (miplay_hidden_titlebar_windowed(self)) transparent = YES;
++    if (transparent != self.titlebarAppearsTransparent)
++        [super setTitlebarAppearsTransparent:transparent];
++}
++
++- (void)setTitleVisibility:(NSWindowTitleVisibility)visibility
++{
++    if (miplay_hidden_titlebar_windowed(self)) visibility = NSWindowTitleHidden;
++    if (visibility != self.titleVisibility) [super setTitleVisibility:visibility];
++}
++
++- (void)setToolbar:(NSToolbar *)toolbar
++{
++    if (miplay_hidden_titlebar_windowed(self)) toolbar = nil;
++    if (toolbar != self.toolbar) [super setToolbar:toolbar];
++}
++
++- (void)setTitle:(NSString *)title
++{
++    if (miplay_hidden_titlebar_windowed(self)) title = @"";
++    if (![(self.title ?: @"") isEqualToString:(title ?: @"")]) [super setTitle:title];
++}
++
++- (void)setMovable:(BOOL)movable
++{
++    if (miplay_hidden_titlebar_windowed(self)) movable = YES;
++    if (movable != self.movable) [super setMovable:movable];
++}
++
++- (void)setMovableByWindowBackground:(BOOL)movable
++{
++    if (miplay_hidden_titlebar_windowed(self)) movable = YES;
++    if (movable != self.movableByWindowBackground)
++        [super setMovableByWindowBackground:movable];
++}
+ 
++@end
+ 
+ static NSUInteger style_mask_for_features(const struct macdrv_window_features* wf)
+ {
+@@ -78,6 +263,7 @@
+     if (wf->title_bar)
+     {
+         style_mask = NSWindowStyleMaskTitled;
++        if (miplay_hidden_titlebar_enabled()) style_mask |= NSWindowStyleMaskFullSizeContentView;
+         if (wf->close_button) style_mask |= NSWindowStyleMaskClosable;
+         if (wf->minimize_button) style_mask |= NSWindowStyleMaskMiniaturizable;
+         if (wf->resizable || wf->maximize_button) style_mask |= NSWindowStyleMaskResizable;
+@@ -973,6 +1159,42 @@
+     }
+ 
+ @end
++
++
++/***********************************************************************
++ *              macdrv_cocoa_miplay_reconcile_focus
++ *
++ * macOS can leave the application active with no key window after a window
++ * level or presentation-option change. Wine learns about focus only through
++ * -windowDidBecomeKey:, so a dropped key window can leave keyboard or mouse
++ * capture pending until the user activates another application. Only MiPlay's
++ * signed game-window process opts in, and only when the application is active
++ * and no window is key; a real switch to another application clears
++ * NSApp.active and is never fought.
++ */
++void macdrv_cocoa_miplay_reconcile_focus(void)
++{
++    WineApplicationController* controller;
++    NSString* identifier;
++    WineWindow* front;
++
++    if (![NSThread isMainThread])
++    {
++        dispatch_async(dispatch_get_main_queue(), ^{ macdrv_cocoa_miplay_reconcile_focus(); });
++        return;
++    }
++
++    if (![NSApp isActive] || [NSApp isHidden] || [NSApp keyWindow]) return;
++
++    identifier = NSBundle.mainBundle.bundleIdentifier;
++    if (![identifier hasPrefix:@"dev.miplay.game."] || ![identifier hasSuffix:@".window"]) return;
++
++    controller = [WineApplicationController sharedController];
++    front = [controller frontWineWindow];
++    if (!front || [front isMiniaturized] || ![front isOnActiveSpace] || front.disabled) return;
++
++    [front makeKeyWindow];
++}
+ 
+ 
+ @implementation WineWindow
+@@ -1060,6 +1282,7 @@
+                  object:NSApp];
+ 
+         [window setFrameAndWineFrame:[window frameRectForContentRect:window_frame]];
++        miplay_apply_hidden_titlebar(window);
+ 
+         return window;
+     }
+@@ -1198,6 +1421,7 @@
+         resizable = wf->resizable;
+         [self adjustFeaturesForState];
+         [self setHasShadow:wf->shadow];
++        miplay_apply_hidden_titlebar(self);
+     }
+ 
+     // Indicates if the window would be visible if the app were not hidden.
+@@ -1227,7 +1451,7 @@
+ 
+             captured = (fullscreen || [self screen]) && [[WineApplicationController sharedController] areDisplaysCaptured];
+ 
+-            if (captured || fullscreen)
++            if (captured || (fullscreen && !macdrv_cocoa_miplay_uses_borderless(self)))
+             {
+                 if (captured)
+                     level = CGShieldingWindowLevel() + 1; /* Need +1 or we don't get mouse moves */
+@@ -1323,14 +1547,12 @@
+                          */
+                         if (stage_manager_enabled())
+                         {
+-                            [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
+-                            [super miniaturize:nil];
++                            [self miniaturizeForWin32];
+                         }
+                     }
+                     else
+                     {
+-                        [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
+-                        [super miniaturize:nil];
++                        [self miniaturizeForWin32];
+                         discard |= event_mask_for_type(WINDOW_BROUGHT_FORWARD);
+                     }
+                 }
+@@ -1708,6 +1930,7 @@
+             if ([NSApp isHidden])
+                 [NSApp unhide:nil];
+             wasVisible = [self isVisible];
++            if (!wasVisible) miplay_apply_hidden_titlebar(self);
+ 
+             if (activate)
+                 [controller tryToActivateIgnoringOtherApps:YES];
+@@ -1794,8 +2017,7 @@
+ 
+             if (pendingMinimize)
+             {
+-                [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
+-                [super miniaturize:nil];
++                [self miniaturizeForWin32];
+                 pendingMinimize = FALSE;
+             }
+ 
+@@ -1869,7 +2091,9 @@
+     - (void) updateFullscreen
+     {
+         NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
+-        BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) && screen_covered_by_rect(contentRect, [NSScreen screens]);
++        BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) &&
++                             (screen_covered_by_rect(contentRect, [NSScreen screens]) ||
++                              macdrv_cocoa_miplay_covers_screen(self, contentRect, self.screen));
+ 
+         if (nowFullscreen != fullscreen)
+         {
+@@ -2352,6 +2576,7 @@
+         NSArray* screens = [NSScreen screens];
+         NSRect contentRect = [self contentRectForFrameRect:frameRect];
+         if (!screen_covered_by_rect(contentRect, screens) &&
++            !macdrv_cocoa_miplay_covers_screen(self, contentRect, screen) &&
+             frame_intersects_screens(frameRect, screens))
+             frameRect = [super constrainFrameRect:frameRect toScreen:screen];
+         return frameRect;
+@@ -2517,6 +2742,13 @@
+ 
+             [super sendEvent:event];
+         }
++    }
++
++    - (void) miniaturizeForWin32
++    {
++        macdrv_cocoa_miplay_restore_presentation();
++        [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
++        [super miniaturize:nil];
+     }
+ 
+     - (void) miniaturize:(id)sender
+@@ -2529,6 +2761,7 @@
+ 
+         if (stage_manager_enabled())
+         {
++            macdrv_cocoa_miplay_restore_presentation();
+             [super miniaturize:sender];
+             return;
+         }
+@@ -2545,7 +2778,10 @@
+         TRACE("win %p/%p\n", self.hwnd, self);
+ 
+         if (!self.disabled && !maximized)
++        {
++            macdrv_cocoa_miplay_restore_presentation();
+             [super toggleFullScreen:sender];
++        }
+     }
+ 
+     - (void) windowDidDrawContent
+@@ -2774,6 +3010,7 @@
+ 
+     - (void)windowDidBecomeKey:(NSNotification *)notification
+     {
++        miplay_apply_hidden_titlebar(self);
+         if (macdrv_cocoa_fullscreen_available())
+             dispatch_async(dispatch_get_main_queue(), ^{ macdrv_cocoa_fullscreen_reconcile(self); });
+         WineApplicationController* controller = [WineApplicationController sharedController];
+@@ -2838,6 +3075,7 @@
+         enteringFullScreen = FALSE;
+         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
+         macdrv_cocoa_fullscreen_transition(self, YES, YES, NO);
++        miplay_apply_hidden_titlebar(self);
+         /* Native activation can reset clipping without changing Win32 geometry. */
+         if (macdrv_cocoa_fullscreen_managed(self))
+             [self postWindowFrameChanged:self.frame fullscreen:TRUE resizing:FALSE skipSizeMove:TRUE];
+@@ -2850,9 +3088,10 @@
+         TRACE("win %p/%p\n", self.hwnd, self);
+ 
+         exitingFullScreen = FALSE;
+-        [self setFrameAndWineFrame:nonFullscreenFrame];
++        [self setFrameAndWineFrame:macdrv_cocoa_miplay_fullscreen_exit_frame(self, nonFullscreenFrame)];
+         [self windowDidResize:nil];
+         macdrv_cocoa_fullscreen_transition(self, NO, YES, NO);
++        miplay_apply_hidden_titlebar(self);
+         if (pendingOrderOut)
+             [self doOrderOut];
+     }
+@@ -2864,6 +3103,7 @@
+         enteringFullScreen = FALSE;
+         enteredFullScreenTime = 0;
+         macdrv_cocoa_fullscreen_transition(self, YES, YES, YES);
++        miplay_apply_hidden_titlebar(self);
+         if (pendingOrderOut)
+             [self doOrderOut];
+     }
+@@ -2874,6 +3114,7 @@
+ 
+         exitingFullScreen = FALSE;
+         macdrv_cocoa_fullscreen_transition(self, NO, YES, YES);
++        miplay_apply_hidden_titlebar(self);
+         [self windowDidResize:nil];
+         if (pendingOrderOut)
+             [self doOrderOut];
+@@ -2904,9 +3145,11 @@
+     {
+         TRACE("win %p/%p\n", self.hwnd, self);
+ 
++        [self miplayEndHover];
+         if (causing_becomeKeyWindow) return;
+ 
+         macdrv_window_lost_focus(hwnd);
++        dispatch_async(dispatch_get_main_queue(), ^{ macdrv_cocoa_miplay_reconcile_focus(); });
+     }
+ 
+     - (void)windowDidResize:(NSNotification *)notification skipSizeMove:(BOOL)skipSizeMove
+@@ -2981,6 +3224,7 @@
+         TRACE("win %p/%p\n", self.hwnd, self);
+ 
+         if (fakingClose) return;
++        [self miplayEndHover];
+         macdrv_cocoa_fullscreen_close(self);
+         if (latentParentWindow)
+         {
+@@ -3000,6 +3244,8 @@
+     {
+         TRACE("win %p/%p\n", self.hwnd, self);
+ 
++        [self miplayEndHover];
++        if (miplay_hidden_titlebar_windowed(self)) miplay_set_buttons_hidden(self, NO);
+         enteringFullScreen = TRUE;
+         macdrv_cocoa_fullscreen_transition(self, YES, NO, NO);
+         nonFullscreenFrame = self.wine_fractionalFrame;
+@@ -3011,7 +3257,7 @@
+ 
+         exitingFullScreen = TRUE;
+         macdrv_cocoa_fullscreen_transition(self, NO, NO, NO);
+-        [self postWindowFrameChanged:nonFullscreenFrame fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
++        [self postWindowFrameChanged:macdrv_cocoa_miplay_fullscreen_exit_frame(self, nonFullscreenFrame) fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
+     }
+ 
+     - (NSApplicationPresentationOptions) window:(NSWindow*)window

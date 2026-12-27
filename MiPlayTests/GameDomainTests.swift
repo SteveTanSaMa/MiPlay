@@ -107,6 +107,12 @@ import XCTest
             ("shared executable with installation marker", .honkaiStarRail, mainland, ["StarRail.exe"], true, .cn),
             ("shared executable with global key", .honkaiStarRail,
              mainland + #"uapc={"hkrpg_global":{}}"#, ["StarRail.exe"], false, .global),
+            ("international publishing channel", .honkaiStarRail,
+             "channel=1\nsub_channel=0\ncps=hoyoverse_PC\n", ["StarRail.exe"], false, .global),
+            ("international game biz", .zenlessZoneZero,
+             "channel=1\ngame_biz=nap_global\n", ["ZenlessZoneZero.exe"], false, .global),
+            ("game biz conflicts with launcher identity", .zenlessZoneZero,
+             "game_biz=nap_global\n" + #"uapc={"nap_cn":{}}"#, ["ZenlessZoneZero.exe"], false, .unknown),
             ("installation marker disagrees with global key", .honkaiStarRail,
              mainland + #"uapc={"hkrpg_global":{}}"#, ["StarRail.exe"], true, .unknown),
             ("channel client", .genshinImpact, "channel=14\nsub_channel=0\ncps=Bilibili\n", ["YuanShen.exe"], false, .channel),
@@ -173,6 +179,117 @@ import XCTest
         XCTAssertEqual(GameLogContext.resolve(for: game, using: denied).region, .unknown)
         game.location = nil
         XCTAssertEqual(GameLogContext.resolve(for: game, using: repository).region, .unknown)
+    }
+
+    func testSwitchClientPersistsBothBookmarksAndRevalidatesTheTargetChannel() async throws {
+        let mainland = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        let global = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer {
+            try? FileManager.default.removeItem(at: mainland)
+            try? FileManager.default.removeItem(at: global)
+        }
+        let type = GameType.genshinImpact
+        let id = type.rawValue
+        let mainlandConfig = Data("[General]\ngame_version=7.1.0\nchannel=1\nsub_channel=1\ncps=mihoyo\ngame_biz=hk4e_cn\n".utf8)
+        let globalConfig = Data("[General]\ngame_version=7.2.0\nchannel=1\nsub_channel=0\ncps=hoyoverse\ngame_biz=hk4e_global\n".utf8)
+        try mainlandConfig.write(to: mainland.appendingPathComponent("config.ini"))
+        try globalConfig.write(to: global.appendingPathComponent("config.ini"))
+        try Data([1]).write(to: mainland.appendingPathComponent("YuanShen.exe"))
+        try Data([1]).write(to: global.appendingPathComponent("GenshinImpact.exe"))
+
+        let mainlandLocation = GameLocation(gameID: id, bookmarkData: Data([1]), lastKnownPath: mainland.path,
+                                            scope: .readWrite, resolutionState: .resolvable)
+        let globalLocation = GameLocation(gameID: id, bookmarkData: Data([2]), lastKnownPath: global.path,
+                                          scope: .readWrite, resolutionState: .resolvable)
+        var game = Game(id: id, type: type, location: mainlandLocation, clientRegion: .cn,
+                        state: .installed, version: "7.1.0", lastLaunchDate: nil, solutionApplications: [])
+        game.activateClient(at: globalLocation, region: .global, installedVersion: "7.2.0", recovering: false)
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: BookmarkResolver(
+            resolve: { .init(url: $0 == Data([1]) ? mainland : global, isStale: false) },
+            refresh: { url, _ in url == mainland ? Data([1]) : Data([2]) },
+            startAccessing: { _ in true }, stopAccessing: { _ in }
+        ))
+
+        let switched = try await fixture.registry.switchClient(id: id, to: .cn)
+        XCTAssertEqual(switched.clientRegion, .cn)
+        XCTAssertEqual(switched.location?.bookmarkData, Data([1]))
+        XCTAssertEqual(switched.version, "7.1.0")
+        XCTAssertEqual(switched.savedClientLocations[.global]?.bookmarkData, Data([2]))
+        await fixture.registry.initialize()
+
+        try mainlandConfig.write(to: global.appendingPathComponent("config.ini"))
+        do {
+            _ = try await fixture.registry.switchClient(id: id, to: .global)
+            XCTFail("A saved client cannot be activated after its channel changes")
+        } catch is GameRegistry.RegistrationError {}
+        let retained = await fixture.registry.getGame(by: id)
+        XCTAssertEqual(retained?.clientRegion, .cn)
+        XCTAssertEqual(retained?.savedClientLocations[.global]?.bookmarkData, Data([2]))
+    }
+
+    func testConversionCommitUsesTheSameBookmarkAndRetainsRecoveryUntilFinalized() async throws {
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let type = GameType.genshinImpact
+        let id = type.rawValue
+        let bookmark = Data([1])
+        let location = GameLocation(gameID: id, bookmarkData: bookmark, lastKnownPath: root.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: id, type: type, location: location, clientRegion: .cn, state: .gameUpdating,
+                        version: "7.1.0", lastLaunchDate: nil, solutionApplications: [])
+        let launcher = root.appendingPathComponent("YuanShen.exe")
+        let config = root.appendingPathComponent("config.ini")
+        try Data([1]).write(to: launcher)
+        try Data("[General]\ngame_version=7.1.0\nchannel=1\nsub_channel=1\ncps=mihoyo\n".utf8).write(to: config)
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: root, isStale: false) }, refresh: { _, _ in bookmark },
+            startAccessing: { _ in true }, stopAccessing: { _ in }
+        ))
+        do {
+            try await fixture.registry.commitClientConversion(id: id, from: .cn, to: .global,
+                                                              version: "7.2.0", location: location)
+            XCTFail("Cannot publish the target before the installer committed its files")
+        } catch is GameRegistry.RegistrationError {}
+        let before = await fixture.registry.getGame(by: id)
+        XCTAssertEqual(before?.clientRegion, .cn)
+
+        try FileManager.default.removeItem(at: launcher)
+        try Data([2]).write(to: root.appendingPathComponent("GenshinImpact.exe"))
+        try Data("[General]\ngame_version=7.2.0\nchannel=1\nsub_channel=1\ncps=mihoyo\ngame_biz=hk4e_global\n".utf8)
+            .write(to: config)
+        let committed = try await fixture.registry.commitClientConversion(id: id, from: .cn, to: .global,
+                                                                         version: "7.2.0", location: location)
+        XCTAssertEqual(committed.clientRegion, .global)
+        XCTAssertEqual(committed.state, .gameUpdating)
+        XCTAssertEqual(committed.location?.bookmarkData, bookmark)
+        XCTAssertEqual(committed.savedClientLocations.keys.sorted(by: { $0.rawValue < $1.rawValue }), [.global])
+        await fixture.registry.initialize()
+        let recovered = try await fixture.registry.commitClientConversion(id: id, from: .cn, to: .global,
+                                                                         version: "7.2.0", location: location)
+        XCTAssertEqual(recovered.state, .gameUpdating)
+        try await fixture.registry.transitionGame(id: id, to: .installed)
+        let final = try await fixture.persistence.readAppData().games.first { $0.id == id }
+        XCTAssertEqual(final?.clientRegion, .global)
+        XCTAssertEqual(final?.version, "7.2.0")
+        XCTAssertEqual(final?.state, .installed)
+    }
+
+    func testBilibiliLaunchUsesTheChannelSDKInTheSelectedInstallation() throws {
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let type = GameType.honkaiStarRail
+        let game = Game(id: type.rawValue, type: type, location: nil, clientRegion: .channel,
+                        state: .installed, version: nil, lastLaunchDate: nil, solutionApplications: [])
+        try Data("[General]\ngame_version=4.7.0\nchannel=14\nsub_channel=0\ncps=bilibili\ngame_biz=hkrpg_cn\n".utf8)
+            .write(to: root.appendingPathComponent("config.ini"))
+        XCTAssertEqual(GameClientRegion.resolve(type, at: root), .channel)
+        XCTAssertThrowsError(try PreLaunchValidator.validateChannelClient(game: game, at: root))
+
+        let sdk = root.appendingPathComponent(try XCTUnwrap(type.bilibiliSDKRelativePath))
+        try FileManager.default.createDirectory(at: sdk.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: sdk)
+        try Data([1]).write(to: root.appendingPathComponent("sdk_pkg_version"))
+        XCTAssertNoThrow(try PreLaunchValidator.validateChannelClient(game: game, at: root))
     }
 
     func testGameTypeResolvesNestedExecutableAndDirectExecutableSelection() throws {
@@ -611,7 +728,25 @@ import XCTest
         XCTAssertEqual(zzzEffective, WineVersionManager.fixedRuntimeTag)
     }
 
-    func testFixedWineRuntimeDoesNotProvideADeletionPath() async throws {
+    func testWineVersionDeletionRemovesInstalledRuntime() async throws {
+        let appSupport = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: appSupport) }
+        let store = PersistenceStore(baseURL: try makeTemporaryDirectory())
+        let manager = try makeWineManager(appSupport: appSupport, store: store)
+        await manager.initialize()
+        let tag = WineVersionManager.fixedRuntimeTag
+        let bin = appSupport.appendingPathComponent("WineVersions/\(tag)/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let wine = bin.appendingPathComponent("wine")
+        try Data("#!/bin/sh\n".utf8).write(to: wine)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wine.path)
+
+        try await manager.deleteVersion(tagName: tag)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: appSupport.appendingPathComponent("WineVersions/\(tag)").path))
+    }
+
+    func testWineVersionDeletionRejectsUninstalledVersion() async throws {
         let appSupport = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: appSupport) }
         let store = PersistenceStore(baseURL: try makeTemporaryDirectory())
@@ -620,9 +755,9 @@ import XCTest
 
         do {
             try await manager.deleteVersion(tagName: WineVersionManager.fixedRuntimeTag)
-            XCTFail("Expected the fixed runtime deletion path to be unavailable")
+            XCTFail("Expected the uninstalled runtime deletion to fail")
         } catch let error as WineVersionManager.VersionManagerError {
-            guard case .recoveryRequired = error else {
+            guard case .versionNotFound = error else {
                 return XCTFail("Unexpected delete error: \(error)")
             }
         }

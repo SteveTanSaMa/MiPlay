@@ -12,12 +12,27 @@ nonisolated enum GraphicsRuntimeDeployment {
         let wineAudioDriverApplied: Bool
         let wineWindowDriverApplied: Bool
         let wineWindowLoaderApplied: Bool
+        let wineNGXSignerApplied: Bool
         let wineExitModuleApplied: Bool
         let wineExitCleanupBuiltIn: Bool
         let wineInputModuleApplied: Bool
         let winePasswordFallbackApplied: Bool
         let nativeDualSenseApplied: Bool
+        /// The modules were verified as a set. ARM reserves its bridge first,
+        /// so a busy bridge can also mean validation was never attempted.
+        let nativeDualSenseArtifactsReady: Bool
         let dualSenseDeviceLookupApplied: Bool
+    }
+
+    static func arm64Result(stagedFileCount: Int, windowApplied: Bool = false,
+                            haptics: Bool = false, lookup: Bool = false, vendorReady: Bool = false) -> Result {
+        Result(stagedFileCount: stagedFileCount, vendorExtensionsReady: vendorReady,
+               wineAudioDriverApplied: haptics, wineWindowDriverApplied: windowApplied,
+               wineWindowLoaderApplied: false, wineNGXSignerApplied: false,
+               wineExitModuleApplied: false, wineExitCleanupBuiltIn: false,
+               wineInputModuleApplied: haptics, winePasswordFallbackApplied: false,
+               nativeDualSenseApplied: haptics, nativeDualSenseArtifactsReady: haptics,
+               dualSenseDeviceLookupApplied: haptics && lookup)
     }
 
     enum Failure: Error, LocalizedError {
@@ -27,7 +42,7 @@ nonisolated enum GraphicsRuntimeDeployment {
         }
     }
 
-    private enum Area: String, Codable { case windows, unix, prefix }
+    private enum Area: String, Codable { case windows, unix, prefix, cxWindows, cxUnix }
     private struct Entry: Codable {
         let area: Area
         let name: String
@@ -52,11 +67,49 @@ nonisolated enum GraphicsRuntimeDeployment {
     ]
     typealias WinePatch = WineCompatibilityCatalog.Role
 
+    // CX 11.23 ships its own renderer. Only the optional Apple ARM64 NV
+    // modules belong in this transaction. Leave game files and trust APIs alone.
+    static func stageCXVendorModules(runtime: URL, prefix: URL, gptk: URL, includeNGXAlias: Bool = false) throws -> Int {
+        struct Owner: Decodable { let schema: Int; let tag: String; let runtimePath: String }
+        let owner = try JSONDecoder().decode(Owner.self, from: ExperimentalDXMTComponentStore.regularData(
+            prefix.appendingPathComponent(".miplay-experimental-prefix.json"), maximumSize: 32768))
+        let bridge = runtime.appendingPathComponent("lib/external/libd3dshared.dylib")
+        guard owner.schema == 1, owner.tag == "cxpreview-1123-arm64", owner.runtimePath == canonical(runtime),
+              runtime.lastPathComponent == "runtime", prefix.lastPathComponent == "prefix",
+              canonical(runtime.deletingLastPathComponent()) == canonical(prefix.deletingLastPathComponent()),
+              !hasPendingRecovery(prefixURL: prefix),
+              !ExperimentalDXMTDeployment.hasPendingRecovery(prefixURL: prefix),
+              matchesSHA256(bridge, expected: "359b318b6496b158289904fd672f45d975922bf26ab4f0a4ecf90e53d4f873ac")
+        else { throw Failure.invalid(L10n.text("CrossOver Wine 环境或 GPTK 版本不匹配")) }
+        try requireContained(bridge, in: runtime)
+        var modules = [
+            ("nvapi64", "nvapi64.dll", "c669b3b2f4523c8ca5875e9e45f4b07e98f48d7b04154ee7ac8a883a5bdc5cec"),
+            ("nvngx", "nvngx-on-metalfx.dll", "78b9f78c53d084c2d052d5d98fd3033d4c3a12fb224a8a6ec6b7b50fb7f4a251")
+        ]
+        // Streamline also probes _nvngx.dll. Use the same pinned ARM64 payload
+        // and corresponding Unix bridge for both spellings, without touching the game.
+        if includeNGXAlias {
+            let ngx = modules[1]
+            modules.append(("_nvngx", ngx.1, ngx.2))
+        }
+        var operations: [Operation] = []
+        for (stem, file, digest) in modules {
+            let source = gptk.appendingPathComponent("wine/aarch64-windows/" + file)
+            try requireContained(source, in: gptk)
+            guard matchesSHA256(source, expected: digest) else { throw Failure.invalid("GPTK ARM64 · " + file) }
+            for area in [Area.cxWindows, .prefix] {
+                operations.append(Operation(area: area, name: stem + ".dll", source: source, link: false))
+            }
+            operations.append(Operation(area: .cxUnix, name: stem + ".so", source: bridge, link: true))
+        }
+        try install(operations, runtime: runtime, prefix: prefix)
+        return operations.count
+    }
+
     static func stage(component: GraphicsComponentStore.Component, runtimeRootURL: URL,
                       prefixURL: URL, enableVendorExtensions: Bool,
                       wineRuntimeTag: String = WineRuntimeVariant.stable.runtimeTag,
                       wineArtifacts: [WinePatch: URL] = [:],
-                      enableWineInputCompatibility: Bool = false,
                       enableNativeDualSense: Bool = true,
                       enableDualSenseDeviceLookup: Bool = false,
                       acquireNativeDualSenseBridge: () -> Bool = { false }) throws -> Result {
@@ -168,29 +221,39 @@ nonisolated enum GraphicsRuntimeDeployment {
         let haptics = enableNativeDualSense ? WinePatch.haptics.compactMap { role in
             compatibleArtifact(role).map { (role, $0) }
         } : []
-        let nativeDualSenseApplied = haptics.count == WinePatch.haptics.count && acquireNativeDualSenseBridge()
+        let nativeDualSenseArtifactsReady = enableNativeDualSense && haptics.count == WinePatch.haptics.count
+        let nativeDualSenseApplied = nativeDualSenseArtifactsReady && acquireNativeDualSenseBridge()
         if nativeDualSenseApplied {
             for (role, artifact) in haptics { putWinePatch(role, artifact) }
         }
         let wineAudioDriverApplied = nativeDualSenseApplied || stageWinePatch(.audio)
         let wantsLookup = nativeDualSenseApplied && enableDualSenseDeviceLookup
-        let wineInputModuleApplied = (wantsLookup || enableWineInputCompatibility) && stageWinePatch(.input)
+        // DirectInput fixes also apply without a controller or an active haptics bridge.
+        let wineInputModuleApplied = stageWinePatch(.input)
         let wineWindowDriverApplied = stageWinePatch(.windowDriver)
         let wineWindowLoaderApplied = stageWinePatch(.windowLoader)
         let wineExitCleanupBuiltIn = profile?.exitCleanupBuiltIn == true && matchesStock(for: .exit)
         let wineExitModuleApplied = profile?.exitCleanupBuiltIn == false && stageWinePatch(.exit)
         let winePasswordFallbackApplied = stageWinePatch(.passwordFallback)
+        // Streamline requires an NVIDIA-signed NGX core. The patched
+        // crypt32/wintrust redirect only that one system32\nvngx.dll check to
+        // a signed module next to the game executable; pair the two DLLs so a
+        // half-applied redirect is never installed.
+        // Temporarily disabled while restoring the baseline DLSS path.
+        let wineNGXSignerApplied = false
 
         try install(operations, runtime: runtimeRootURL, prefix: prefixURL)
         return Result(stagedFileCount: operations.count, vendorExtensionsReady: vendorReady,
                       wineAudioDriverApplied: wineAudioDriverApplied,
                       wineWindowDriverApplied: wineWindowDriverApplied,
                       wineWindowLoaderApplied: wineWindowLoaderApplied,
+                      wineNGXSignerApplied: wineNGXSignerApplied,
                       wineExitModuleApplied: wineExitModuleApplied,
                       wineExitCleanupBuiltIn: wineExitCleanupBuiltIn,
                       wineInputModuleApplied: wineInputModuleApplied,
                       winePasswordFallbackApplied: winePasswordFallbackApplied,
                       nativeDualSenseApplied: nativeDualSenseApplied,
+                      nativeDualSenseArtifactsReady: nativeDualSenseArtifactsReady,
                       dualSenseDeviceLookupApplied: wantsLookup && wineInputModuleApplied)
     }
 
@@ -207,6 +270,10 @@ nonisolated enum GraphicsRuntimeDeployment {
     }
 
     static func recoverPending(runtimeRootURL: URL, prefixURL: URL) throws {
+        try ARMModuleDeployment.browser.recover(runtime: runtimeRootURL, prefix: prefixURL)
+        try ARMModuleDeployment.cxDualSense.recover(runtime: runtimeRootURL, prefix: prefixURL)
+        try ARMModuleDeployment.dualSense.recover(runtime: runtimeRootURL, prefix: prefixURL)
+        try ARMWindowDeployment.recover(runtime: runtimeRootURL, prefix: prefixURL)
         if ExperimentalDXMTDeployment.hasPendingRecovery(prefixURL: prefixURL) {
             guard !hasPendingRecovery(prefixURL: prefixURL) else {
                 throw Failure.invalid(L10n.text("图形部署恢复记录与当前 Wine 不一致"))
@@ -298,19 +365,27 @@ nonisolated enum GraphicsRuntimeDeployment {
     }
 
     private static func destination(_ area: Area, _ name: String, runtime: URL, prefix: URL) throws -> URL {
-        let suffix = area == .unix ? ".so" : ".dll"
+        let suffix = (area == .unix || area == .cxUnix) ? ".so" : ".dll"
+        if area == .cxWindows || area == .cxUnix {
+            guard ["nvapi64" + suffix, "nvngx" + suffix, "_nvngx" + suffix].contains(name) else {
+                throw Failure.invalid(L10n.text("无效的图形部署路径"))
+            }
+        }
         // The rollback allowlist is independent of the current catalog so a
         // later release can still recover journals from an older launch.
         let isWineDriver = WinePatch.allCases.contains { role in
             let target = role.target
             return (target.unix ? area == .unix : area == .windows) && target.name == name
         }
-        guard isWineDriver || (name.hasSuffix(suffix) && moduleNames.contains(String(name.dropLast(suffix.count)))) else {
+        let isNGXAlias = (area == .cxWindows || area == .cxUnix || area == .prefix) && name == "_nvngx" + suffix
+        guard isWineDriver || isNGXAlias || (name.hasSuffix(suffix) && moduleNames.contains(String(name.dropLast(suffix.count)))) else {
             throw Failure.invalid(L10n.text("无效的图形部署路径"))
         }
         let root = area == .prefix ? prefix : runtime
         let relative: String
         switch area {
+        case .cxWindows: relative = "lib/wine/aarch64-windows"
+        case .cxUnix: relative = "lib/wine/aarch64-unix"
         case .windows: relative = "lib/wine/x86_64-windows"
         case .unix: relative = "lib/wine/x86_64-unix"
         case .prefix: relative = "drive_c/windows/system32"

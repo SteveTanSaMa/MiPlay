@@ -6,24 +6,30 @@ nonisolated public enum GameRenderer: String, Sendable, CaseIterable {
 
 /// Renderer and global Wine preferences captured together for one launch.
 nonisolated public struct GraphicsLaunchSettings: Sendable, Equatable {
-    public let backend: GraphicsBackend
-    public let useDirectX12: Bool
+    public internal(set) var backend: GraphicsBackend
+    public internal(set) var useDirectX12: Bool
+    public internal(set) var compatibilityDLLReplacementEnabled: Bool
+    var compatibilityOverrides = GameCompatibilityOverrides()
     public var renderer: GameRenderer { backend == .gptk ? .gptk : .dxmt }
     public let runtimeVariant: WineRuntimeVariant
 
     public init(
         backend: GraphicsBackend = .defaultBackend,
         useDirectX12: Bool = false,
-        runtimeVariant: WineRuntimeVariant = .stable
+        runtimeVariant: WineRuntimeVariant = .stable,
+        compatibilityDLLReplacementEnabled: Bool = true
     ) {
         self.backend = useDirectX12 ? .gptk : backend
         self.useDirectX12 = useDirectX12
         self.runtimeVariant = runtimeVariant.isSelectable ? runtimeVariant : .stable
+        self.compatibilityDLLReplacementEnabled = compatibilityDLLReplacementEnabled
     }
 
     init(_ settings: PerGameSettings?, runtimeVariant: WineRuntimeVariant = .stable) {
         self.init(backend: settings?.graphicsBackend ?? .defaultBackend,
-                  useDirectX12: settings?.useDirectX12 ?? false, runtimeVariant: runtimeVariant)
+                  useDirectX12: settings?.useDirectX12 ?? false, runtimeVariant: runtimeVariant,
+                  compatibilityDLLReplacementEnabled: settings?.compatibilityDLLReplacementEnabled ?? true)
+        compatibilityOverrides = settings?.compatibilityOverrides ?? .init()
     }
 }
 

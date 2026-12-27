@@ -1,0 +1,17 @@
+diff --git a/dlls/ntdll/threadpool.c b/dlls/ntdll/threadpool.c
+--- a/dlls/ntdll/threadpool.c
++++ b/dlls/ntdll/threadpool.c
+@@ -1144,7 +1144,12 @@
+     timeout.QuadPart = get_next_timeout( &timerqueue.abs_timers );
+     NtSetTimer( timerqueue.timers[ABS_TIMER], &timeout, NULL, NULL, FALSE, 0, NULL );
+ 
+-    if (timerqueue.objcount)
++    /* With live objects but no relative deadline, park this timer exactly
++     * like the empty absolute queue. Turning the sentinel into a negative
++     * interval can underflow when the server subtracts its later clock. */
++    if (timerqueue.objcount && list_empty( &timerqueue.rel_timers ))
++        timeout.QuadPart = MAXLONGLONG;
++    else if (timerqueue.objcount)
+     {
+         timeout.QuadPart = get_next_timeout( &timerqueue.rel_timers );
+         if (timeout.QuadPart > rel_now)

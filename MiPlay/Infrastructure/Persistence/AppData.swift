@@ -127,7 +127,8 @@ public struct AppData: Codable, Sendable {
                 self.wineRuntimeVariant = .stable
             }
         } else {
-            self.wineRuntimeVariant = storedRuntime.flatMap { $0.isSelectable ? $0 : nil } ?? .stable
+            self.wineRuntimeVariant = storedRuntime.flatMap { $0.isSelectable ? $0 : nil }
+                ?? .stable
         }
         self.perGameSettings = settings
         self.lastCachedBackgroundIds = try container.decodeIfPresent([String: String].self, forKey: .lastCachedBackgroundIds) ?? [:]
@@ -198,6 +199,8 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
     public var lsfg: LSFGSettings
     public var graphicsBackend: GraphicsBackend
     public var useDirectX12: Bool
+    var compatibilityOverrides = GameCompatibilityOverrides()
+    public var compatibilityDLLReplacementEnabled: Bool
     /// The old per-game choice is kept only until AppData migrates it.
     var legacyWineRuntimeVariant: WineRuntimeVariant?
 
@@ -209,7 +212,8 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         lastFailure: String? = nil,
         lsfg: LSFGSettings = LSFGSettings(),
         graphicsBackend: GraphicsBackend = .defaultBackend,
-        useDirectX12: Bool = false
+        useDirectX12: Bool = false,
+        compatibilityDLLReplacementEnabled: Bool = true
     ) {
         self.gameID = gameID
         self.metadataDisplayEnabled = metadataDisplayEnabled
@@ -219,6 +223,7 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         self.lsfg = lsfg
         self.graphicsBackend = graphicsBackend
         self.useDirectX12 = useDirectX12
+        self.compatibilityDLLReplacementEnabled = compatibilityDLLReplacementEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -230,6 +235,8 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         case lsfg
         case graphicsBackend
         case useDirectX12
+        case compatibilityOverrides
+        case compatibilityDLLReplacementEnabled
         case wineRuntimeVariant
     }
 
@@ -243,6 +250,8 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         self.lsfg = try container.decodeIfPresent(LSFGSettings.self, forKey: .lsfg) ?? LSFGSettings()
         self.graphicsBackend = try container.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .defaultBackend
         self.useDirectX12 = try container.decodeIfPresent(Bool.self, forKey: .useDirectX12) ?? false
+        compatibilityOverrides = try container.decodeIfPresent(GameCompatibilityOverrides.self, forKey: .compatibilityOverrides) ?? .init()
+        self.compatibilityDLLReplacementEnabled = try container.decodeIfPresent(Bool.self, forKey: .compatibilityDLLReplacementEnabled) ?? true
         self.legacyWineRuntimeVariant = try container.decodeIfPresent(String.self, forKey: .wineRuntimeVariant)
             .flatMap(WineRuntimeVariant.init(rawValue:))
     }
@@ -258,6 +267,8 @@ nonisolated public struct PerGameSettings: Codable, Sendable, Equatable {
         try container.encode(lsfg, forKey: .lsfg)
         try container.encode(graphicsBackend, forKey: .graphicsBackend)
         try container.encode(useDirectX12, forKey: .useDirectX12)
+        if compatibilityOverrides != .init() { try container.encode(compatibilityOverrides, forKey: .compatibilityOverrides) }
+        try container.encode(compatibilityDLLReplacementEnabled, forKey: .compatibilityDLLReplacementEnabled)
     }
 }
 
@@ -378,6 +389,25 @@ public struct PersistedTaskRecord: Codable, Sendable, Identifiable {
     }
 }
 
+/// Built-in layouts from MetalPerformanceHUD(1), ordered by detail.
+nonisolated public enum MetalHUDPreset: String, Codable, CaseIterable, Sendable {
+    case fps = "FPS"
+    case lite = "Lite"
+    case standard = "Default"
+    case rich = "Rich"
+    case full = "Full"
+
+    var title: String {
+        switch self {
+        case .fps: L10n.text("仅帧率（FPS）")
+        case .lite: L10n.text("精简（Lite）")
+        case .standard: L10n.text("标准（Default）")
+        case .rich: L10n.text("详细（Rich）")
+        case .full: L10n.text("完整（Full）")
+        }
+    }
+}
+
 /// 影响游戏运行的应用级设置（对照 YAAGL 的全局开关）。
 ///
 /// Metal HUD、Retina、按键映射统一放到「通用设置」。
@@ -385,11 +415,12 @@ public struct PersistedTaskRecord: Codable, Sendable, Identifiable {
 /// - `retinaMode` / `leftCommandIsCtrl` 写入各游戏 prefix 的
 ///   `HKCU\Software\Wine\Mac Driver`，在准备 prefix 与每次启动游戏前生效。
 nonisolated public struct GameEnvironmentSettings: Codable, Sendable, Equatable {
-    /// 显示 Metal 性能面板（`MTL_HUD_ENABLED=1`，使用系统默认的 Lite 布局）。
     public var metalHUD: Bool
+    public var metalHUDPreset: MetalHUDPreset
     /// `RetinaMode`：true（`y`）= Wine 按屏幕设备像素渲染，画面更锐利、界面偏小；
     /// false（`n`）= 按 macOS 逻辑分辨率渲染（YAAGL 的默认值）。
     public var retinaMode: Bool
+    public var immersiveWindow: Bool
     /// `LeftCommandIsCtrl`：把左 Command 键映射为 Control（游戏内快捷键）。
     public var leftCommandIsCtrl: Bool
     /// Opt-in NGX Super Resolution compatibility; quality is selected in the game.
@@ -397,24 +428,31 @@ nonisolated public struct GameEnvironmentSettings: Codable, Sendable, Equatable 
 
     public init(
         metalHUD: Bool = false,
+        metalHUDPreset: MetalHUDPreset = .lite,
         retinaMode: Bool = true,
+        immersiveWindow: Bool = true,
         leftCommandIsCtrl: Bool = false,
         dlssCompatibility: Bool = false
     ) {
         self.metalHUD = metalHUD
+        self.metalHUDPreset = metalHUDPreset
         self.retinaMode = retinaMode
+        self.immersiveWindow = immersiveWindow
         self.leftCommandIsCtrl = leftCommandIsCtrl
         self.dlssCompatibility = dlssCompatibility
     }
 
     private enum CodingKeys: String, CodingKey {
         // Legacy fpsUnlock is intentionally ignored and omitted on save.
-        case metalHUD, retinaMode, leftCommandIsCtrl, dlssCompatibility
+        case metalHUD, metalHUDPreset, retinaMode, immersiveWindow, leftCommandIsCtrl, dlssCompatibility
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         metalHUD = try values.decodeIfPresent(Bool.self, forKey: .metalHUD) ?? false
+        metalHUDPreset = try values.decodeIfPresent(String.self, forKey: .metalHUDPreset)
+            .flatMap(MetalHUDPreset.init(rawValue:)) ?? .lite
+        immersiveWindow = try values.decodeIfPresent(Bool.self, forKey: .immersiveWindow) ?? true
         retinaMode = try values.decodeIfPresent(Bool.self, forKey: .retinaMode) ?? true
         leftCommandIsCtrl = try values.decodeIfPresent(Bool.self, forKey: .leftCommandIsCtrl) ?? false
         dlssCompatibility = try values.decodeIfPresent(Bool.self, forKey: .dlssCompatibility) ?? false
@@ -438,14 +476,12 @@ nonisolated public struct GameEnvironmentSettings: Codable, Sendable, Equatable 
         ]
     }
 
-    /// 启动时需要注入的环境变量。
-    ///
-    /// 只开启 HUD，不再覆盖 `MTL_HUD_ELEMENTS` / `MTL_HUD_SCALE`（用户指令 2026-10-08：
-    /// 「面板设置为正常的，不再修改为最小尺寸与 fps only」）。让 Metal HUD 使用系统默认的
-    /// **Lite** 布局：设备名、图层分辨率与 present 模式、内存占用、FPS / GPU 时间 / 帧间隔图表。
     nonisolated public var environmentVariables: [String: String] {
         guard metalHUD else { return [:] }
-        return ["MTL_HUD_ENABLED": "1"]
+        // Lite is Metal's implicit layout. Preserve the original launch environment for it.
+        var result = ["MTL_HUD_ENABLED": "1"]
+        if metalHUDPreset != .lite { result["MTL_HUD_ELEMENTS"] = metalHUDPreset.rawValue }
+        return result
     }
 }
 

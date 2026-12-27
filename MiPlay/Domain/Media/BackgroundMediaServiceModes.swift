@@ -40,7 +40,13 @@ extension BackgroundMediaService {
 
     /// 加载指定游戏的背景素材
     public func loadMedia(for gameId: String) async {
+        await loadMedia(for: gameId, onTransfer: nil)
+    }
+
+    internal func loadMedia(for gameId: String, onTransfer: TransferObserver?) async {
         let operationID = UUID()
+        transferObservers[operationID] = onTransfer
+        defer { transferObservers.removeValue(forKey: operationID) }
         backgroundRetentionTasks.removeValue(forKey: gameId)?.cancel()
         backgroundRetentionTokens.removeValue(forKey: gameId)
         backgroundLoadGenerations[gameId] = operationID
@@ -244,7 +250,7 @@ extension BackgroundMediaService {
                let videoURL = URL(string: videoURLStr) {
                 let webmDest = await cacheURL(gameId: gameId, backgroundId: bgId, type: .video, ext: "webm").path
                 if !(await hasSubCache(for: gameId, backgroundId: bgId, type: .video, ext: "webm")) {
-                    await downloadFile(from: videoURL, to: webmDest)
+                    await downloadFile(from: videoURL, to: webmDest, generation: generation)
                 }
                 guard isCurrentLoad(for: gameId, generation: generation) else { return }
                 if FileManager.default.fileExists(atPath: webmDest) {
@@ -327,17 +333,20 @@ extension BackgroundMediaService {
     // MARK: - Helpers
 
     /// 下载文件到指定路径。预览等可取消流程会向底层 URLSession 传播取消。
-    internal func downloadFile(from url: URL, to destPath: String) async {
+    internal func downloadFile(from url: URL, to destPath: String, generation: UUID? = nil) async {
         let network = networkProvider
         let sessionID = UUID()
+        let observer = generation.flatMap { transferObservers[$0] }
         let stream = await network.download(from: url, to: destPath, sessionID: sessionID)
         await withTaskCancellationHandler {
-            for await _ in stream {
+            for await tick in stream {
                 if Task.isCancelled { break }
+                if tick.error == nil { await observer?(tick) }
             }
         } onCancel: {
             Task { await network.cancelDownload(sessionID: sessionID) }
         }
+        await observer?(nil)
     }
     /// Download away from the live group, validate with the native decoder,
     /// then publish the original bytes only if this load still owns the group.
@@ -353,7 +362,7 @@ extension BackgroundMediaService {
         let temporary = FileManager.default.temporaryDirectory
             .appendingPathComponent("miplay-image-\(UUID().uuidString).webp")
         defer { try? FileManager.default.removeItem(at: temporary) }
-        await downloadFile(from: url, to: temporary.path)
+        await downloadFile(from: url, to: temporary.path, generation: generation)
         guard isCurrentLoad(for: gameId, generation: generation) else { return nil }
         let decodable = await Task.detached(priority: .utility) {
             Self.isDecodableOriginalImage(at: temporary)

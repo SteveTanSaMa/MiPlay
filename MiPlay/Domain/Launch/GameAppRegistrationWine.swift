@@ -21,7 +21,8 @@ extension GameAppRegistration {
         }
         var environment = gameWindowEnvironment(
             for: gameType, executablePath: executablePath, assetRootURL: assetRootURL,
-            usesCrossOverLoaderPaths: registration.usesCrossOverLoaderPaths
+            usesCrossOverLoaderPaths: registration.usesCrossOverLoaderPaths,
+            providesGameIdentity: registration.usesGameIdentityEnvironment
         )
         let window: (executableURL: URL, runtimeNTDLLURL: URL)?
         if loaderApplied, let helper {

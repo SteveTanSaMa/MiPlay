@@ -27,11 +27,11 @@ nonisolated struct SophonPatchClient: Sendable {
     let session: URLSession
     init(session: URLSession = .shared) { self.session = session }
 
-    func fetch(build: SophonBuild, from version: String) async throws -> [SophonPatchCategory] {
+    func fetch(build: SophonBuild, from version: String, allowCompressedFallback: Bool = false) async throws -> [SophonPatchCategory] {
         guard build.diffTags.contains(version), version != build.version else {
             throw SophonProtocolError.unsupported("官方未提供此版本的直接差分")
         }
-        var components = URLComponents(string: "https://api-takumi.mihoyo.com/downloader/sophon_chunk/api/getPatchBuild")!
+        var components = SophonGameProfile.downloadEndpoint("getPatchBuild", region: build.region)
         components.queryItems = [URLQueryItem(name: "branch", value: build.branch), URLQueryItem(name: "package_id", value: build.packageID), URLQueryItem(name: "password", value: build.password)]
         guard let url = components.url else { throw SophonProtocolError.invalidResponse("无效的差分元数据地址") }
         var request = URLRequest(url: url)
@@ -64,10 +64,25 @@ nonisolated struct SophonPatchClient: Sendable {
                   let prefixText = manifestDownload["url_prefix"] as? String,
                   let manifestPrefix = Self.safePrefix(prefixText),
                   let patchDownload = entry["diff_download"] as? [String: Any],
-                  Self.integer(patchDownload["encryption"]) == 0, Self.integer(patchDownload["compression"]) == 0,
+                  Self.integer(patchDownload["encryption"]) == 0,
+                  let patchCompression = Self.integer(patchDownload["compression"]),
                   let patchPrefixText = patchDownload["url_prefix"] as? String,
                   let patchPrefix = Self.safePrefix(patchPrefixText) else {
                 throw SophonProtocolError.invalidResponse("官方差分分类无效")
+            }
+            guard patchCompression == 0 || patchCompression == 1 else {
+                throw SophonProtocolError.unsupported("暂不支持官方差分资源的压缩格式")
+            }
+            if patchCompression == 1 {
+                // ZZZ marks archives of individually compressed HDIFF13 slices as Zstd.
+                // Their wire and archive sizes agree; the offsets still address CDN bytes.
+                let stats = (entry["stats"] as? [String: [String: Any]])?[version]
+                let wireBytes = Self.integer(stats?["compressed_size"])
+                let archiveBytes = Self.integer(stats?["uncompressed_size"])
+                if allowCompressedFallback, wireBytes == nil || wireBytes != archiveBytes { continue }
+                if let wireBytes, let archiveBytes, wireBytes != archiveBytes {
+                    throw SophonProtocolError.unsupported("暂不支持官方差分资源的压缩格式")
+                }
             }
             let manifestSuffix = manifestDownload["url_suffix"] as? String ?? ""
             let suffix = patchDownload["url_suffix"] as? String ?? ""

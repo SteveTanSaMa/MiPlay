@@ -1,5 +1,6 @@
 // Source: Implementation maintenance split -> UI state and accessibility contracts
 import Combine
+import SwiftUI
 import XCTest
 @testable import MiPlay
 
@@ -8,6 +9,106 @@ import XCTest
 }
 
 @MainActor extension MiPlayCoreTests {
+    func testFirstWineSetupFetchesOnlyCurrentBackgroundAfterConsentAndReportsRealTransfer() async throws {
+        let metadata = Self.backgroundResponseJSON(groupIDs: ["first-home"])
+        // A valid WebP followed by an ancillary RIFF chunk. A larger, paced file
+        // lets URLSession deliver intermediate byte counts before native decode.
+        var asset = Self.backgroundWebPFixture
+        if !asset.count.isMultiple(of: 2) { asset.append(0) }
+        let padding = Data(repeating: 0, count: 256 * 1024)
+        asset.append(contentsOf: "JUNK".utf8)
+        withUnsafeBytes(of: UInt32(padding.count).littleEndian) { asset.append(contentsOf: $0) }
+        asset.append(padding)
+        let riffSize = UInt32(asset.count - 8).littleEndian
+        withUnsafeBytes(of: riffSize) { asset.replaceSubrange(4..<8, with: $0) }
+        let file = asset
+        MockURLProtocol.configure { request in
+            if request.url?.path.contains("getAllGameBasicInfo") == true { return .init(data: metadata) }
+            if request.url?.lastPathComponent == "first-home.webp" { return .init(data: file, chunkDelay: 0.035) }
+            return .init(data: Data(), statusCode: 404)
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let network = NetworkDownloadProvider(session: URLSession(configuration: configuration))
+        let fixture = try await makeScheduler(networkProvider: network)
+        let model = firstRunMediaLibrary(fixture)
+        XCTAssertEqual(model.firstRunMediaState, .waiting)
+        await model.retryFirstRunMedia()
+        let beforeConsent = await fixture.scheduler.allTaskSnapshots()
+        XCTAssertFalse(beforeConsent.contains { $0.type == .backgroundMediaLoad })
+        XCTAssertNil(model.backgroundMedia[.genshinImpact])
+
+        let firstWindow = Task { await model.initialize(forFirstLaunch: true) }
+        firstWindow.cancel()
+        async let secondWindow: Void = model.initialize(forFirstLaunch: true)
+        await firstWindow.value
+        await secondWindow
+        try await waitForFirstMedia(model) { state in
+            guard case .working(let progress) = state, let fraction = progress.fraction else { return false }
+            return fraction > 0 && fraction < 1 && progress.transfer?.amount != nil
+        }
+        try await waitForFirstMedia(model) { $0 == .ready }
+        let path = try XCTUnwrap(model.backgroundMedia[.genshinImpact]?.imagePath)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), file)
+        await model.refreshUpdatesOnActivation(now: .now.advanced(by: .seconds(360)))
+        let tasks = await fixture.scheduler.allTaskSnapshots()
+        XCTAssertFalse(tasks.contains { $0.type == .versionCheck })
+        XCTAssertEqual(tasks.filter { $0.type == .backgroundMediaLoad }.compactMap(\.gameId), [GameType.genshinImpact.rawValue])
+
+        let current = fixture.backgroundMediaService
+        let coldMedia = BackgroundMediaService(mediaTranscoder: current.mediaTranscoder, mediaCacheManager: current.mediaCacheManager,
+                                              networkProvider: network, persistenceStore: fixture.persistence, logWriter: fixture.logger)
+        MockURLProtocol.configure { _ in .init(data: Data(), statusCode: 503) }
+        let reopened = firstRunMediaLibrary(fixture, media: coldMedia)
+        await reopened.initialize(forFirstLaunch: true)
+        try await waitForFirstMedia(reopened) { $0 == .ready }
+        XCTAssertEqual(reopened.backgroundMedia[.genshinImpact]?.imagePath, path)
+        let afterReopen = await fixture.scheduler.allTaskSnapshots().filter { $0.type == .backgroundMediaLoad }
+        XCTAssertEqual(afterReopen.count, 1)
+    }
+
+    func testFirstWineSetupRestoresBackgroundFailureAndRetriesWithoutRestartingWine() async throws {
+        let network = try makeMockNetwork(response: Data(), statusCode: 503)
+        let fixture = try await makeScheduler(networkProvider: network)
+        let model = firstRunMediaLibrary(fixture)
+        await model.initialize(forFirstLaunch: true)
+        let failed: (FirstRunMediaState) -> Bool = { if case .failed(let message) = $0 { return !message.isEmpty }; return false }
+        try await waitForFirstMedia(model, until: failed)
+        XCTAssertNil(model.backgroundMedia[.genshinImpact])
+
+        let restarted = try await makeScheduler(store: fixture.persistence, networkProvider: network)
+        let reopened = firstRunMediaLibrary(restarted)
+        await reopened.initialize(forFirstLaunch: true)
+        try await waitForFirstMedia(reopened, until: failed)
+        let beforeRetry = await restarted.scheduler.allTaskSnapshots().filter { $0.type == .backgroundMediaLoad }
+        XCTAssertEqual(beforeRetry.count, 1)
+        let metadata = Self.backgroundResponseJSON(groupIDs: ["retry"])
+        MockURLProtocol.configure { request in
+            if request.url?.path.contains("getAllGameBasicInfo") == true { return .init(data: metadata) }
+            return .init(data: Self.backgroundWebPFixture)
+        }
+        async let secondRetry: Void = reopened.retryFirstRunMedia()
+        await reopened.retryFirstRunMedia()
+        await secondRetry
+        try await waitForFirstMedia(reopened) { $0 == .ready }
+        let afterRetry = await restarted.scheduler.allTaskSnapshots().filter { $0.type == .backgroundMediaLoad }
+        XCTAssertEqual(afterRetry.map(\.state), [.failed, .completed])
+    }
+
+    private func firstRunMediaLibrary(_ fixture: SchedulerFixture, media: BackgroundMediaService? = nil) -> LibraryViewModel {
+        LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                         backgroundMediaService: media ?? fixture.backgroundMediaService, persistenceStore: fixture.persistence,
+                         taskScheduler: fixture.scheduler, logWriter: fixture.logger)
+    }
+
+    private func waitForFirstMedia(_ model: LibraryViewModel, until satisfied: (FirstRunMediaState) -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while !satisfied(model.firstRunMediaState) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(satisfied(model.firstRunMediaState), "Actual media state: \(model.firstRunMediaState)")
+    }
+
     func testScreenshotDirectoryUsesResolvedBookmarkAndKeepsScopeUntilFinderOpens() async throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -75,7 +176,7 @@ import XCTest
                 XCTAssertFalse(FileManager.default.fileExists(atPath: screenshots.path))
                 XCTAssertTrue(opened.urls.isEmpty)
             case "file":
-                XCTAssertEqual(model.errorMessage, L10n.text("无法打开截图目录：ScreenShot 路径不是文件夹。"))
+                XCTAssertEqual(model.errorMessage, L10n.text("无法打开截图目录：%@ 路径不是文件夹。", "ScreenShot"))
                 XCTAssertTrue(toasts.isEmpty)
                 XCTAssertTrue(opened.urls.isEmpty)
             default:
@@ -185,16 +286,16 @@ import XCTest
     }
 
     func testGameRailDragKeepsPointerAlignedWhenCrossingAndReversingSlots() throws {
-        let order: [GameType] = [.genshinImpact, .honkaiStarRail, .zenlessZoneZero]
+        let order = GameType.allCases
         var drag = try XCTUnwrap(GameRailDragSession(type: .genshinImpact, order: order))
         drag.update(translation: CGSize(width: 7, height: 37))
         XCTAssertEqual(drag.order, order)
         drag.update(translation: CGSize(width: 7, height: 45))
-        XCTAssertEqual(drag.order, [.honkaiStarRail, .genshinImpact, .zenlessZoneZero])
+        XCTAssertEqual(drag.order, [.honkaiStarRail, .genshinImpact, .zenlessZoneZero, .petitPlanet])
         XCTAssertEqual(drag.offset.width, 7)
         XCTAssertEqual(GameRailDragSession.stride + drag.offset.height, 45)
         drag.update(translation: CGSize(width: -4, height: 150))
-        XCTAssertEqual(drag.order, [.honkaiStarRail, .zenlessZoneZero, .genshinImpact])
+        XCTAssertEqual(drag.order, [.honkaiStarRail, .zenlessZoneZero, .genshinImpact, .petitPlanet])
         XCTAssertEqual(2 * GameRailDragSession.stride + drag.offset.height, 150)
         drag.update(translation: .zero)
         XCTAssertEqual(drag.order, order, "Returning to the start must undo the local preview")
@@ -203,10 +304,10 @@ import XCTest
     }
 
     func testGameRailDragClampsLargeMovesAndExcludesSettingsAndOutsideDrops() throws {
-        let order: [GameType] = [.genshinImpact, .honkaiStarRail, .zenlessZoneZero]
-        var drag = try XCTUnwrap(GameRailDragSession(type: .zenlessZoneZero, order: order))
+        let order = GameType.allCases
+        var drag = try XCTUnwrap(GameRailDragSession(type: .petitPlanet, order: order))
         drag.update(translation: CGSize(width: 0, height: -1000))
-        XCTAssertEqual(drag.order, [.zenlessZoneZero, .genshinImpact, .honkaiStarRail])
+        XCTAssertEqual(drag.order, [.petitPlanet, .genshinImpact, .honkaiStarRail, .zenlessZoneZero])
         drag.update(translation: CGSize(width: 0, height: 1000))
         XCTAssertEqual(drag.order, order)
         let lastValid = drag
@@ -214,7 +315,8 @@ import XCTest
         XCTAssertEqual(drag, lastValid)
         XCTAssertTrue(drag.acceptsDrop(at: CGPoint(x: 32, y: 42)))
         XCTAssertTrue(drag.acceptsDrop(at: CGPoint(x: 32, y: 194)))
-        XCTAssertFalse(drag.acceptsDrop(at: CGPoint(x: 32, y: 258)), "Settings stays fixed below the game slots")
+        XCTAssertTrue(drag.acceptsDrop(at: CGPoint(x: 32, y: 258)))
+        XCTAssertFalse(drag.acceptsDrop(at: CGPoint(x: 32, y: 334)), "Settings stays fixed below the game slots")
         XCTAssertFalse(drag.acceptsDrop(at: CGPoint(x: 130, y: 118)))
         XCTAssertFalse(drag.acceptsDrop(at: CGPoint(x: 32, y: -20)))
         XCTAssertFalse(drag.acceptsDrop(at: CGPoint(x: CGFloat.nan, y: 42)))
@@ -297,7 +399,7 @@ import XCTest
                                                      terminatedBySignal: false)
         try await waitForFailure(failure)
         XCTAssertEqual(notices.map(\.title), [L10n.text("游戏意外退出")])
-        XCTAssertEqual(notices.map(\.detail), [game.type.displayName])
+        XCTAssertEqual(notices.map(\.detail), ["\(game.type.displayName)\n\(failure)"])
         XCTAssertNil(model.errorMessage)
 
         try await fixture.registry.transitionGame(id: game.id, to: .launching)
@@ -337,7 +439,7 @@ import XCTest
         XCTAssertEqual(model.primaryButtonState.action, .launch)
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(notices.map(\.title), [L10n.text("游戏目录权限未确认")])
-        XCTAssertEqual(notices.map(\.detail), [first.type.displayName])
+        XCTAssertEqual(notices.map(\.detail), ["\(first.type.displayName)\nDirectory access expired"])
 
         model.selectGame(id: first.id)
         XCTAssertEqual(model.primaryButtonState.action, .reauthorizeDirectory)
@@ -366,9 +468,12 @@ import XCTest
         var task = ScheduledTask(type: .gameLaunch, gameId: game.id)
         task.state = .running
         task.phaseDescription = "正在修复游戏文件"
+        task.progress = 0.4
         await model.project(task)
         XCTAssertEqual(model.primaryButtonState.label, L10n.text("恢复中"))
         XCTAssertEqual(model.primaryOperationProgress?.title, L10n.text("正在修复游戏文件"))
+        let percentage = 0.4.formatted(.percent.precision(.fractionLength(0)).locale(L10n.locale))
+        XCTAssertEqual(model.primaryDetail, "\(L10n.text("正在修复游戏文件")) · \(percentage)")
         XCTAssertTrue(notices.isEmpty)
 
         task.state = .completed
@@ -561,6 +666,10 @@ import XCTest
         task.outcome = "gamePredownloaded"
         await model.projectGameDownload(task)
         XCTAssertEqual(model.unstartedPredownloadVersions, [games[1].id: "2.0.0"])
+        XCTAssertFalse(model.canStartPredownload(for: first.id))
+        await model.startPredownload(for: first.id)
+        let submissions = await fixture.scheduler.allTaskSnapshots().filter { $0.type == .gamePredownload }
+        XCTAssertTrue(submissions.isEmpty)
 
         await probe.set(.offer("3.0.0"), for: first.type)
         await model.refreshPredownloadAvailability(for: first.type)
@@ -571,6 +680,42 @@ import XCTest
                                                 L10n.text("可预下载 %@", "3.0.0")])
         XCTAssertEqual(discoveries.last?.detail, first.type.displayName)
         XCTAssertEqual(model.unstartedPredownloadVersions, [first.id: "3.0.0", games[1].id: "2.0.0"])
+    }
+
+    func testCompletedPredownloadStaysHiddenAfterRelaunchAndOtherDownloads() async throws {
+        var game = gameForDownloadPresentation(type: .zenlessZoneZero)
+        game.clientRegion = .cn
+        let path = try XCTUnwrap(game.location?.lastKnownPath)
+        let fixture = try await makeScheduler(games: [game])
+        let preload = PersistedTaskRecord(
+            id: "completed-preload", type: ScheduledTaskType.gamePredownload.rawValue, gameID: game.id,
+            status: "completed", phase: "预下载完成", progress: 1, outcome: "gamePredownloaded", error: nil,
+            recovery: nil, createdAt: Date(timeIntervalSince1970: 1),
+            context: ["predownloadVersion": "2.0.0", "predownloadLocationPath": path]
+        )
+        let laterTask = PersistedTaskRecord(
+            id: "other-download", type: ScheduledTaskType.gameUpdate.rawValue, gameID: game.id,
+            status: "completed", phase: "更新完成", progress: 1, outcome: "gameUpdated", error: nil,
+            recovery: nil, createdAt: Date(timeIntervalSince1970: 2)
+        )
+        try await fixture.persistence.updateAppData { $0.taskHistory.append(contentsOf: [preload, laterTask]) }
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger, predownloadLookup: { _, _ in "2.0.0" })
+        await model.initialize()
+        await model.refreshPredownloadAvailability(for: game.type)
+        XCTAssertEqual(model.gameDownloadTasks[game.id]?.id, ScheduledTaskID(laterTask.id))
+        XCTAssertEqual(model.availablePredownloadVersion(for: game.id), "2.0.0")
+        XCTAssertNil(model.unstartedPredownloadVersions[game.id])
+        XCTAssertFalse(model.canStartPredownload(for: game.id))
+
+        var moved = try XCTUnwrap(game.location)
+        moved.lastKnownPath = path + "-other"
+        moved.bookmarkData = Data("other-location".utf8)
+        try await fixture.registry.updateResolvedLocation(id: game.id, location: moved)
+        await model.refreshGames()
+        await model.refreshPredownloadAvailability(for: game.type)
+        XCTAssertEqual(model.unstartedPredownloadVersions[game.id], "2.0.0")
     }
 
     func testDownloadToastsAnnounceLiveCompletionAndPauseOnlyOnce() async throws {
@@ -661,6 +806,35 @@ import XCTest
         let upgraded = try GameDownloadPresentation.resumedUpdateContext(from: unbound, game: game, confirmedMainland: false,
                                                                         confirmationBookmark: nil, repository: repository)
         XCTAssertEqual(upgraded["updateLocationBookmark"], Data([3]).base64EncodedString())
+    }
+
+    func testPetitPlanetRecognizesItsPCDirectoryAndEnablesLaunch() async throws {
+        let type = GameType.petitPlanet
+        let parent = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let directory = parent.appendingPathComponent("PetitPlanet Game", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        XCTAssertNil(type.resolvedInstallationDirectory(at: parent))
+        try Data().write(to: directory.appendingPathComponent("PetitPlanet.exe"))
+        for candidate in [directory, parent] {
+            XCTAssertEqual(type.resolvedInstallationDirectory(at: candidate)?.path, directory.path)
+        }
+        XCTAssertEqual(type.definition.screenshotDirectoryName, "PhotoAlbum")
+        XCTAssertEqual(type.definition.contentCapabilities,
+                       .init(sophonInstall: true, sophonUpdate: false, sophonPredownload: false))
+        XCTAssertTrue(LaunchCompatibilityEnvironment.profile(for: type).canLaunch)
+
+        let fixture = try await makeScheduler()
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger)
+        await model.initialize()
+        model.selectGame(id: type.rawValue)
+        XCTAssertEqual(model.primaryButtonState.action, .locate)
+        XCTAssertTrue(model.canInstallGame(for: type.rawValue))
+        _ = try await fixture.registry.transitionGame(id: type.rawValue, to: .installed)
+        await model.refreshGames()
+        XCTAssertEqual(model.primaryButtonState.action, .launch)
     }
 
     func testLocateInterruptedTransactionRegistersRecoveryWithoutExecutable() async throws {
@@ -1203,7 +1377,7 @@ import XCTest
             game.lastMetadata = nil
             game.metadataFailure = "更新中断后无法读取版本证据"
             XCTAssertEqual(GameDownloadPresentation.mainlandEligibility(for: game), .requiresConfirmation)
-            XCTAssertTrue(GameDownloadPresentation.canSubmitUpdate(for: game))
+            XCTAssertEqual(GameDownloadPresentation.canSubmitUpdate(for: game), type.definition.contentCapabilities.sophonUpdate)
             game.state = .installed
             XCTAssertEqual(GameDownloadPresentation.mainlandEligibility(for: game), .unsupported)
         }
@@ -1323,6 +1497,109 @@ import XCTest
         XCTAssertEqual(GameDownloadPresentation.mainlandEligibility(for: malformed), .unsupported)
         let unknown = gameForDownloadPresentation(type: .honkaiStarRail, channel: "")
         XCTAssertEqual(GameDownloadPresentation.mainlandEligibility(for: unknown), .unsupported)
+    }
+
+    func testGlobalDownloadPresentationBindsUpdatesAndRetriesToTheClientRegion() throws {
+        var game = gameForDownloadPresentation(type: .honkaiStarRail, uapc: #"{"hkrpg_global":{}}"#)
+        XCTAssertNil(GameDownloadPresentation.contentRegion(for: game))
+        game.clientRegion = .global
+        XCTAssertEqual(GameDownloadPresentation.contentRegion(for: game), .global)
+        XCTAssertTrue(GameDownloadPresentation.canSubmitUpdate(for: game))
+        XCTAssertTrue(GameDownloadPresentation.canPredownload(game))
+
+        let context = try GameDownloadPresentation.updateDownloadContext(
+            for: game, confirmedMainland: false, confirmationBookmark: nil
+        )
+        let regionKey = ScheduledTask.sophonRegionContextKey
+        XCTAssertEqual(context[regionKey], GameClientRegion.global.rawValue)
+        func paused(in region: GameClientRegion?) -> ScheduledTask {
+            var taskContext = context
+            taskContext[regionKey] = region?.rawValue
+            var task = ScheduledTask(type: .gameUpdate, gameId: game.id, context: taskContext)
+            task.state = .cancelled
+            return task
+        }
+        XCTAssertTrue(GameDownloadPresentation.canResume(paused(in: .global), for: game))
+        XCTAssertFalse(GameDownloadPresentation.canResume(paused(in: .cn), for: game))
+        XCTAssertFalse(GameDownloadPresentation.canResume(paused(in: nil), for: game))
+
+        game.clientRegion = .channel
+        XCTAssertFalse(GameDownloadPresentation.canSubmitUpdate(for: game))
+        XCTAssertFalse(GameDownloadPresentation.canPredownload(game))
+    }
+
+    func testRegionSegmentsKeepInstalledRegionUntilConversionCompletes() {
+        var requests: [GameClientRegion] = []
+        let picker = ClientRegionSegments(region: .cn, gameType: .genshinImpact) { requests.append($0) }
+        let coordinator = picker.makeCoordinator()
+        let control = NSSegmentedControl(labels: ["国服", "B服", "国际服"], trackingMode: .selectOne,
+                                         target: nil, action: nil)
+        XCTAssertEqual(ClientRegionSegments.regions, [.cn, .channel, .global])
+        control.selectedSegment = 2
+        coordinator.selectRegion(control)
+        XCTAssertEqual(requests, [.global])
+        XCTAssertEqual(control.selectedSegment, 0)
+        control.setEnabled(false, forSegment: 1)
+        control.selectedSegment = 1
+        coordinator.selectRegion(control)
+        XCTAssertEqual(requests, [.global])
+        XCTAssertEqual(control.selectedSegment, 0)
+    }
+
+    func testClientConversionPresentationUsesTheOriginalDirectoryAndTheTargetRegion() throws {
+        var game = gameForDownloadPresentation(type: .genshinImpact)
+        game.clientRegion = .cn
+        let bookmark = try XCTUnwrap(game.location?.bookmarkData)
+        var task = ScheduledTask(type: .gameUpdate, gameId: game.id, context: [
+            ScheduledTask.clientConversionSourceKey: GameClientRegion.cn.rawValue,
+            ScheduledTask.clientConversionTargetKey: GameClientRegion.channel.rawValue,
+            "updateLocationBookmark": bookmark.base64EncodedString()
+        ])
+        task.state = .cancelled
+        XCTAssertTrue(GameDownloadPresentation.hasUnfinishedClientConversion(task))
+        XCTAssertFalse(GameDownloadPresentation.canResume(task, for: game))
+        XCTAssertTrue(GameDownloadPresentation.canSubmitUpdate(for: game, task: task))
+        game.state = .gameUpdating
+        XCTAssertFalse(GameDownloadPresentation.canSubmitUpdate(for: game, task: task))
+        game.state = .installed
+
+        task.state = .completed
+        task.outcome = "clientConverted"
+        XCTAssertFalse(GameDownloadPresentation.resultConfirmed(for: task, game: game))
+        game.clientRegion = .channel
+        XCTAssertTrue(GameDownloadPresentation.resultConfirmed(for: task, game: game))
+        game.location?.bookmarkData = Data("different-location".utf8)
+        XCTAssertFalse(GameDownloadPresentation.resultConfirmed(for: task, game: game))
+    }
+
+    func testSettingsAllowsAnotherTargetAfterConversionPausesBeforeWriting() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var game = gameForDownloadPresentation()
+        game.clientRegion = .cn
+        game.location?.lastKnownPath = directory.path
+        let bookmark = try XCTUnwrap(game.location?.bookmarkData)
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: directory, isStale: false) },
+            refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in }
+        ))
+        var paused = ScheduledTask(type: .gameUpdate, gameId: game.id, context: [
+            ScheduledTask.clientConversionSourceKey: GameClientRegion.cn.rawValue,
+            ScheduledTask.clientConversionTargetKey: GameClientRegion.global.rawValue,
+            "updateLocationBookmark": bookmark.base64EncodedString()
+        ])
+        paused.state = .cancelled
+        try await fixture.scheduler.commit(paused)
+        let repository = await fixture.registry.fileSystemRepository
+        let model = makeDownloadSettingsModel(fixture: fixture, repository: repository)
+        await model.loadSettings()
+
+        XCTAssertEqual(model.clientConversionTasks[game.id]?.id, paused.id)
+        XCTAssertTrue(model.canResumeClientConversion(for: game.id))
+        XCTAssertTrue(model.canStartClientConversion(for: game))
+        XCTAssertTrue(model.canUpdateGame(for: game.id))
+        game.state = .gameUpdating
+        XCTAssertFalse(model.canStartClientConversion(for: game))
     }
 
     func testGameDownloadUICanRecoverInterruptedUpdateAndDownloadWhilePlaying() {
@@ -1551,6 +1828,79 @@ import XCTest
         XCTAssertEqual(OperationProgressPresentation(task: legacy).context, L10n.text("后台预下载"))
     }
 
+    func testLauncherShowsPredownloadFromQueueThroughManifestFailureAndAllowsRetry() async throws {
+        let directory = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var game = gameForDownloadPresentation(type: .zenlessZoneZero)
+        game.location?.lastKnownPath = directory.path
+        let bookmark = try XCTUnwrap(game.location?.bookmarkData)
+        let type = game.type
+        let exe = directory.appendingPathComponent(type.definition.mainlandExecutableName)
+        try Data("installed".utf8).write(to: exe)
+        let config = "[General]\ngame_version=1.0.0\nchannel=1\nsub_channel=1\ncps=mihoyo\n"
+        try Data(config.utf8).write(to: directory.appendingPathComponent("config.ini"))
+        let resolver = BookmarkResolver(resolve: { _ in .init(url: directory, isStale: false) },
+                                        refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let fixture = try await makeScheduler(games: [game], latestVersions: [type: "1.0.0"],
+                                              bookmarkResolver: resolver, sophonSession: session)
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger, predownloadLookup: { _, _ in "9.9.0" })
+        let failed = expectation(description: "Launcher shows the preparation error")
+        var failureDetail: String?
+        let observation = model.toastCenter.messages.sink { notice in
+            if notice.kind == .warning {
+                failureDetail = notice.detail
+                failed.fulfill()
+            }
+        }
+        defer { observation.cancel() }
+        await model.initialize(forFirstLaunch: true)
+        await model.refreshPredownloadAvailability(for: type)
+        let queued = ScheduledTask(type: .gamePredownload, gameId: game.id)
+        XCTAssertEqual(GameDownloadMeterPresentation(launcherTask: queued, tick: nil)?.status, L10n.text("等待执行"))
+
+        let request = expectation(description: "Metadata request in flight")
+        let gate = DispatchGroup()
+        gate.enter()
+        MockURLProtocol.configure { _ in
+            request.fulfill()
+            return .init(data: Data("unreadable manifest".utf8), deliveryGate: gate)
+        }
+        do {
+            defer { gate.leave() }
+            await model.startPredownload(for: game.id)
+            await fulfillment(of: [request], timeout: 5)
+            let task = try XCTUnwrap(model.gameDownloadTasks[game.id])
+            let meter = try XCTUnwrap(GameDownloadMeterPresentation(launcherTask: task, tick: model.gameDownloadProgress[game.id]))
+            XCTAssertEqual(meter.status, L10n.text("正在获取预下载清单"))
+            XCTAssertNil(meter.percentage)
+        }
+        await fulfillment(of: [failed], timeout: 5)
+        let interrupted = try XCTUnwrap(model.gameDownloadTasks[game.id])
+        XCTAssertEqual(interrupted.state, .failed)
+        let cause = try XCTUnwrap(interrupted.error)
+        XCTAssertEqual(failureDetail, type.displayName + "\n" + L10n.text(cause))
+        XCTAssertTrue(model.canResumeGameDownload(for: game.id))
+
+        // Replace the MockURLProtocol response used by the scheduler's existing session.
+        let restoredService = try makeSophonInstallerSession(files: [:], deletions: ["removed.bin": Data("old".utf8)],
+            branchGameID: type.definition.mainlandGameID, branchBiz: type.definition.mainlandBiz,
+            branchVersion: "1.0.0", preDownloadVersion: "9.9.0")
+        defer { restoredService.invalidateAndCancel() }
+        await model.resumeGameDownload(for: game.id)
+        let retry = try XCTUnwrap(model.gameDownloadTasks[game.id])
+        XCTAssertNotEqual(retry.id, interrupted.id)
+        let completed = try await waitForTask(retry.id, scheduler: fixture.scheduler)
+        XCTAssertEqual(completed.outcome, "gamePredownloaded", completed.error ?? "")
+        XCTAssertNil(GameDownloadMeterPresentation(launcherTask: completed, tick: nil))
+        XCTAssertEqual(try String(contentsOf: exe, encoding: .utf8), "installed")
+    }
+
     func testGameDownloadMeterUsesAggregateBytesInsteadOfPhasePercentages() {
         let gameID = GameType.genshinImpact.rawValue
         var task = ScheduledTask(type: .gamePredownload, gameId: gameID)
@@ -1565,14 +1915,18 @@ import XCTest
         XCTAssertEqual(active.percentage, 0.42.formatted(.percent.precision(.fractionLength(0)).locale(L10n.locale)))
         XCTAssertNotNil(active.amount)
         XCTAssertNil(active.status)
-        XCTAssertFalse(GameDownloadMeterPresentation.isTransferring(task, tick: tick), "Cached bytes alone must not show the download card")
+        XCTAssertFalse(GameDownloadMeterPresentation.isTransferring(task, tick: tick), "Cached bytes are not a network transfer")
         let networkTick = TaskProgress(taskId: task.id, phase: task.phaseDescription, progress: 0.8, statusText: "",
                                        download: .init(bytesReceived: 427, totalBytes: 1000, speed: 0, isTransferring: true))
         XCTAssertTrue(GameDownloadMeterPresentation.isTransferring(task, tick: networkTick))
 
         task.phaseDescription = "正在获取预下载清单"
         XCTAssertNil(GameDownloadMeterPresentation(task: task, tick: tick).fraction)
-        XCTAssertFalse(GameDownloadMeterPresentation.isTransferring(task, tick: networkTick), "An earlier phase must not keep the card visible")
+        XCTAssertFalse(GameDownloadMeterPresentation.isTransferring(task, tick: networkTick), "An earlier phase must not supply stale transfer data")
+        task.phaseDescription = "正在暂停…"
+        let stoppingTick = TaskProgress(taskId: task.id, phase: L10n.text(task.phaseDescription), progress: 0.8,
+                                        statusText: "", download: networkTick.download)
+        XCTAssertFalse(GameDownloadMeterPresentation.isTransferring(task, tick: stoppingTick))
         task.state = .cancelled
         let paused = GameDownloadMeterPresentation(task: task, tick: tick)
         XCTAssertEqual(paused.status, L10n.text("已暂停"))
@@ -1601,6 +1955,19 @@ import XCTest
                                             statusText: "", download: .init(bytesReceived: 99, totalBytes: 100, speed: 0, isTransferring: true))
         XCTAssertTrue(GameDownloadMeterPresentation.isTransferring(update, tick: fallbackTransfer))
         XCTAssertEqual(GameDownloadMeterPresentation(task: update, tick: fallbackTransfer).fraction, 0.99)
+    }
+
+    func testLauncherFailureCardOccupiesSpaceOnlyWhenPresent() {
+        let size = LauncherControlMetrics.actionSize
+        let toasts = ToastCenter()
+        func height(error: String?) -> CGFloat {
+            let content = Color.clear.frame(width: size.width, height: size.height)
+                .launcherFailurePresenter(toasts, error: error, dismissError: {})
+            return NSHostingView(rootView: content).fittingSize.height
+        }
+
+        XCTAssertEqual(height(error: nil), size.height, accuracy: 0.5)
+        XCTAssertGreaterThan(height(error: "Failed to launch the game"), size.height)
     }
 
     func testPartialUpdatePrimaryActionContinuesUpdateInsteadOfLaunchingGame() async throws {
@@ -1799,11 +2166,8 @@ import XCTest
         for item in items {
             XCTAssertFalse(item.sidebarTitle.isEmpty)
             XCTAssertFalse(item.title.isEmpty)
-            if item.gameType != nil {
-                XCTAssertNil(item.systemIcon)
-            } else {
-                XCTAssertFalse((item.systemIcon ?? "").isEmpty)
-            }
+            let glyph = NSImage(named: item.iconAsset)
+            XCTAssertEqual(glyph?.size, NSSize(width: 18, height: 18), item.iconAsset)
         }
         XCTAssertEqual(SettingsSidebarItem.game(.genshinImpact).sidebarTitle, L10n.text("原神"))
         XCTAssertEqual(SettingsSidebarItem.game(.honkaiStarRail).sidebarTitle, L10n.text("星穹铁道"))
@@ -2104,7 +2468,12 @@ import XCTest
         XCTAssertFalse(panel.collectionBehavior.contains(.canJoinAllSpaces))
     }
 
-    func testSettingsChromeRestoresNativeControlsWithoutChangingPanelRoleOrFrame() throws {
+    func testSettingsTooltipsCollapseLineBreaks() {
+        XCTAssertEqual(SettingsFormStyle.singleLineHelp("  第一行\r\n  \n第二行\u{2028}第三行 "), "第一行 第二行 第三行")
+        XCTAssertEqual(SettingsFormStyle.singleLineHelp("Metal HUD"), "Metal HUD")
+    }
+
+    func testSettingsChromeHidesToolbarAndKeepsNativeButtonsAndPanelRole() throws {
         let panel = NSPanel(
             contentRect: NSRect(x: 100, y: 200, width: 800, height: 448),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .utilityWindow, .fullSizeContentView],
@@ -2117,8 +2486,9 @@ import XCTest
         let controls: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
         let actions = controls.map { panel.standardWindowButton($0)?.action }
 
-        SettingsWindowChrome.configure(panel)
-        let toolbar = try XCTUnwrap(panel.toolbar)
+        // A reused panel may still carry toolbar chrome from its previous presentation.
+        panel.toolbar = NSToolbar(identifier: "PreviousSettingsToolbar")
+        panel.setFrame(originalFrame, display: false)
         for _ in 0..<3 {
             SettingsWindowChrome.configure(panel)
             panel.layoutIfNeeded()
@@ -2132,15 +2502,23 @@ import XCTest
         XCTAssertTrue(panel.collectionBehavior.contains(.moveToActiveSpace))
         XCTAssertFalse(panel.styleMask.contains(.utilityWindow))
         XCTAssertTrue(panel.styleMask.contains(.fullSizeContentView))
-        XCTAssertTrue(panel.toolbar === toolbar, "Repeated updates must reuse the native toolbar")
+        XCTAssertNil(panel.toolbar)
+        XCTAssertEqual(panel.titleVisibility, .hidden)
+        XCTAssertTrue(panel.titlebarAppearsTransparent)
+        XCTAssertEqual(NSWindow.frameRect(forContentRect: NSRect(origin: .zero, size: SettingsWindowChrome.contentSize),
+                                          styleMask: .titled).size, NSSize(width: 800, height: 500))
         XCTAssertEqual(panel.titlebarSeparatorStyle, .none)
 
         for (index, type) in controls.enumerated() {
             let button = try XCTUnwrap(panel.standardWindowButton(type))
             let rect = button.convert(button.bounds, to: nil)
             XCTAssertEqual(rect.size, NSSize(width: 14, height: 14))
-            XCTAssertEqual(rect.minX, 19 + CGFloat(index) * 23, accuracy: 0.5)
-            XCTAssertEqual(panel.frame.height - rect.maxY, 19, accuracy: 0.5)
+            XCTAssertFalse(button.isHidden)
+            XCTAssertEqual(rect.minX, 23 + CGFloat(index) * 23, accuracy: 0.5)
+            XCTAssertEqual(panel.frame.height - rect.maxY, 23, accuracy: 0.5)
+            let frameView = try XCTUnwrap(panel.contentView?.superview)
+            let lowerEdge = frameView.convert(NSPoint(x: rect.midX, y: rect.minY + 2), from: nil)
+            XCTAssertTrue(frameView.hitTest(lowerEdge) === button)
             XCTAssertTrue(button.target as? NSWindow === panel)
             XCTAssertEqual(button.action, actions[index], "Use the system window-control actions")
         }

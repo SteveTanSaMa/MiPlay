@@ -39,7 +39,8 @@ nonisolated func matchesLocalizedProgress(_ message: String, key: String) -> Boo
         networkProvider: NetworkDownloadProvider? = nil,
         backgroundFFmpegPath: String? = nil,
         bookmarkResolver: BookmarkResolver = .system,
-        sophonSession: URLSession = .shared
+        sophonSession: URLSession = .shared,
+        sophonAvailableBytes: (@Sendable (URL) throws -> UInt64)? = nil
     ) async throws -> SchedulerFixture {
         let persistence: PersistenceStore
         if let store {
@@ -48,7 +49,9 @@ nonisolated func matchesLocalizedProgress(_ message: String, key: String) -> Boo
             persistence = PersistenceStore(baseURL: try makeTemporaryDirectory())
         }
         if store == nil {
-            try await persistence.writeAppData(AppData(games: games))
+            // An explicit fixture represents a library saved by this build.
+            let knownTypes = games.isEmpty ? nil : GameType.allCases.map(\.rawValue)
+            try await persistence.writeAppData(AppData(games: games, knownBuiltInGameTypes: knownTypes))
         } else if games.isEmpty == false {
             var data = try await persistence.readAppData()
             data.games = games
@@ -130,7 +133,8 @@ nonisolated func matchesLocalizedProgress(_ message: String, key: String) -> Boo
             persistenceStore: persistence,
             logWriter: logger,
             wineVersionManager: wineManager,
-            backgroundMediaService: backgroundMediaService, sophonSession: sophonSession
+            backgroundMediaService: backgroundMediaService, sophonSession: sophonSession,
+            sophonAvailableBytes: sophonAvailableBytes
         )
         await registry.initialize()
         return SchedulerFixture(
@@ -180,7 +184,7 @@ nonisolated func matchesLocalizedProgress(_ message: String, key: String) -> Boo
         chunkDelay: TimeInterval = 0,
         catalogStatus: Int = 200,
         assetStatus: Int = 200,
-        assetURL: String = "https://github.com/yaagl/anime-game-wine/releases/download/wine-crossover-11.0-1-signed/wine-crossover-11.0-1-osx64-signed.tar.xz",
+        assetURL: String = "https://github.com/Alien4042x/WineForge/releases/download/0.6.0.9/WineForge.dmg",
         downloadResponseURL: String? = nil
     ) throws -> NetworkDownloadProvider {
         MockURLProtocol.configure { request in
@@ -199,7 +203,8 @@ nonisolated func matchesLocalizedProgress(_ message: String, key: String) -> Boo
                     delay: metadataDelay
                 )
             }
-            if path.hasSuffix("/releases/download/\(WineVersionManager.fixedRuntimeTag)/wine-crossover-11.0-1-osx64-signed.tar.xz") {
+            // The fixed runtime now installs from the pinned WineForge image.
+            if path.hasSuffix("/\(BuiltInWineVersions.fixedAssetName)") {
                 return .init(
                     data: archive,
                     statusCode: assetStatus,
@@ -358,9 +363,10 @@ nonisolated func matchesLocalizedProgress(_ message: String, key: String) -> Boo
         let runtime = ManagedWineRuntimeRecord(
             identity: WineVersionManager.fixedRuntimeTag,
             sourceID: BuiltInWineVersions.officialSource.sourceID,
-            assetName: "wine-crossover-11.0-1-osx64-signed.tar.xz",
+            assetName: BuiltInWineVersions.fixedAssetName,
             rootPath: runtimeRoot.path,
             binaryPath: binary.path,
+            architecture: WineRuntimeDescriptor.stable.variant.nativeArchitecture ?? "arm64",
             state: "installed"
         )
         let prefix = SharedWinePrefixRecord(
@@ -372,6 +378,20 @@ nonisolated func matchesLocalizedProgress(_ message: String, key: String) -> Boo
         )
         return (runtime, prefix)
     }
+    /// Installs a synthetic fixed runtime/prefix pair into an already-created
+    /// scheduler fixture and re-initializes its Wine manager so readiness
+    /// checks observe a committed pair. WineForge is the fixed runtime now.
+    func installFixedWineRuntimePair(into fixture: SchedulerFixture) async throws {
+        let repository = await fixture.registry.fileSystemRepository
+        let support = await repository.appSupportDirectory()
+        let pair = try makeFixedWineRuntimePair(appSupport: support)
+        try await fixture.persistence.updateAppData { data in
+            data.managedWineRuntime = pair.runtime
+            data.sharedWinePrefix = pair.prefix
+        }
+        await fixture.wineManager.initialize()
+    }
+
 
     /// `nonisolated`：被 MockURLProtocol 的 `@Sendable` 响应闭包调用（后台队列）。
     nonisolated static func wineReleaseJSON(

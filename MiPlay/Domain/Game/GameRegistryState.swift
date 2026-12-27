@@ -79,6 +79,45 @@ extension GameRegistry {
         if game.state != .gameUpdating { try await transitionGame(id: id, to: .gameUpdating) }
     }
 
+    /// The installer has committed the target files. Publish the new client
+    /// identity under the same authorization before removing its receipt.
+    @discardableResult
+    internal func commitClientConversion(id: String, from source: GameClientRegion, to target: GameClientRegion,
+                                         version: String, location: GameLocation) async throws -> Game {
+        guard let index = games.firstIndex(where: { $0.id == id }) else {
+            throw RegistrationError.gameNotFound(id)
+        }
+        let previous = games[index]
+        let idempotent = previous.clientRegion == target && previous.version == version
+            && [.gameUpdating, .installed].contains(previous.state)
+        let hasSource = previous.clientRegion == source || (previous.clientRegion == .unknown && source == .cn)
+        guard source != target, previous.type.canConvertClient(to: source), previous.type.canConvertClient(to: target),
+              location.scope == .readWrite,
+              (previous.state == .gameUpdating && (hasSource || previous.clientRegion == target)) || idempotent else {
+            throw RegistrationError.recoveryRequired(L10n.text("当前安装与区服转换任务不匹配"))
+        }
+        try validateCheckedLocation(location, for: previous)
+        let access = try fileSystemRepository.acquireSecurityScopedAccess(location)
+        defer { access.stop() }
+        let evidence = GameClientRegion.inspect(previous.type, at: access.url.resolvingSymlinksInPath())
+        guard evidence.region == target, evidence.installedVersion == version else {
+            throw RegistrationError.recoveryRequired(L10n.text("当前安装与区服转换任务不匹配"))
+        }
+        if idempotent { return previous }
+
+        var updated = previous
+        updated.activateClient(at: location, region: target, installedVersion: version, recovering: true)
+        games[index] = updated
+        do {
+            try await persistLibrary(resolvingBookmarkRecoveryFor: id, resolvingMetadataRecovery: true)
+        } catch {
+            if let index = games.firstIndex(where: { $0.id == id }) { games[index] = previous }
+            throw error
+        }
+        emit(updated)
+        return updated
+    }
+
     public func updateLastLaunchDate(id: String, date: Date) async throws {
         guard let index = games.firstIndex(where: { $0.id == id }) else { throw RegistrationError.gameNotFound(id) }
         let old = games[index]
@@ -203,6 +242,8 @@ extension GameRegistry {
             throw RegistrationError.recoveryRequired(L10n.text("版本证据冲突不能提交为可信状态"))
         }
         let old = games[index]
+        try validateCheckedLocation(result.checkedLocation, for: old)
+        if result.detectedRegion != .unknown { games[index].clientRegion = result.detectedRegion }
         let metadata = GameMetadata(
             gameID: id,
             latestVersion: result.latestVersion,
@@ -230,11 +271,12 @@ extension GameRegistry {
     }
 
     /// Keeps the last trusted metadata while recording a durable conflict fact.
-    public func recordMetadataFailure(id: String, detail: String) async throws {
+    public func recordMetadataFailure(id: String, detail: String, checkedLocation: GameLocation? = nil) async throws {
         guard let index = games.firstIndex(where: { $0.id == id }) else {
             throw RegistrationError.gameNotFound(id)
         }
         let old = games[index]
+        try validateCheckedLocation(checkedLocation, for: old)
         games[index].metadataFailure = detail
         do {
             let gamesSnapshot = games
@@ -252,6 +294,16 @@ extension GameRegistry {
             throw RegistrationError.persistenceFailed(error.localizedDescription)
         }
         emit(games[index])
+    }
+
+    private func validateCheckedLocation(_ checkedLocation: GameLocation?, for game: Game) throws {
+        guard let checkedLocation else { return }
+        guard let registered = game.location, checkedLocation.gameID == game.id,
+              checkedLocation.bookmarkData == registered.bookmarkData,
+              checkedLocation.bookmarkVersion == registered.bookmarkVersion,
+              checkedLocation.lastKnownPath == registered.lastKnownPath else {
+            throw RegistrationError.recoveryRequired(L10n.text("选择目录期间游戏状态或授权发生变化，请重试"))
+        }
     }
 
     /// Archives a real integrity result. Unsupported and failed results are facts,

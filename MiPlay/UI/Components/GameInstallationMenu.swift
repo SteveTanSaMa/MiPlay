@@ -4,7 +4,8 @@ import SwiftUI
 /// 选择新下载目录或定位已有的游戏。
 struct GameInstallationMenu: View {
     let canDownload: Bool
-    let download: () -> Void
+    let downloadableRegions: [GameClientRegion]
+    let download: (GameClientRegion) -> Void
     let locate: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -25,7 +26,7 @@ struct GameInstallationMenu: View {
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(L10n.text("添加游戏"))
-        .accessibilityHint(L10n.text("展开菜单可下载国服或定位已有游戏"))
+        .accessibilityHint(L10n.text("展开菜单可选择下载目录或定位已有游戏"))
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .modifier(LauncherGlassControlSurface(
@@ -37,7 +38,7 @@ struct GameInstallationMenu: View {
                 isPresented: $isMenuPresented,
                 minimumWidth: expandedSize.width,
                 topClearance: (expandedSize.height - buttonSize.height) / 2 + 6,
-                canDownload: canDownload, download: download, locate: locate
+                canDownload: canDownload, downloadableRegions: downloadableRegions, download: download, locate: locate
             )
         }
         .onHover { isHovered = $0 && isEnabled }
@@ -56,7 +57,8 @@ private struct InstallationMenuPresenter: NSViewRepresentable {
     let minimumWidth: CGFloat
     let topClearance: CGFloat
     let canDownload: Bool
-    let download: () -> Void
+    let downloadableRegions: [GameClientRegion]
+    let download: (GameClientRegion) -> Void
     let locate: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -93,8 +95,9 @@ private struct InstallationMenuPresenter: NSViewRepresentable {
         var menu: NSMenu?
         var isPresenting = false
         private var selectedAction: Action?
+        private var actions: [Action] = []
 
-        private enum Action: Int { case download, locate }
+        private enum Action { case download(GameClientRegion), locate }
 
         func present(from view: AnchorView) {
             guard let configuration, configuration.isPresented, view.window != nil else {
@@ -105,9 +108,13 @@ private struct InstallationMenuPresenter: NSViewRepresentable {
             let menu = NSMenu()
             menu.autoenablesItems = false
             menu.minimumWidth = configuration.minimumWidth
-            let downloadItem = item(L10n.text("下载国服…"), symbol: "arrow.down.circle", action: .download)
-            downloadItem.isEnabled = configuration.canDownload
-            menu.addItem(downloadItem)
+            actions.removeAll()
+            for region in configuration.downloadableRegions {
+                let downloadItem = item(GameDownloadPresentation.downloadRegionLabel(region), symbol: "arrow.down.circle",
+                                        action: .download(region))
+                downloadItem.isEnabled = configuration.canDownload
+                menu.addItem(downloadItem)
+            }
             menu.addItem(item(L10n.text("定位已有游戏…"), symbol: "folder", action: .locate))
             menu.update()
             self.menu = menu
@@ -124,6 +131,7 @@ private struct InstallationMenuPresenter: NSViewRepresentable {
             menu.popUp(positioning: nil, at: location, in: view)
             self.menu = nil
             isPresenting = false
+            actions.removeAll()
             guard let currentConfiguration = self.configuration, currentConfiguration.isPresented else {
                 selectedAction = nil
                 return
@@ -132,8 +140,10 @@ private struct InstallationMenuPresenter: NSViewRepresentable {
             // Run the action after native menu tracking has ended, so directory
             // panels and other SwiftUI presentations don't compete with it.
             switch selectedAction {
-            case .download:
-                if currentConfiguration.canDownload { currentConfiguration.download() }
+            case .download(let region):
+                if currentConfiguration.canDownload, currentConfiguration.downloadableRegions.contains(region) {
+                    currentConfiguration.download(region)
+                }
             case .locate: currentConfiguration.locate()
             case nil: break
             }
@@ -143,13 +153,15 @@ private struct InstallationMenuPresenter: NSViewRepresentable {
         private func item(_ title: String, symbol: String, action: Action) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: #selector(select(_:)), keyEquivalent: "")
             item.target = self
-            item.tag = action.rawValue
+            item.tag = actions.count
+            actions.append(action)
             item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
             return item
         }
 
         @objc private func select(_ sender: NSMenuItem) {
-            selectedAction = Action(rawValue: sender.tag)
+            guard actions.indices.contains(sender.tag) else { return }
+            selectedAction = actions[sender.tag]
         }
     }
 }

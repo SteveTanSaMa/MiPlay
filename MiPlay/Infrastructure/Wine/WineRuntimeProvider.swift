@@ -105,13 +105,9 @@ public actor WineRuntimeProvider {
         if runtime.gameID != nil {
             try WineGameEnvironmentStorage.validate(runtime: runtime, support: await fileSystemRepository.appSupportDirectory())
         }
-        let sourceIsManaged: Bool
-        if descriptor.variant.isExperimental, runtime.gameID == nil {
-            sourceIsManaged = try WineExperimentalRuntimeManager.installedRuntime(
-                support: await fileSystemRepository.appSupportDirectory(), variant: descriptor.variant) == runtime
-        } else {
-            sourceIsManaged = runtimeRoot.path.hasSuffix("/WineVersions/\(runtime.tagName)")
-        }
+        let expectedSource = descriptor.sourceRoot(support: await fileSystemRepository.appSupportDirectory())
+            .resolvingSymlinksInPath().standardizedFileURL
+        let sourceIsManaged = runtimeRoot == expectedSource
         guard (runtime.gameID != nil || sourceIsManaged),
               wineBinaryURL.deletingLastPathComponent().deletingLastPathComponent()
                 .resolvingSymlinksInPath().standardizedFileURL == runtimeRoot,
@@ -191,7 +187,7 @@ public actor WineRuntimeProvider {
 
     /// Acquires the exclusive lease for the shared prefix. The lease is held by
     /// the launch orchestrator from preparation through process cleanup.
-    internal func acquireSharedPrefixLease() async throws -> SharedWinePrefixLease {
+    internal func acquireSharedPrefixLease(runtimeIdentity: String = WineVersionManager.fixedRuntimeTag) async throws -> SharedWinePrefixLease {
         let prefixURL = await sharedPrefixURL()
         // Do not suspend between checking ownership and publishing the lease.
         guard activePrefixLease == nil else { throw WineError.prefixBusy }
@@ -207,7 +203,7 @@ public actor WineRuntimeProvider {
         let prefix = SharedWinePrefix(
             identity: WineVersionManager.sharedPrefixIdentity,
             url: prefixURL,
-            runtimeIdentity: WineVersionManager.fixedRuntimeTag
+            runtimeIdentity: runtimeIdentity
         )
         let lease = SharedWinePrefixLease(prefix: prefix)
         prefixLockDescriptor = descriptor
@@ -244,7 +240,7 @@ public actor WineRuntimeProvider {
     }
 
     internal func hasGameEnvironment(gameID: String, variant: WineRuntimeVariant = .stable) async -> Bool {
-        (try? await gameEnvironmentSnapshot(gameID: gameID, variant: variant)) != nil
+        (try? await gamePrefixURL(gameID: gameID, variant: variant)) != nil
     }
 
     internal func gamePrefixURL(gameID: String, variant: WineRuntimeVariant = .stable) async throws -> URL? {
@@ -252,85 +248,116 @@ public actor WineRuntimeProvider {
                                                gameID: gameID, variant: variant, includeCold: true)?.snapshot.prefix.url
     }
 
-    /// Best-effort maintenance on a version change, at startup, and after a game
-    /// exits. Only byte-identical private runtimes with a recovery archive are evicted.
-    internal func pruneInactiveRuntime(for runtime: WineRuntimeDescriptor,
-                                       recoveryArchiveAvailable: @Sendable () async throws -> Bool) async -> Bool {
-        guard runtime.supportsColdStorage, !WineRuntimeArchive.isBaseline(runtime) else { return false }
-        let variant = runtime.variant
+
+    /// Reclaims Wine storage the library no longer references: retired
+    /// (non-selectable) experimental trees, orphaned game environments,
+    /// superseded generations and disposable prefix caches. Best effort: every
+    /// candidate is re-validated, a busy game is skipped, and failures are
+    /// swallowed so maintenance can never block startup or a launch.
+    internal func maintainEnvironmentStorage(knownGameIDs: Set<String>, busyGameIDs: Set<String>) async {
         let support = await fileSystemRepository.appSupportDirectory().resolvingSymlinksInPath().standardizedFileURL
-        let experiment = runtime.experimentRoot(support: support)
-        guard WineGameEnvironmentStorage.exists(experiment), let persistenceStore else { return false }
-
-        do {
-            guard try await persistenceStore.readAppData().wineRuntimeVariant != variant,
-                  let maintenance = try WineRuntimeColdStorage.acquireMaintenanceIfAvailable(for: runtime, support: support),
-                  let installation = try WineRuntimeColdStorage.acquireInstallationIfAvailable(experiment: experiment) else {
-                return false
+        let selectable = Set(WineRuntimeVariant.selectableCases.map(\.runtimeTag))
+        var reclaimed = 0
+        for tag in WineEnvironmentMaintenance.experimentalTags(support: support) where !selectable.contains(tag) {
+            let root = support.appendingPathComponent("WineExperiments/\(tag)", isDirectory: true)
+            guard !WineEnvironmentMaintenance.hasLiveProcess(in: root) else { continue }
+            do {
+                try FileManager.default.removeItem(at: root)
+                reclaimed += 1
+            } catch {
+                await logWriter?.warning("退役 Wine 版本清理跳过: \(tag)", module: "WineRuntimeProvider")
             }
-            defer { withExtendedLifetime((maintenance, installation)) {} }
-            try WineRuntimeColdStorage.removeAbandonedInstallStaging(experiment: experiment)
-            let generations = try WineGameEnvironmentStorage.coldStorageGenerations(for: runtime, support: support)
-            let gameIDs = Set(generations.map { $0.snapshot.gameID })
-            var leases: [WineGameEnvironmentStorage.GameLease] = []
-            defer { withExtendedLifetime(leases) {} }
-            for gameID in gameIDs.sorted() {
-                guard gameLocks[gameID] == nil,
-                      let lease = try WineGameEnvironmentStorage.GameLease.acquireIfAvailable(gameID: gameID, support: support)
-                else { return false }
-                leases.append(lease)
-            }
-            let source = experiment.appendingPathComponent("source", isDirectory: true)
-            let retired = experiment.appendingPathComponent(".retired-source", isDirectory: true)
-            try WineGameEnvironmentStorage.requireUnaliased(source, beneath: experiment)
-            try WineGameEnvironmentStorage.requireUnaliased(retired, beneath: experiment)
-            guard WineGameEnvironmentStorage.exists(source) || WineGameEnvironmentStorage.exists(retired)
-                    || generations.contains(where: \.hasRetainedRuntimeBytes),
-                  try await recoveryArchiveAvailable() else { return false }
-
-            for generation in generations where generation.runtimePresent {
-                let snapshot = generation.snapshot
-                guard !GraphicsRuntimeDeployment.hasPendingRecovery(prefixURL: snapshot.prefix.url),
-                      !ExperimentalDXMTDeployment.hasPendingRecovery(prefixURL: snapshot.prefix.url) else { return false }
-                if WineGameEnvironmentStorage.exists(snapshot.prefix.url.appendingPathComponent("drive_c")) {
-                    try await observePrefixStopped(runtime: snapshot.runtime, prefixURL: snapshot.prefix.url, timeout: 2)
+        }
+        var grouped: [String: [WineEnvironmentMaintenance.GameEnvironment]] = [:]
+        for environment in WineEnvironmentMaintenance.enumerate(support: support) {
+            grouped[environment.gameID, default: []].append(environment)
+        }
+        for (gameID, environments) in grouped {
+            guard !busyGameIDs.contains(gameID),
+                  let lease = try? WineGameEnvironmentStorage.GameLease.acquireIfAvailable(
+                    gameID: gameID, support: support) else { continue }
+            defer { withExtendedLifetime(lease) {} }
+            let directories = Set(environments.map(\.keyDirectory))
+            let orphaned = !knownGameIDs.contains(gameID)
+            for directory in directories {
+                guard !WineEnvironmentMaintenance.hasLiveProcess(in: directory) else { continue }
+                if orphaned {
+                    do { try FileManager.default.removeItem(at: directory); reclaimed += 1 }
+                    catch { await logWriter?.warning("孤儿 Wine 环境清理跳过: \(gameID)", module: "WineRuntimeProvider") }
+                    continue
+                }
+                guard let current = environments.first(where: { $0.keyDirectory == directory && $0.isCurrent })?.generationURL else { continue }
+                for environment in environments where environment.keyDirectory == directory && environment.generationURL != current {
+                    do { try FileManager.default.removeItem(at: environment.generationURL); reclaimed += 1 }
+                    catch { continue }
+                }
+                WineEnvironmentMaintenance.removeDisposableCaches(
+                    inPrefix: current.appendingPathComponent("prefix", isDirectory: true))
+                guard let selected = environments.first(where: { $0.generationURL == current }),
+                      selected.variant.descriptor.supportsColdStorage else { continue }
+                do {
+                    if try WineGameEnvironmentStorage.reclaimIdleRuntime(
+                        support: support, gameID: gameID, variant: selected.variant, expectedGeneration: current
+                    ) { reclaimed += 1 }
+                } catch {
+                    await logWriter?.warning("保留未确认可还原的 Wine 副本：\(selected.tag)", module: "WineRuntimeProvider")
                 }
             }
-            let guards = try await persistenceStore.readRecoveryGuards()
-            let data = try await persistenceStore.readAppData()
-            guard data.wineRuntimeVariant != variant,
-                  !data.games.contains(where: { gameIDs.contains($0.id) && [.launching, .running].contains($0.state) }),
-                  !(guards + data.recoveryRecords).contains(where: { record in
-                      record.resolvedAt == nil && (record.target == variant.runtimeTag
-                          || record.gameID.map { gameIDs.contains($0) } == true)
-                  }),
-                  try !WineRuntimeColdStorage.hasLiveExecutable(in: experiment) else { return false }
+        }
+        if reclaimed > 0 {
+            await logWriter?.info("Wine 环境维护回收 \(reclaimed) 项", module: "WineRuntimeProvider")
+        }
+    }
 
-            try Task.checkCancellation()
-            for generation in generations {
-                try WineGameEnvironmentStorage.evictRuntime(generation, for: runtime)
+    /// One-time migration away from artifacts the app can no longer use: the
+    /// retired CrossOver runtime, its stable-layout game environments, stale
+    /// experiment trees of now-managed versions, and a shared prefix seeded by
+    /// a runtime outside `retainedTags`. Best effort.
+    internal func migrateLegacyWineStorage(retainedTags: Set<String>, resetSharedPrefix: Bool) async {
+        let support = await fileSystemRepository.appSupportDirectory().resolvingSymlinksInPath().standardizedFileURL
+        var reclaimed = 0
+        // 1. A retired experiment tree for a now-managed version is unusable.
+        for tag in retainedTags {
+            guard let descriptor = WineRuntimeDescriptor.approved(tag: tag),
+                  !descriptor.variant.isExperimental else { continue }
+            let stale = descriptor.experimentRoot(support: support)
+            if WineGameEnvironmentStorage.exists(stale), !WineEnvironmentMaintenance.hasLiveProcess(in: stale) {
+                try? FileManager.default.removeItem(at: stale)
+                reclaimed += 1
             }
-            // Rename the entire source atomically so a stopped cleanup is
-            // either still a valid installation or fully invisible to launch.
-            if WineGameEnvironmentStorage.exists(retired) { try FileManager.default.removeItem(at: retired) }
-            if WineGameEnvironmentStorage.exists(source) {
-                try FileManager.default.moveItem(at: source, to: retired)
-                try FileManager.default.removeItem(at: retired)
+        }
+        // 2. Stable-layout game directories that only contain retired runtimes.
+        var legacyByKey: [URL: (gameID: String, tags: Set<String>)] = [:]
+        for legacy in WineEnvironmentMaintenance.legacyStableGenerations(support: support, retainedTags: retainedTags) {
+            var entry = legacyByKey[legacy.keyDirectory] ?? (legacy.gameID, [])
+            entry.gameID = legacy.gameID
+            entry.tags.insert(legacy.tag)
+            legacyByKey[legacy.keyDirectory] = entry
+        }
+        for (keyDirectory, entry) in legacyByKey where entry.tags.isDisjoint(with: retainedTags) {
+            guard !WineEnvironmentMaintenance.hasLiveProcess(in: keyDirectory) else { continue }
+            guard let lease = try? WineGameEnvironmentStorage.GameLease.acquireIfAvailable(
+                gameID: entry.gameID, support: support) else { continue }
+            withExtendedLifetime(lease) {}
+            try? FileManager.default.removeItem(at: keyDirectory)
+            reclaimed += 1
+        }
+        // 3. Retired runtime directories.
+        for directory in WineEnvironmentMaintenance.legacyRuntimeDirectories(support: support, retainedTags: retainedTags) {
+            guard !WineEnvironmentMaintenance.hasLiveProcess(in: directory) else { continue }
+            try? FileManager.default.removeItem(at: directory)
+            reclaimed += 1
+        }
+        // 4. A seed bootstrapped by a different runtime must be rebuilt.
+        if resetSharedPrefix {
+            let shared = support.appendingPathComponent("WinePrefixes/shared", isDirectory: true)
+            if WineGameEnvironmentStorage.exists(shared), !WineEnvironmentMaintenance.hasLiveProcess(in: shared) {
+                try? FileManager.default.removeItem(at: shared)
+                reclaimed += 1
             }
-            await logWriter?.record(.init(
-                level: .info, module: "WineRuntimeProvider", eventName: "wine.storage",
-                wineTag: variant.runtimeTag, phase: "evict", result: "completed",
-                messageCode: "wine.storage.runtime_cold"
-            ))
-            return true
-        } catch {
-            await logWriter?.record(.init(
-                level: .warning, module: "WineRuntimeProvider", eventName: "wine.storage",
-                wineTag: variant.runtimeTag, phase: "evict", result: "skipped",
-                messageCode: "wine.storage.runtime_not_evicted",
-                fields: ["reasonCode": String(describing: type(of: error))]
-            ))
-            return false
+        }
+        if reclaimed > 0 {
+            await logWriter?.info("已迁移并清理 \(reclaimed) 项旧 Wine 资产", module: "WineRuntimeProvider")
         }
     }
 
@@ -373,14 +400,11 @@ public actor WineRuntimeProvider {
                 throw WineError.environmentNotReady(L10n.text("Wine 迁移源不属于本应用数据目录"))
             }
             try await confirmOtherVariantsStopped(gameID: gameID, excluding: variant, support: support)
-            // Experimental prefixes start empty. Never initialize or migrate the stable seed.
-            let shared = variant.isExperimental
-                ? descriptor.experimentRoot(support: support).appendingPathComponent("fresh-prefix-seed")
-                : await sharedPrefixURL()
+            let shared = await sharedPrefixURL()
             // Seed readers can coexist across different games. Bootstrap and
             // legacy recovery take the same lock exclusively.
-            let seedLock = variant.isExperimental ? nil : try acquireSeedReadLock(prefix: shared)
-            defer { if let seedLock { close(seedLock) } }
+            let seedLock = try acquireSeedReadLock(prefix: shared)
+            defer { close(seedLock) }
             let stamp = try WineGameEnvironmentStorage.stamp(runtime: sourceRuntime.rootURL)
             if let restored = try WineGameEnvironmentStorage.restoreColdRuntime(
                 for: descriptor, support: support, gameID: gameID, source: sourceRuntime, sourceStamp: stamp) {
@@ -398,8 +422,19 @@ public actor WineRuntimeProvider {
                                                                     stamp: stamp, fingerprint: fingerprint)
                 return installGameLease(gameID: gameID, snapshot: previous.snapshot)
             }
+            var migrationBase = previous
+            if migrationBase == nil, !variant.isExperimental {
+                for other in WineRuntimeVariant.selectableCases where other != variant && !other.isExperimental {
+                    if let existing = try WineGameEnvironmentStorage.snapshot(
+                        support: support, gameID: gameID, variant: other, includeCold: true
+                    ) {
+                        migrationBase = existing
+                        break
+                    }
+                }
+            }
             let sourcePrefix: URL
-            if let previous {
+            if let previous = migrationBase, previous.runtimePresent {
                 sourcePrefix = previous.snapshot.prefix.url
                 try await observePrefixStopped(runtime: previous.snapshot.runtime, prefixURL: sourcePrefix, timeout: 2)
                 // A crash may leave a deployment journal without a persisted
@@ -415,6 +450,8 @@ public actor WineRuntimeProvider {
                                                                         stamp: stamp, fingerprint: fingerprint)
                     return installGameLease(gameID: gameID, snapshot: previous.snapshot)
                 }
+            } else if let cold = migrationBase {
+                sourcePrefix = cold.snapshot.prefix.url
             } else {
                 sourcePrefix = shared
                 if !variant.isExperimental, WineGameEnvironmentStorage.exists(shared) {
@@ -429,7 +466,7 @@ public actor WineRuntimeProvider {
             }
             let stored = try WineGameEnvironmentStorage.publish(support: support, gameID: gameID,
                 sourceRuntime: sourceRuntime, fingerprint: fingerprint, sourceStamp: stamp,
-                previous: previous, sharedPrefix: shared)
+                previous: migrationBase, sharedPrefix: shared)
             return installGameLease(gameID: gameID, snapshot: stored.snapshot)
         } catch {
             releaseGameLock(gameID: gameID)
@@ -469,6 +506,7 @@ public actor WineRuntimeProvider {
     }
 
     private func applyPasswordFont(runtime: ManagedWineRuntime, prefix: URL) async {
+        guard WineRuntimeDescriptor.approved(tag: runtime.identity)?.variant.isExperimental != true else { return }
         guard let assets = LaunchCompatibilityEnvironment.bundledAssetRootURL() else { return }
         do {
             let installed = try WinePasswordFont.install(in: prefix, assets: assets)
@@ -530,7 +568,11 @@ public actor WineRuntimeProvider {
     }
 
     private func confirmOtherVariantsStopped(gameID: String, excluding variant: WineRuntimeVariant, support: URL) async throws {
-        for other in WineRuntimeVariant.allCases where other != variant {
+        // Managed (non-experimental) versions share one game directory, so a
+        // generation from another managed tag is the same tree, not an orphan.
+        // Only the retired experiment layout gets a separate per-variant tree.
+        for other in WineRuntimeVariant.allCases
+        where other != variant && other.isExperimental != variant.isExperimental {
             guard let stored = try WineGameEnvironmentStorage.snapshot(support: support, gameID: gameID, variant: other) else { continue }
             try await observePrefixStopped(runtime: stored.snapshot.runtime, prefixURL: stored.snapshot.prefix.url, timeout: 2)
         }
@@ -763,7 +805,7 @@ public actor WineRuntimeProvider {
             prefixLease = lease
             ownsLease = false
         } else {
-            prefixLease = try await acquireSharedPrefixLease()
+            prefixLease = try await acquireSharedPrefixLease(runtimeIdentity: runtime.identity)
             ownsLease = true
         }
         let wineBinary = try await load(runtime: runtime).path
@@ -788,7 +830,9 @@ public actor WineRuntimeProvider {
         let prefixExistedBefore = FileManager.default.fileExists(atPath: prefixPath)
         do {
             try FileManager.default.createDirectory(at: prefixURL, withIntermediateDirectories: true)
-            let bootstrap = WineCompatibilityCatalog.profile(for: runtime.identity)?.prefixBootstrap ?? .standard
+            let bootstrap = variant?.usesCXPreview == true
+                ? WineCompatibilityCatalog.PrefixBootstrap(suppressOptionalInstallers: true, timeoutSeconds: 180)
+                : (WineCompatibilityCatalog.profile(for: runtime.identity)?.prefixBootstrap ?? .standard)
             let environment = ManagedWineLocale.environment(adding: [
                 "WINEPREFIX": prefixPath,
                 "WINEDLLOVERRIDES": bootstrap.dllOverrides

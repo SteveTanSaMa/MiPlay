@@ -27,9 +27,24 @@ actor HoYoPlayNewsProvider: GameNewsProviding {
 
     func fetchNews(for game: GameType) async throws -> GameNews {
         do {
-            let data = try await network.requestData(from: Self.endpoint(for: game))
+            let news: GameNews
+            if game == .petitPlanet {
+                let data = try await network.requestData(from: Self.endpoint(for: game))
+                let launcherNews = try Self.decode(data, for: game)
+                if !launcherNews.isEmpty {
+                    news = launcherNews
+                } else {
+                    async let activities = petitPlanetPosts(in: .activity, type: 2)
+                    async let announcements = petitPlanetPosts(in: .announcement, type: 1)
+                    async let info = petitPlanetPosts(in: .info, type: 3)
+                    let posts = try await activities + announcements + info
+                    news = GameNews(game: game, banners: [], posts: posts, fetchedAt: Date())
+                }
+            } else {
+                let data = try await network.requestData(from: Self.endpoint(for: game))
+                news = try Self.decode(data, for: game)
+            }
             try Task.checkCancellation()
-            let news = try Self.decode(data, for: game)
             memory[game] = news
             do {
                 try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
@@ -48,6 +63,39 @@ actor HoYoPlayNewsProvider: GameNewsProviding {
 
     private func cacheURL(for game: GameType) -> URL {
         cacheDirectory.appendingPathComponent("\(game.rawValue)-cn-zh-cn.json")
+    }
+
+    private func petitPlanetPosts(in category: GameNewsCategory, type: Int) async throws -> [GameNews.Post] {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "bbs-api-static.miyoushe.com"
+        components.path = "/painter/wapi/getNewsList"
+        components.queryItems = [
+            URLQueryItem(name: "gids", value: "10"),
+            URLQueryItem(name: "type", value: String(type)),
+            URLQueryItem(name: "page_size", value: "20")
+        ]
+        guard let url = components.url else { throw NewsError.invalidResponse }
+        let data = try await network.requestData(from: url)
+        let response = try JSONDecoder().decode(CommunityResponse.self, from: data)
+        guard response.retcode == 0, let list = response.data?.list else { throw NewsError.invalidResponse }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
+        formatter.dateFormat = "MM/dd"
+        var seen: Set<String> = []
+        return list.compactMap { entry in
+            guard let post = entry.post, let id = post.id,
+                  let numericID = UInt64(id), numericID > 0,
+                  let title = post.subject?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+                  let timestamp = post.createdAt, timestamp > 0,
+                  let link = GameNews.webURL("https://www.miyoushe.com/planet/article/\(numericID)"),
+                  seen.insert(id).inserted else { return nil }
+            let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+            return .init(id: id, category: category, title: title, date: formatter.string(from: date),
+                         link: link, publishedAt: date)
+        }
     }
 
     // Use the same official mainland identity as version and background data.
@@ -94,6 +142,23 @@ actor HoYoPlayNewsProvider: GameNewsProviding {
     }
 
     nonisolated enum NewsError: Error { case invalidResponse }
+    nonisolated private struct CommunityResponse: Decodable {
+        let retcode: Int
+        let data: Payload?
+        struct Payload: Decodable { let list: [Entry] }
+        struct Entry: Decodable { let post: Post? }
+        struct Post: Decodable {
+            let id: String?
+            let subject: String?
+            let createdAt: Int?
+
+            enum CodingKeys: String, CodingKey {
+                case id = "post_id"
+                case subject
+                case createdAt = "created_at"
+            }
+        }
+    }
     nonisolated private struct Response: Decodable {
         let retcode: Int
         let data: Payload?

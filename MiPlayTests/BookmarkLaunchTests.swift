@@ -3,6 +3,129 @@ import XCTest
 @testable import MiPlay
 
 @MainActor extension MiPlayCoreTests {
+    func testLaunchTargetUsesCanonicalGlobalGenshinExecutableAndRejectsConflicts() throws {
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let type = GameType.genshinImpact
+        let config = root.appendingPathComponent("config.ini")
+        let globalExecutable = root.appendingPathComponent("GenshinImpact.exe")
+        let mainlandExecutable = root.appendingPathComponent("YuanShen.exe")
+        try Data("[General]\ngame_version=7.2.0\nchannel=1\nsub_channel=0\ncps=hoyoverse\ngame_biz=hk4e_global\n".utf8)
+            .write(to: config)
+        try Data([1]).write(to: globalExecutable)
+        var game = Game(id: type.rawValue, type: type, location: nil, clientRegion: .unknown,
+                        state: .installed, version: "7.2.0", lastLaunchDate: nil, solutionApplications: [])
+
+        let detected = try PreLaunchValidator.launchTarget(for: game, at: root)
+        XCTAssertEqual(detected.executablePath, globalExecutable.path)
+        XCTAssertEqual(detected.region, .global)
+
+        game.clientRegion = .cn
+        XCTAssertThrowsError(try PreLaunchValidator.launchTarget(for: game, at: root))
+
+        game.clientRegion = .global
+        try Data([2]).write(to: mainlandExecutable)
+        XCTAssertThrowsError(try PreLaunchValidator.launchTarget(for: game, at: root))
+        game.clientRegion = .unknown
+        XCTAssertThrowsError(try PreLaunchValidator.launchTarget(for: game, at: root))
+
+        try FileManager.default.removeItem(at: globalExecutable)
+        try FileManager.default.removeItem(at: config)
+        let legacy = try PreLaunchValidator.launchTarget(for: game, at: root)
+        XCTAssertEqual(legacy.executablePath, mainlandExecutable.path)
+    }
+
+    func testLaunchTargetReadsDiskRegionWhenClientsShareAnExecutableName() throws {
+        let cases: [(GameType, String, String)] = [
+            (.honkaiStarRail, "StarRail.exe", "hkrpg_global"),
+            (.zenlessZoneZero, "ZenlessZoneZero.exe", "nap_global")
+        ]
+        for (type, executableName, biz) in cases {
+            let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let executable = root.appendingPathComponent(executableName)
+            let config = root.appendingPathComponent("config.ini")
+            try Data([1]).write(to: executable)
+            var game = Game(id: type.rawValue, type: type, location: nil, state: .installed,
+                            version: nil, lastLaunchDate: nil, solutionApplications: [])
+
+            let legacy = try PreLaunchValidator.launchTarget(for: game, at: root)
+            XCTAssertEqual(legacy.executablePath, executable.path)
+            XCTAssertEqual(legacy.region, .unknown)
+
+            try Data("[General]\ngame_version=1.0.0\nchannel=1\nsub_channel=0\ncps=hoyoverse\ngame_biz=\(biz)\n".utf8)
+                .write(to: config)
+            let global = try PreLaunchValidator.launchTarget(for: game, at: root)
+            XCTAssertEqual(global.executablePath, executable.path)
+            XCTAssertEqual(global.region, .global)
+
+            game.clientRegion = .cn
+            XCTAssertThrowsError(try PreLaunchValidator.launchTarget(for: game, at: root))
+        }
+    }
+
+    func testGlobalLaunchPreflightBindsTheManifestAndRecoversItsVulkanFile() async throws {
+        try XCTSkipUnless(WineRuntimeVariant.wine1122X86_64.isAvailable())
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let type = GameType.genshinImpact
+        let version = "7.2.0"
+        let executableName = "GenshinImpact.exe"
+        let pluginPath = "GenshinImpact_Data/Plugins/vulkan-1.dll"
+        let plugin = root.appendingPathComponent(pluginPath)
+        let backup = plugin.appendingPathExtension("miplay-launch-bak")
+        let obsoleteDirectory = root.appendingPathComponent("Genshin Impact Game", isDirectory: true)
+        try FileManager.default.createDirectory(at: plugin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: obsoleteDirectory, withIntermediateDirectories: true)
+        let executable = Data("global executable fixture".utf8)
+        let loader = Data("global Vulkan fixture".utf8)
+        try executable.write(to: root.appendingPathComponent(executableName))
+        try loader.write(to: backup)
+        try Data([1]).write(to: obsoleteDirectory.appendingPathComponent("YuanShen.exe"))
+        try Data("[General]\ngame_version=\(version)\nchannel=1\nsub_channel=0\ncps=hoyoverse\ngame_biz=hk4e_global\n".utf8)
+            .write(to: root.appendingPathComponent("config.ini"))
+        var manifest = Data()
+        for (path, bytes) in [(executableName, executable), (pluginPath, loader)] {
+            let entry = VersionChecker.PkgVersionEntry(remoteName: path, fileSize: Int64(bytes.count),
+                                                       md5: SophonMetadataClient.md5(bytes))
+            manifest.append(try JSONEncoder().encode(entry))
+            manifest.append(0x0a)
+        }
+        try manifest.write(to: root.appendingPathComponent("pkg_version"))
+
+        let bookmark = Data([1])
+        let location = GameLocation(gameID: type.rawValue, bookmarkData: bookmark, lastKnownPath: root.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: type.rawValue, type: type, location: location, clientRegion: .global,
+                        state: .installed, version: version, lastLaunchDate: nil, solutionApplications: [])
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: root, isStale: false) }, refresh: { _, _ in bookmark },
+            startAccessing: { _ in true }, stopAccessing: { _ in }
+        ))
+        try await installFixedWineRuntimePair(into: fixture)
+        let repository = await fixture.registry.fileSystemRepository
+        let validator = PreLaunchValidator(fileSystemRepository: repository,
+            systemDetector: SystemEnvironmentDetector { _ in (free: UInt64.max, total: UInt64.max) },
+            wineRuntimeProvider: WineRuntimeProvider(processManager: ProcessManager(), fileSystemRepository: repository),
+            wineVersionManager: fixture.wineManager, integrityVerifier: FileIntegrityVerifier(fileSystemRepository: repository))
+        for variant in [WineRuntimeVariant.wine1122X86_64, .wine1122ARM64] where variant.isAvailable() {
+            let validation = await validator.validateForLaunch(game: game, graphicsSettings: .init(runtimeVariant: variant))
+            XCTAssertTrue(validation.result.isPassed, validation.result.errors.map(\.localizedDescription).joined(separator: "\n"))
+            XCTAssertEqual(validation.lease?.access, .install)
+            XCTAssertEqual(try Data(contentsOf: plugin), loader)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+            let staged = LaunchCompatibilityEnvironment.stage(
+                gameType: type, gameDirectory: root, clientRegion: .global,
+                prefixURL: root.appendingPathComponent("prefix"), runtimeRootURL: root.appendingPathComponent("runtime"),
+                stageRenderer: false, stageGameExecutables: !variant.usesARM64Graphics, gameFileLease: validation.lease)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: plugin.path))
+            XCTAssertEqual(try Data(contentsOf: backup), loader)
+            XCTAssertTrue(LaunchCompatibilityEnvironment.restore(staged.stagedGameFiles).isEmpty)
+            XCTAssertEqual(try Data(contentsOf: plugin), loader)
+            withExtendedLifetime(validation.lease) {}
+        }
+    }
+
     func testStaleBookmarkRefreshWritesBackAndPairsScope() async throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

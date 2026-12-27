@@ -9,6 +9,38 @@ import CryptoKit
 import Darwin
 import Foundation
 
+nonisolated enum GameCompatibilityOption: String, CaseIterable, Sendable {
+    case steam, timeoutFix, esync, videoDecode, networkWindow, fex
+}
+
+/// Missing keys inherit the current recommendation for this game.
+nonisolated struct GameCompatibilityOverrides: Codable, Equatable, Sendable {
+    private var values: [String: Bool] = [:]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        values = try container.decode([String: Bool].self, forKey: .values)
+        // Retired switches must not override built-in fixes or mark the profile as customized.
+        for key in ["dualSense", "webview", "passwordFallback", "directInput"] {
+            values.removeValue(forKey: key)
+        }
+    }
+
+    // The ARM translator is a runtime choice, independent of game fixes.
+    var recommendedKeepingTranslator: Self {
+        var result = Self()
+        result[.fex] = self[.fex]
+        return result
+    }
+
+    subscript(option: GameCompatibilityOption) -> Bool? {
+        get { values[option.rawValue] }
+        set { values[option.rawValue] = newValue }
+    }
+}
+
 // Source: Architecture Design -> Service Contract -> LaunchOrchestrator
 // Source: Docs/05-implementation/implementation-notes.md -> Launch Compatibility Environment
 
@@ -20,30 +52,145 @@ import Foundation
 ///    so the game's driver load attempt resolves against the prefix copy.
 /// 2. The DXMT renderer layer must replace the managed runtime's D3D frontend;
 ///    pristine build files are preserved as `.bak` on the first patch.
-/// 3. The game-bundled Vulkan runtime loader must be moved aside while the
-///    DXMT renderer is active, and restored after the process exits.
+/// 3. Per-game helper files that conflict with the selected launch route are
+///    moved aside for the process and restored after it exits.
 /// 4. Genshin Impact and ZZZ use a staged Steam compatibility stub; Star Rail
-///    uses Jadeite with its two payloads in the same directory.
+///    uses Jadeite with its two payloads. Petit Planet is temporarily direct
+///    (see `usesSteamCompatibilityStub(for:)`) while the no-stub launch is tested.
 ///
 /// Every step is idempotent and best-effort; missing runtime assets are
 /// reported to the caller instead of blocking the launch.
 enum LaunchCompatibilityEnvironment {
-    /// Launch behavior is deliberately selected for each supported game.
-    /// A new GameType must choose its route and preparation explicitly.
+    /// Where the launcher hands the game to Wine. This is the single per-game
+    /// route decision that drives staging, required assets and invocation.
     nonisolated enum LaunchRoute: Sendable, Equatable {
+        /// Run the staged `C:\windows\system32\steam.exe` stub with the game exe.
         case steamStub
+        /// Run the staged Jadeite launcher with the game exe.
         case jadeite
+        /// Run the game exe directly.
+        case direct
+        /// The game has no supported launch route yet.
+        case unavailable
+
+        /// Stable identifier for launch logs.
+        nonisolated var logName: String {
+            switch self {
+            case .steamStub: return "steamStub"
+            case .jadeite: return "jadeite"
+            case .direct: return "direct"
+            case .unavailable: return "unavailable"
+            }
+        }
+
+        /// Assets that must exist for this route. Direct launches need none.
+        nonisolated var requiredAssetNames: [String] {
+            switch self {
+            case .steamStub: return ["steam64.exe", "steam32.exe", "lsteamclient64.dll", "lsteamclient32.dll"]
+            case .jadeite: return LaunchCompatibilityEnvironment.jadeiteFileNames
+            case .direct, .unavailable: return []
+            }
+        }
     }
 
-    nonisolated struct GameLaunchProfile: Sendable, Equatable {
-        let route: LaunchRoute
+    /// Game files that conflict with the selected route, moved aside for the
+    /// session and restored after the process exits.
+    nonisolated enum StagedGameFilePaths: Sendable, Equatable {
+        case none
+        case all([String])
+        /// Mainland/channel use `mainland`; global uses `global`; `nil`
+        /// (region not yet detected) covers both.
+        case byRegion(mainland: [String], global: [String])
+
+        nonisolated func paths(for region: GameClientRegion?) -> [String] {
+            switch self {
+            case .none:
+                return []
+            case .all(let paths):
+                return paths
+            case .byRegion(let mainland, let global):
+                guard let region else { return mainland + global }
+                return region == .global ? global : mainland
+            }
+        }
+
+        /// Whether the paths depend on the detected client region.
+        nonisolated var requiresRegionResolution: Bool {
+            if case .byRegion = self { return true }
+            return false
+        }
+
+        /// Every path this profile can ever stage, for lease/recovery checks.
+        nonisolated var allPaths: [String] {
+            switch self {
+            case .none:
+                return []
+            case .all(let paths):
+                return paths
+            case .byRegion(let mainland, let global):
+                return mainland + global
+            }
+        }
+    }
+
+    /// One complete, auditable description of a game's launch compatibility
+    /// contract. Everything that differs per game lives here; the launch
+    /// pipeline only reads these fields. To change or debug a game's launch
+    /// behavior, edit its single case in `profile(for:)`.
+    nonisolated struct LaunchCompatibilityProfile: Sendable, Equatable {
+        fileprivate(set) var useFEX = false
+        fileprivate(set) var route: LaunchRoute
+        /// Jadeite always touches the installation; other routes only when a
+        /// staged/backup file is actually present.
+        let requiresGameFileWriteLease: Bool
+
+        // Staging
         let stagesGameDriver: Bool
         let cleansWebviewRegistry: Bool
         let requiresVendorExtensions: Bool
         let usesStarRailVendorRegistry: Bool
+        let stagedGameFilePaths: StagedGameFilePaths
+        /// Paths left by earlier MiPlay versions that still need recovery even
+        /// though the route no longer stages them.
+        let legacyRestorationPaths: [String]
+
+        // Launch behavior
+        fileprivate(set) var networkWindow: GameLaunchNetworkWindow.Policy?
         let supportsNativeDualSenseHaptics: Bool
-        let requiresDInputCompatibility: Bool
         let directX12LaunchArgument: String?
+        /// Extra arguments for a direct launch (currently Genshin's cloud flags).
+        let directLaunchArguments: [String]
+        fileprivate(set) var additionalEnvironment: [String: String]
+        let supportsCompatibilityDLLReplacement: Bool
+
+        // Wine artifact policy
+        let enablesDualSenseDeviceLookup: Bool
+        let requiresDLSSAdapterDescriptionForD3D12: Bool
+
+        /// nil means that this game lacks the required integration.
+        func recommendation(_ option: GameCompatibilityOption) -> Bool? {
+            switch option {
+            case .fex: useFEX
+            case .steam: route == .jadeite ? nil : usesSteamStub
+            case .timeoutFix: additionalEnvironment["WINE_ENABLE_TIMEOUT_FIX"] == "1"
+            case .esync: additionalEnvironment["WINEESYNC"] == "1"
+            case .videoDecode: additionalEnvironment["GST_PLUGIN_FEATURE_RANK"] != nil
+            case .networkWindow: networkWindow == nil ? nil : true
+            }
+        }
+
+        var canLaunch: Bool { route != .unavailable }
+
+        var usesSteamStub: Bool { route == .steamStub }
+
+        /// Active staging paths plus paths left by earlier MiPlay versions.
+        var gameFileRestorationPaths: [String] {
+            stagedGameFilePaths.allPaths + legacyRestorationPaths
+        }
+
+        func temporaryGameFilePaths(region: GameClientRegion?) -> [String] {
+            stagedGameFilePaths.paths(for: region)
+        }
 
         func directX12Argument(renderer: GameRenderer, requested: Bool) -> String? {
             guard requested, renderer == .gptk else { return nil }
@@ -51,25 +198,143 @@ enum LaunchCompatibilityEnvironment {
         }
     }
 
-    nonisolated static func profile(for gameType: GameType) -> GameLaunchProfile {
+    nonisolated static func profile(for gameType: GameType, overrides: GameCompatibilityOverrides) -> LaunchCompatibilityProfile {
+        var result = profile(for: gameType)
+        for option in GameCompatibilityOption.allCases {
+            guard let enabled = overrides[option], result.recommendation(option) != nil else { continue }
+            switch option {
+            case .fex: result.useFEX = enabled
+            case .steam: result.route = enabled ? .steamStub : .direct
+            case .timeoutFix: result.additionalEnvironment["WINE_ENABLE_TIMEOUT_FIX"] = enabled ? "1" : "0"
+            case .esync:
+                result.additionalEnvironment["WINEESYNC"] = enabled ? "1" : "0"
+                result.additionalEnvironment["WINEMSYNC"] = enabled ? "0" : "1"
+            case .videoDecode:
+                if !enabled { result.additionalEnvironment.removeValue(forKey: "GST_PLUGIN_FEATURE_RANK") }
+            case .networkWindow:
+                if !enabled { result.networkWindow = nil }
+            }
+        }
+        return result
+    }
+
+    /// The single per-game compatibility table. Each case is the complete
+    /// contract for that game; the rest of the launcher is game-agnostic.
+    nonisolated static func profile(for gameType: GameType) -> LaunchCompatibilityProfile {
+        let videoDecodeRank = "atdec:MAX,avdec_h264:MAX"
         switch gameType {
         case .genshinImpact:
-            return .init(route: .steamStub, stagesGameDriver: true, cleansWebviewRegistry: false,
-                         requiresVendorExtensions: false, usesStarRailVendorRegistry: false,
-                         supportsNativeDualSenseHaptics: true, requiresDInputCompatibility: false,
-                         directX12LaunchArgument: nil)
+            return LaunchCompatibilityProfile(
+                route: .steamStub,
+                requiresGameFileWriteLease: false,
+                stagesGameDriver: true,
+                cleansWebviewRegistry: false,
+                requiresVendorExtensions: false,
+                usesStarRailVendorRegistry: false,
+                stagedGameFilePaths: .byRegion(
+                    mainland: ["YuanShen_Data/Plugins/vulkan-1.dll"],
+                    global: ["GenshinImpact_Data/Plugins/vulkan-1.dll"]
+                ),
+                legacyRestorationPaths: [],
+                networkWindow: nil,
+                supportsNativeDualSenseHaptics: true,
+                directX12LaunchArgument: nil,
+                directLaunchArguments: ["-platform_type", "CLOUD_THIRD_PARTY_PC", "-is_cloud", "1"],
+                additionalEnvironment: [
+                    "WINEESYNC": "1",
+                    "WINEMSYNC": "0",
+                    "WINE_ENABLE_TIMEOUT_FIX": "1",
+                    "GST_PLUGIN_FEATURE_RANK": videoDecodeRank,
+                ],
+                supportsCompatibilityDLLReplacement: true,
+                enablesDualSenseDeviceLookup: true,
+                requiresDLSSAdapterDescriptionForD3D12: false
+            )
         case .honkaiStarRail:
             // Keep Sony's native Bluetooth input while Star Rail's DirectInput
             // compatibility with the USB haptics bridge needs further sampling.
-            return .init(route: .jadeite, stagesGameDriver: false, cleansWebviewRegistry: true,
-                         requiresVendorExtensions: true, usesStarRailVendorRegistry: true,
-                         supportsNativeDualSenseHaptics: false, requiresDInputCompatibility: true,
-                         directX12LaunchArgument: nil)
+            return LaunchCompatibilityProfile(
+                route: .jadeite,
+                requiresGameFileWriteLease: true,
+                stagesGameDriver: false,
+                cleansWebviewRegistry: true,
+                requiresVendorExtensions: true,
+                usesStarRailVendorRegistry: true,
+                stagedGameFilePaths: .all([
+                    "StarRail_Data/Plugins/x86_64/vulkan-1.dll",
+                    "StarRail_Data/Plugins/x86_64/crashreport.exe",
+                ]),
+                legacyRestorationPaths: [],
+                networkWindow: .starRail,
+                supportsNativeDualSenseHaptics: false,
+                directX12LaunchArgument: nil,
+                directLaunchArguments: [],
+                additionalEnvironment: [
+                    "WINEMSYNC": "1",
+                    "WINEESYNC": "0",
+                    "WINE_ENABLE_TIMEOUT_FIX": "0",
+                    "GST_PLUGIN_FEATURE_RANK": videoDecodeRank,
+                    "DXMT_CONFIG": "d3d11.preferredMaxFrameRate=60;dxgi.customVendorId=10de;dxgi.customDeviceId=2684;",
+                ],
+                supportsCompatibilityDLLReplacement: true,
+                enablesDualSenseDeviceLookup: false,
+                requiresDLSSAdapterDescriptionForD3D12: false
+            )
         case .zenlessZoneZero:
-            return .init(route: .steamStub, stagesGameDriver: true, cleansWebviewRegistry: true,
-                         requiresVendorExtensions: false, usesStarRailVendorRegistry: false,
-                         supportsNativeDualSenseHaptics: true, requiresDInputCompatibility: false,
-                         directX12LaunchArgument: "-use-d3d12")
+            return LaunchCompatibilityProfile(
+                route: .steamStub,
+                requiresGameFileWriteLease: false,
+                stagesGameDriver: true,
+                cleansWebviewRegistry: true,
+                requiresVendorExtensions: false,
+                usesStarRailVendorRegistry: false,
+                stagedGameFilePaths: .none,
+                // The bundled Vulkan loader is no longer staged, but an
+                // interrupted older session may still have moved it aside.
+                legacyRestorationPaths: ["ZenlessZoneZero_Data/Plugins/x86_64/vulkan-1.dll"],
+                networkWindow: nil,
+                supportsNativeDualSenseHaptics: true,
+                directX12LaunchArgument: "-use-d3d12",
+                directLaunchArguments: [],
+                additionalEnvironment: [
+                    "WINEMSYNC": "1",
+                    "WINEESYNC": "0",
+                    "WINE_ENABLE_TIMEOUT_FIX": "1",
+                    "GST_PLUGIN_FEATURE_RANK": videoDecodeRank,
+                ],
+                supportsCompatibilityDLLReplacement: true,
+                enablesDualSenseDeviceLookup: false,
+                requiresDLSSAdapterDescriptionForD3D12: true
+            )
+        case .petitPlanet:
+            // 直启验证：临时 `.direct`，用于测试不挂 Steam 存根能否启动。
+            // 恢复共用存根：把 route 改回 `.steamStub` 即可，无需改其它代码。
+            return LaunchCompatibilityProfile(
+                route: .direct,
+                requiresGameFileWriteLease: false,
+                stagesGameDriver: true,
+                cleansWebviewRegistry: true,
+                requiresVendorExtensions: false,
+                usesStarRailVendorRegistry: false,
+                stagedGameFilePaths: .all([
+                    "PetitPlanet_Data/Plugins/x86_64/crashreport.exe",
+                    "PetitPlanet_Data/Plugins/x86_64/vulkan-1.dll",
+                ]),
+                legacyRestorationPaths: [],
+                networkWindow: nil,
+                supportsNativeDualSenseHaptics: true,
+                directX12LaunchArgument: nil,
+                directLaunchArguments: [],
+                additionalEnvironment: [
+                    "WINEMSYNC": "1",
+                    "WINEESYNC": "0",
+                    "WINE_ENABLE_TIMEOUT_FIX": "1",
+                    "GST_PLUGIN_FEATURE_RANK": videoDecodeRank,
+                ],
+                supportsCompatibilityDLLReplacement: true,
+                enablesDualSenseDeviceLookup: false,
+                requiresDLSSAdapterDescriptionForD3D12: false
+            )
         }
     }
 
@@ -172,15 +437,19 @@ enum LaunchCompatibilityEnvironment {
 
     nonisolated static func stage(
         gameType: GameType,
+        resolvedProfile: LaunchCompatibilityProfile? = nil,
         gameDirectory: URL,
+        clientRegion: GameClientRegion? = nil,
         prefixURL: URL,
         runtimeRootURL: URL,
         assetRootURL: URL = resolvedAssetSourceRootURL(),
         enableVendorExtensions: Bool = false,
         stageRenderer: Bool = true,
+        stageGameExecutables: Bool = true,
         gameFileLease: GameInstallationLease? = nil,
         fileManager: FileManager = .default
     ) -> StagingResult {
+        let compatibility = resolvedProfile ?? profile(for: gameType)
         var stagedFileCount = 0
         var missingAssetNames: [String] = []
         var stagedGameFiles: [StagedGameFile] = []
@@ -194,7 +463,7 @@ enum LaunchCompatibilityEnvironment {
 
         // 1. Anti-cheat driver file provided by the game installation.
         let driverSourceURL = gameDirectory.appendingPathComponent("HoYoKProtect.sys")
-        if profile(for: gameType).stagesGameDriver {
+        if compatibility.stagesGameDriver {
             switch copyOutcome(from: driverSourceURL, to: system32URL.appendingPathComponent("HoYoKProtect.sys"), fileManager: fileManager) {
             case .copied:
                 stagedFileCount += 1
@@ -300,13 +569,16 @@ enum LaunchCompatibilityEnvironment {
         // backup must survive a failed or interrupted launch.
         let suffix = ".miplay-launch-bak"
         let gameRoot = gameDirectory.resolvingSymlinksInPath()
-        for relativePath in temporaryGameFilePaths(for: gameType) {
+        let stagedRegion = clientRegion ?? (compatibility.stagedGameFilePaths.requiresRegionResolution
+            ? GameClientRegion.resolve(gameType, at: gameRoot) : nil)
+        for relativePath in compatibility.temporaryGameFilePaths(region: stagedRegion) {
+            guard stageGameExecutables || relativePath.hasSuffix(".dll") else { continue }
             let original = gameRoot.appendingPathComponent(relativePath)
             let backup = URL(fileURLWithPath: original.path + suffix)
             var attemptedMove = false
             do {
-                let originalStamp = try LaunchFileStamp.read(at: original)
-                let backupStamp = try LaunchFileStamp.read(at: backup)
+                let originalStamp = try GameLaunchDLLReplacement.stamp(at: original)
+                let backupStamp = try GameLaunchDLLReplacement.stamp(at: backup)
                 if let originalStamp {
                     guard backupStamp == nil else { throw POSIXError(.EEXIST) }
                     if let gameFileLease {
@@ -325,15 +597,15 @@ enum LaunchCompatibilityEnvironment {
                 missingAssetNames.append(relativePath)
                 // A rename can commit before the directory flush reports an
                 // error. Keep that file in the session's rollback work.
-                if attemptedMove, (try? LaunchFileStamp.read(at: original)) == nil,
-                   (try? LaunchFileStamp.read(at: backup)) != nil {
+                if attemptedMove, (try? GameLaunchDLLReplacement.stamp(at: original)) == nil,
+                   (try? GameLaunchDLLReplacement.stamp(at: backup)) != nil {
                     stagedGameFiles.append(.init(originalURL: original, backupURL: backup, gameDirectoryURL: gameRoot))
                 }
             }
         }
 
-        // 6. Shared Steam compatibility stub for Genshin Impact and ZZZ.
-        if usesSteamCompatibilityStub(for: gameType) {
+        // 6. Steam compatibility stub, staged only for the `.steamStub` route.
+        if compatibility.usesSteamStub {
             let protonextrasURL = assetRootURL.appendingPathComponent("protonextras", isDirectory: true)
             let steamFiles: [(assetName: String, destination: URL)] = [
                 ("steam64.exe", system32URL.appendingPathComponent("steam.exe")),
@@ -355,7 +627,7 @@ enum LaunchCompatibilityEnvironment {
             }
         }
 
-        if profile(for: gameType).route == .jadeite {
+        if compatibility.route == .jadeite {
             let destination = jadeiteDirectory(prefixURL: prefixURL)
             try? fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
             for name in jadeiteFileNames {
@@ -388,8 +660,8 @@ enum LaunchCompatibilityEnvironment {
         var unresolved: [StagedGameFile] = []
         for file in stagedGameFiles {
             do {
-                guard let backup = try LaunchFileStamp.read(at: file.backupURL) else {
-                    if try LaunchFileStamp.read(at: file.originalURL) == nil { unresolved.append(file) }
+                guard let backup = try GameLaunchDLLReplacement.stamp(at: file.backupURL) else {
+                    if try GameLaunchDLLReplacement.stamp(at: file.originalURL) == nil { unresolved.append(file) }
                     continue
                 }
                 try moveGameFile(from: file.backupURL, to: file.originalURL, expected: backup,
@@ -403,14 +675,32 @@ enum LaunchCompatibilityEnvironment {
 
     /// The same installation lease covers verification, staging and rollback.
     nonisolated static func requiresGameFileWriteLease(gameType: GameType, gameDirectory: URL) -> Bool {
-        if gameType == .honkaiStarRail { return true }
+        if profile(for: gameType).requiresGameFileWriteLease { return true }
         let root = gameDirectory.resolvingSymlinksInPath()
-        return temporaryGameFilePaths(for: gameType).contains {
-            let original = root.appendingPathComponent($0)
+        let activePaths = temporaryGameFilePaths(for: gameType)
+        if activePaths.contains(where: { relativePath in
+            let original = root.appendingPathComponent(relativePath)
             return ["", ".miplay-launch-bak", ".bak"].contains { suffix in
                 var info = stat()
                 return lstat(original.path + suffix, &info) == 0
             }
+        }) { return true }
+
+        // ZZZ previously staged its bundled Vulkan loader. Keep acquiring a
+        // write lease for interrupted old sessions, without requiring write
+        // access just because the now-untouched original file exists.
+        let active = Set(activePaths)
+        return gameFileRestorationPaths(for: gameType).contains { relativePath in
+            guard !active.contains(relativePath) else { return false }
+            let original = root.appendingPathComponent(relativePath)
+            if [".miplay-launch-bak", ".yaagl-cx-bak"].contains(where: { suffix in
+                var info = stat()
+                return lstat(original.path + suffix, &info) == 0
+            }) { return true }
+            var originalInfo = stat()
+            guard lstat(original.path, &originalInfo) != 0, errno == ENOENT else { return false }
+            var legacyInfo = stat()
+            return lstat(original.path + ".bak", &legacyInfo) == 0
         }
     }
 
@@ -418,7 +708,7 @@ enum LaunchCompatibilityEnvironment {
     /// has neither its original file nor a newer MiPlay backup.
     nonisolated static func pendingGameFileRestorations(gameType: GameType, gameDirectory: URL) -> [StagedGameFile] {
         let root = gameDirectory.resolvingSymlinksInPath()
-        return temporaryGameFilePaths(for: gameType).flatMap { relativePath -> [StagedGameFile] in
+        return gameFileRestorationPaths(for: gameType).flatMap { relativePath -> [StagedGameFile] in
             let original = root.appendingPathComponent(relativePath)
             func candidate(_ suffix: String) -> StagedGameFile? {
                 let backup = URL(fileURLWithPath: original.path + suffix)
@@ -446,17 +736,18 @@ enum LaunchCompatibilityEnvironment {
     /// A caller holding the exclusive installation lease can omit these exact
     /// verified files from a subsequent official repair download.
     nonisolated static func restoreGameFilePathsBeforeVerification(gameType: GameType, gameDirectory: URL) throws -> Set<String> {
+        if gameType == .zenlessZoneZero { try OptiScalerDeployment.recover(gameDirectory) }
         let pending = pendingGameFileRestorations(gameType: gameType, gameDirectory: gameDirectory)
         guard !pending.isEmpty else { return [] }
         guard Set(pending.map(\.originalURL)).count == pending.count else { throw POSIXError(.EEXIST) }
         let root = gameDirectory.resolvingSymlinksInPath()
         let manifest = root.appendingPathComponent("pkg_version")
-        guard let manifestStamp = try LaunchFileStamp.read(at: manifest) else { throw POSIXError(.ENOENT) }
+        guard let manifestStamp = try GameLaunchDLLReplacement.stamp(at: manifest) else { throw POSIXError(.ENOENT) }
         let entries = try VersionChecker.parsePkgVersion(Data(contentsOf: manifest))
-        var verified: [(StagedGameFile, LaunchFileStamp, String)] = []
+        var verified: [(StagedGameFile, GameLaunchDLLReplacement.Stamp, String)] = []
         for file in pending {
             let legacyVulkan = gameType != .honkaiStarRail && file.backupURL.pathExtension == "bak"
-            guard try LaunchFileStamp.read(at: file.originalURL) == nil else {
+            guard try GameLaunchDLLReplacement.stamp(at: file.originalURL) == nil else {
                 throw FileIntegrityVerifier.VerificationError.readFailed(file.originalURL.path)
             }
             // Older launchers used a generic .bak name. A stale, unrelated
@@ -465,7 +756,7 @@ enum LaunchCompatibilityEnvironment {
                 var info = stat()
                 guard lstat(file.backupURL.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
             }
-            guard let stamp = try LaunchFileStamp.read(at: file.backupURL) else { throw POSIXError(.ENOENT) }
+            guard let stamp = try GameLaunchDLLReplacement.stamp(at: file.backupURL) else { throw POSIXError(.ENOENT) }
             let relativePath = String(file.originalURL.path.dropFirst(root.path.count + 1))
             let matches = entries.filter { $0.remoteName == relativePath }
             guard matches.count == 1, let entry = matches.first, entry.fileSize > 0,
@@ -476,14 +767,14 @@ enum LaunchCompatibilityEnvironment {
             let hasher = try StreamingFileHasher<Insecure.MD5>(path: file.backupURL.path)
             defer { hasher.close() }
             let hash = try hasher.hash(length: stamp.size + 1)
-            guard try LaunchFileStamp.read(at: file.backupURL) == stamp else { throw POSIXError(.ESTALE) }
+            guard try GameLaunchDLLReplacement.stamp(at: file.backupURL) == stamp else { throw POSIXError(.ESTALE) }
             guard hash.bytes == stamp.size, hash.digest == entry.md5.lowercased() else {
                 if legacyVulkan { continue }
                 throw FileIntegrityVerifier.VerificationError.readFailed(file.backupURL.path)
             }
             verified.append((file, stamp, relativePath))
         }
-        guard try LaunchFileStamp.read(at: manifest) == manifestStamp else { throw POSIXError(.ESTALE) }
+        guard try GameLaunchDLLReplacement.stamp(at: manifest) == manifestStamp else { throw POSIXError(.ESTALE) }
         for (file, stamp, _) in verified {
             try moveGameFile(from: file.backupURL, to: file.originalURL, expected: stamp, gameDirectory: root,
                              allowExFATRenameFallback: true)
@@ -495,50 +786,79 @@ enum LaunchCompatibilityEnvironment {
 
     /// The Wine program and following arguments for the staged environment.
     ///
-    /// 原神与绝区零共用 YAAGL 推荐的 Steam 存根入口；崩铁使用 Jadeite。
-    /// 启动器在调用前检查必需资产。下方直启分支只保留给诊断与旧路径测试。
+    /// The route is the only per-game decision here: `.steamStub` runs the
+    /// staged `steam.exe` stub, `.jadeite` runs Jadeite, `.direct` runs the game
+    /// exe. 启动器在调用前检查必需资产；存根缺失时回退直启，由
+    /// `missingRequiredLaunchAssets` 报告真正原因。
     nonisolated static func launchInvocation(
         gameType: GameType,
+        resolvedProfile: LaunchCompatibilityProfile? = nil,
         executablePath: String,
         prefixURL: URL,
         renderer: GameRenderer = .dxmt,
         useDirectX12: Bool = false,
         fileManager: FileManager = .default
     ) -> LaunchInvocation {
+        let compatibility = resolvedProfile ?? profile(for: gameType)
         // YAAGL nap/program-launch-game.ts (780ef1a, 2026-11-19): only
         // ZZZ advertises D3D12. Pass its flag to the game, after any wrapper.
-        let graphicsArguments = profile(for: gameType)
+        let graphicsArguments = compatibility
             .directX12Argument(renderer: renderer, requested: useDirectX12)
             .map { [$0] } ?? []
-        let steamStubURL = prefixURL.appendingPathComponent("drive_c/windows/system32/steam.exe")
-        if usesSteamCompatibilityStub(for: gameType),
-           fileManager.fileExists(atPath: steamStubURL.path) {
-            return LaunchInvocation(
-                program: "C:\\windows\\system32\\steam.exe",
-                arguments: [windowsPath(for: executablePath)] + graphicsArguments
-            )
-        }
-        if profile(for: gameType).route == .jadeite {
+
+        switch compatibility.route {
+        case .steamStub:
+            let steamStubURL = prefixURL.appendingPathComponent("drive_c/windows/system32/steam.exe")
+            if fileManager.fileExists(atPath: steamStubURL.path) {
+                // 7.2.0 的 HoYoKProtect 即使经 Steam 存根也会尝试加载内核驱动。
+                // 云端参数保留用于 Steam 环境识别；WineForge 路径的真正兜底是
+                // 兼容 mhypbase.dll 或占位 WDFLDR.SYS。ZZZ 的 directLaunchArguments 为空。
+                return LaunchInvocation(
+                    program: "C:\\windows\\system32\\steam.exe",
+                    arguments: [windowsPath(for: executablePath)]
+                        + compatibility.directLaunchArguments
+                        + graphicsArguments
+                )
+            }
+            // The route requires the stub; a missing one (older prefix) falls
+            // back to a direct invocation so the caller reports the real cause.
+            return directInvocation(compatibility, executablePath: executablePath,
+                                    graphicsArguments: graphicsArguments)
+        case .jadeite:
             let launcher = jadeiteDirectory(prefixURL: prefixURL).appendingPathComponent("jadeite.exe")
             return LaunchInvocation(
                 program: windowsPath(for: launcher.path),
                 arguments: [windowsPath(for: executablePath), "--", "-disable-gpu-skinning"] + graphicsArguments
             )
+        case .direct, .unavailable:
+            return directInvocation(compatibility, executablePath: executablePath,
+                                    graphicsArguments: graphicsArguments)
         }
-        return LaunchInvocation(
+    }
+
+    nonisolated private static func directInvocation(
+        _ compatibility: LaunchCompatibilityProfile,
+        executablePath: String,
+        graphicsArguments: [String]
+    ) -> LaunchInvocation {
+        LaunchInvocation(
             program: executablePath,
-            arguments: cloudLaunchArguments(for: gameType) + graphicsArguments
+            arguments: compatibility.directLaunchArguments + graphicsArguments
         )
     }
 
-    /// 选择原神是否经 Steam 兼容存根启动。
-    /// `true`（当前）：存根路径，7.1.0 国服实测可启动；强制退出菜单多一个 "wine" 条目。
-    /// `false`：直启 + 云平台参数；当前版本会被 HoYoKProtect 内核驱动加载失败挡住。
-    /// 存根资产（`protonextras/`）只在 `true` 时 staging。
-    nonisolated static let usesSteamCompatibilityStub = true
-
+    /// Whether this game's route currently hands off through the Steam stub.
     nonisolated static func usesSteamCompatibilityStub(for gameType: GameType) -> Bool {
-        usesSteamCompatibilityStub && profile(for: gameType).route == .steamStub
+        profile(for: gameType).usesSteamStub
+    }
+
+    /// Every supported game can opt in to applying its imported replacement.
+    nonisolated static func hasCompatibilityDLLReplacementToggle(for gameType: GameType) -> Bool {
+        profile(for: gameType).supportsCompatibilityDLLReplacement
+    }
+
+    nonisolated static func usesCompatibilityDLLReplacement(for gameType: GameType, enabled: Bool) -> Bool {
+        enabled && profile(for: gameType).supportsCompatibilityDLLReplacement
     }
 
     nonisolated static let jadeiteFileNames = ["jadeite.exe", "game_payload.dll", "launcher_payload.dll"]
@@ -547,58 +867,40 @@ enum LaunchCompatibilityEnvironment {
         prefixURL.appendingPathComponent("drive_c/MiPlay/Jadeite", isDirectory: true)
     }
 
-    /// Production launches require the selected compatibility route; never silently
-    /// switch to the direct route when one of its bundled components is missing.
-    nonisolated static func missingRequiredLaunchAssets(for gameType: GameType, staging: StagingResult) -> [String] {
-        let required: [String]
-        switch profile(for: gameType).route {
-        case .jadeite: required = jadeiteFileNames
-        case .steamStub: required = ["steam64.exe", "steam32.exe", "lsteamclient64.dll", "lsteamclient32.dll"]
-        }
-        return staging.missingAssetNames.filter { required.contains($0) || temporaryGameFilePaths(for: gameType).contains($0) }
+    /// Production launches require the selected compatibility route; never
+    /// silently switch to the direct route when one of its bundled components
+    /// is missing.
+    nonisolated static func missingRequiredLaunchAssets(for gameType: GameType,
+                                                        resolvedProfile: LaunchCompatibilityProfile? = nil,
+                                                        staging: StagingResult) -> [String] {
+        let compatibility = resolvedProfile ?? profile(for: gameType)
+        let required = compatibility.route.requiredAssetNames
+        let staged = compatibility.stagedGameFilePaths.allPaths
+        return staging.missingAssetNames.filter { required.contains($0) || staged.contains($0) }
     }
 
-    /// 直启需要的附加参数（目前只有原神使用；对照 YAAGL 的 `config.bat`）。
-    nonisolated private static func cloudLaunchArguments(for gameType: GameType) -> [String] {
-        switch gameType {
-        case .genshinImpact: return ["-platform_type", "CLOUD_THIRD_PARTY_PC", "-is_cloud", "1"]
-        case .honkaiStarRail, .zenlessZoneZero: return []
-        }
-    }
-
-    /// Environment facts that belong to the launch compatibility boundary
-    /// rather than to a user option.
-    nonisolated static func additionalEnvironment(for gameType: GameType) -> [String: String] {
-        let videoDecodeRank = "atdec:MAX,avdec_h264:MAX"
-        switch gameType {
-        case .genshinImpact:
-            return [
-                "WINEESYNC": "1",
-                "WINEMSYNC": "0",
-                "WINE_ENABLE_TIMEOUT_FIX": "1",
-                "GST_PLUGIN_FEATURE_RANK": videoDecodeRank,
-            ]
-        case .zenlessZoneZero:
-            return [
-                "WINEMSYNC": "1",
-                "WINEESYNC": "0",
-                "WINE_ENABLE_TIMEOUT_FIX": "1",
-                "GST_PLUGIN_FEATURE_RANK": videoDecodeRank,
-            ]
-        case .honkaiStarRail:
-            return ["WINEMSYNC": "1", "WINEESYNC": "0", "WINE_ENABLE_TIMEOUT_FIX": "0", "GST_PLUGIN_FEATURE_RANK": videoDecodeRank,
-                    "DXMT_CONFIG": "d3d11.preferredMaxFrameRate=60;dxgi.customVendorId=10de;dxgi.customDeviceId=2684;"]
-        }
+    nonisolated static func additionalEnvironment(for gameType: GameType,
+                                                    resolvedProfile: LaunchCompatibilityProfile? = nil,
+                                                    immersiveWindow: Bool = true) -> [String: String] {
+        var environment = (resolvedProfile ?? profile(for: gameType)).additionalEnvironment
+        environment["MIPLAY_HIDDEN_TITLEBAR"] = immersiveWindow ? "1" : "0"
+        return environment
     }
 
     // MARK: - Private
 
     nonisolated private static func temporaryGameFilePaths(for gameType: GameType) -> [String] {
-        bundledVulkanRelativePath(for: gameType).map { [$0] } ?? []
+        profile(for: gameType).stagedGameFilePaths.allPaths
+    }
+
+    /// Active staging paths plus paths left by earlier MiPlay versions that
+    /// still need recovery. ZZZ's Vulkan loader is recovery-only now.
+    nonisolated private static func gameFileRestorationPaths(for gameType: GameType) -> [String] {
+        profile(for: gameType).gameFileRestorationPaths
     }
 
     nonisolated private static func moveGameFile(from source: URL, to destination: URL,
-                                                expected: LaunchFileStamp,
+                                                expected: GameLaunchDLLReplacement.Stamp,
                                                 gameDirectory: URL? = nil,
                                                 allowExFATRenameFallback: Bool = false) throws {
         let parent = source.deletingLastPathComponent()
@@ -627,7 +929,7 @@ enum LaunchCompatibilityEnvironment {
         }
         var value = stat()
         guard fstatat(directory, source.lastPathComponent, &value, AT_SYMLINK_NOFOLLOW) == 0,
-              try LaunchFileStamp(value) == expected else { throw POSIXError(.ESTALE) }
+              try GameLaunchDLLReplacement.Stamp(value) == expected else { throw POSIXError(.ESTALE) }
         if renameatx_np(directory, source.lastPathComponent, directory, destination.lastPathComponent, UInt32(RENAME_EXCL)) != 0 {
             let renameError = errno
             var volume = statfs()
@@ -646,7 +948,7 @@ enum LaunchCompatibilityEnvironment {
             }
             guard errno == ENOENT,
                   fstatat(directory, source.lastPathComponent, &value, AT_SYMLINK_NOFOLLOW) == 0,
-                  try LaunchFileStamp(value) == expected,
+                  try GameLaunchDLLReplacement.Stamp(value) == expected,
                   stat(parent.path, &currentParent) == 0,
                   ownedParent.st_dev == currentParent.st_dev, ownedParent.st_ino == currentParent.st_ino else {
                 throw POSIXError(.ESTALE)
@@ -656,14 +958,6 @@ enum LaunchCompatibilityEnvironment {
             }
         }
         guard fsync(directory) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-    }
-
-    nonisolated private static func bundledVulkanRelativePath(for gameType: GameType) -> String? {
-        switch gameType {
-        case .genshinImpact: return "YuanShen_Data/Plugins/vulkan-1.dll"
-        case .honkaiStarRail: return "StarRail_Data/Plugins/x86_64/vulkan-1.dll"
-        case .zenlessZoneZero: return "ZenlessZoneZero_Data/Plugins/x86_64/vulkan-1.dll"
-        }
     }
 
     nonisolated static func windowsPath(for unixPath: String) -> String {

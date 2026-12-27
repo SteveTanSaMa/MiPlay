@@ -14,15 +14,18 @@ enum GameLaunchPreparation {
     /// between this boundary and the actual game launch.
     nonisolated static func prepareRegistryAndDrainPrefix(
         gameType: GameType,
+        resolvedProfile: LaunchCompatibilityEnvironment.LaunchCompatibilityProfile? = nil,
+        region: GameClientRegion = .unknown,
         wineBinary: String,
         prefix: String,
         enableVendorExtensions: Bool,
         processManager: ProcessManager,
         drainPrefix: @Sendable () async throws -> Void
     ) async throws {
-        let profile = LaunchCompatibilityEnvironment.profile(for: gameType)
+        let profile = resolvedProfile ?? LaunchCompatibilityEnvironment.profile(for: gameType)
         if profile.cleansWebviewRegistry {
-            try await fixWebview(gameType: gameType, wineBinary: wineBinary, prefix: prefix, processManager: processManager)
+            try await fixWebview(gameType: gameType, region: region, wineBinary: wineBinary,
+                                 prefix: prefix, processManager: processManager)
         }
         if profile.usesStarRailVendorRegistry, enableVendorExtensions {
             // Register the requested vendor interface before deployment. The
@@ -80,37 +83,58 @@ enum GameLaunchPreparation {
         return marker
     }
 
-    nonisolated static func webviewRegistryKeys(for gameType: GameType) -> [String] {
+    nonisolated static func webviewRegistryKeys(for gameType: GameType, region: GameClientRegion = .unknown) -> [String] {
+        let mainland: String
+        let international: String
         switch gameType {
         case .genshinImpact: return []
+        case .petitPlanet:
+            // YAAGL hyg/program-launch-game.ts (c75ad3b).
+            guard region != .unknown else { return [] }
+            mainland = "HKCU\\Software\\miHoYo\\星布谷地"
+            international = "HKCU\\Software\\miHoYo\\PetitPlanet"
         case .zenlessZoneZero:
-            return ["HKCU\\Software\\miHoYo\\绝区零", "HKCU\\Software\\miHoYo\\ZenlessZoneZero"]
+            mainland = "HKCU\\Software\\miHoYo\\绝区零"
+            international = "HKCU\\Software\\miHoYo\\ZenlessZoneZero"
         case .honkaiStarRail:
-            return ["HKCU\\Software\\miHoYo\\崩坏：星穹铁道", "HKCU\\Software\\Cognosphere\\Star Rail"]
+            mainland = "HKCU\\Software\\miHoYo\\崩坏：星穹铁道"
+            international = "HKCU\\Software\\Cognosphere\\Star Rail"
+        }
+        switch region {
+        case .cn, .channel: return [mainland]
+        case .global: return [international]
+        case .unknown: return [mainland, international]
         }
     }
+
+    nonisolated private static let webviewMethod = "MIHOYOSDK_WEBVIEW_RENDER_METHOD_h1573598267"
 
     nonisolated static func webviewValues(in registryOutput: String) -> [String] {
         registryOutput.split(whereSeparator: \.isNewline).compactMap { line in
             guard let name = line.split(whereSeparator: \.isWhitespace).first.map(String.init),
-                  name == "MIHOYOSDK_WEBVIEW_RENDER_METHOD_h1573598267" || name.hasPrefix("HOYO_WEBVIEW_RENDER_METHOD_ABTEST_") else { return nil }
+                  name == webviewMethod || name.hasPrefix("HOYO_WEBVIEW_RENDER_METHOD_ABTEST_") else { return nil }
             return name
         }
     }
 
-    nonisolated static func fixWebview(gameType: GameType, wineBinary: String, prefix: String, processManager: ProcessManager) async throws {
+    nonisolated static func fixWebview(gameType: GameType, region: GameClientRegion = .unknown, wineBinary: String,
+                                      prefix: String, processManager: ProcessManager) async throws {
         let environment = ManagedWineLocale.environment(adding: ["WINEPREFIX": prefix, "WINEDLLOVERRIDES": "winemenubuilder.exe=d", "WINEDEBUG": "fixme-all,err-unwind"])
-        for key in webviewRegistryKeys(for: gameType) {
+        func reg(_ args: [String]) async throws -> String {
             try Task.checkCancellation()
+            return try await processManager.launchAndWait(executablePath: wineBinary, arguments: ["reg"] + args,
+                                                          environment: environment, timeout: 15)
+        }
+        for key in webviewRegistryKeys(for: gameType, region: region) {
             let output: String
             do {
-                output = try await processManager.launchAndWait(executablePath: wineBinary, arguments: ["reg", "query", key], environment: environment, timeout: 15)
+                output = try await reg(["query", key])
             } catch ProcessManager.ProcessError.exitWithError(let code, let signal, _) where code == 1 && signal == nil {
-                // A new prefix does not contain the game's registry key yet.
+                // Do not create a game's entire settings key before its first launch.
                 continue
             }
             for value in webviewValues(in: output) {
-                _ = try await processManager.launchAndWait(executablePath: wineBinary, arguments: ["reg", "delete", key, "/v", value, "/f"], environment: environment, timeout: 15)
+                _ = try await reg(["delete", key, "/v", value, "/f"])
             }
         }
     }

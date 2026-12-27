@@ -36,14 +36,37 @@ extension WineVersionManager {
                     ))
                     await self.registerDownload(taskID: taskID, tagName: version.tagName)
                     try await self.validateCatalogEntry(version)
-                    let versionsDir = await self.wineVersionsDirectory()
-                    let finalURL = versionsDir.appendingPathComponent(version.tagName, isDirectory: true)
+                    guard let descriptor = WineRuntimeDescriptor.approved(tag: version.tagName) else {
+                        throw VersionManagerError.versionNotFound(version.tagName)
+                    }
+                    guard !descriptor.variant.usesCXPreview else {
+                        throw VersionManagerError.sourceInvalid(L10n.text("请先在本机构建 CrossOver Wine 实验版"))
+                    }
+                    let support = await self.fileSystemRepository.appSupportDirectory()
+                    let variantsRoot = descriptor.variant.isExperimental
+                        ? descriptor.experimentRoot(support: support)
+                        : await self.wineVersionsDirectory()
+                    let finalURL = descriptor.variant.isExperimental
+                        ? descriptor.sourceRoot(support: support)
+                        : variantsRoot.appendingPathComponent(version.tagName, isDirectory: true)
                     let wineBinary = finalURL.appendingPathComponent("bin/wine")
                     if FileManager.default.fileExists(atPath: wineBinary.path) {
+                        if descriptor.variant.isExperimental {
+                            guard let wineRuntimeProvider else {
+                                throw VersionManagerError.recoveryRequired(L10n.text("缺少 ARM64 Wine runtime provider"))
+                            }
+                            _ = try await wineRuntimeProvider.load(runtime: ManagedWineRuntime(tagName: version.tagName, rootURL: finalURL))
+                            await self.markExperimentalRuntimeInstalled(tagName: version.tagName)
+                            await self.removeDownloadTask(taskID: taskID)
+                            continuation.yield(.installed(versionPath: finalURL.path))
+                            continuation.yield(.completed(versionPath: finalURL.path))
+                            continuation.finish()
+                            return
+                        }
                         try await self.markVersionInstalled(tagName: version.tagName)
                         runtimeCommitted = true
                         try await self.prepareAndCommitSharedPrefix(
-                            runtime: ManagedWineRuntime(tagName: Self.fixedRuntimeTag, rootURL: finalURL)
+                            runtime: ManagedWineRuntime(tagName: version.tagName, rootURL: finalURL)
                         )
                         prefixCommitted = true
                         continuation.yield(.installed(versionPath: finalURL.path))
@@ -52,7 +75,7 @@ extension WineVersionManager {
                         return
                     }
 
-                    let stagingRoot = versionsDir.appendingPathComponent(".staging", isDirectory: true)
+                    let stagingRoot = variantsRoot.appendingPathComponent(".staging", isDirectory: true)
                     let stageURL = stagingRoot
                         .appendingPathComponent("\(taskID.uuidString)-\(version.tagName)", isDirectory: true)
                     try FileManager.default.createDirectory(at: stageURL, withIntermediateDirectories: true)
@@ -132,6 +155,7 @@ extension WineVersionManager {
                     if FileManager.default.fileExists(atPath: finalURL.path) {
                         throw VersionManagerError.downloadFailed(L10n.text("目标 Wine 版本目录已存在，未覆盖已有文件"))
                     }
+                    try FileManager.default.createDirectory(at: finalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try FileManager.default.moveItem(at: staging.directoryURL, to: finalURL)
                     stagingPath = nil
                     installedPath = finalURL.path
@@ -142,12 +166,26 @@ extension WineVersionManager {
                         ofItemAtPath: installedWineBinary.path
                     )
 
+                    if descriptor.variant.isExperimental {
+                        guard let wineRuntimeProvider else {
+                            throw VersionManagerError.recoveryRequired(L10n.text("缺少 ARM64 Wine runtime provider"))
+                        }
+                        _ = try await wineRuntimeProvider.load(runtime: ManagedWineRuntime(tagName: version.tagName, rootURL: finalURL))
+                        await self.markExperimentalRuntimeInstalled(tagName: version.tagName)
+                        runtimeCommitted = true
+                        await self.removeDownloadTask(taskID: taskID)
+                        continuation.yield(.installed(versionPath: finalURL.path))
+                        continuation.yield(.completed(versionPath: finalURL.path))
+                        continuation.finish()
+                        return
+                    }
+
                     do {
                         try await self.markVersionInstalled(tagName: version.tagName)
                         runtimeCommitted = true
                         continuation.yield(.installed(versionPath: finalURL.path))
                         try await self.prepareAndCommitSharedPrefix(
-                            runtime: ManagedWineRuntime(tagName: Self.fixedRuntimeTag, rootURL: finalURL)
+                            runtime: ManagedWineRuntime(tagName: version.tagName, rootURL: finalURL)
                         )
                         prefixCommitted = true
                     } catch let persistenceError {
@@ -156,7 +194,7 @@ extension WineVersionManager {
                             let record = RecoveryRecord(
                                 kind: "wineRuntimeSetup",
                                 taskID: taskID.uuidString,
-                                target: Self.fixedRuntimeTag,
+                                target: version.tagName,
                                 phase: "runtimePairCommit",
                                 detail: detail,
                                 payload: [
@@ -177,7 +215,7 @@ extension WineVersionManager {
                             let record = RecoveryRecord(
                                 kind: "wineRuntimeSetup",
                                 taskID: taskID.uuidString,
-                                target: Self.fixedRuntimeTag,
+                                target: version.tagName,
                                 phase: "runtimeRecord",
                                 detail: detail,
                                 payload: ["runtimePath": finalURL.path]
@@ -215,7 +253,7 @@ extension WineVersionManager {
                         let record = RecoveryRecord(
                             kind: "wineRuntimeSetup",
                             taskID: taskID.uuidString,
-                            target: Self.fixedRuntimeTag,
+                            target: version.tagName,
                             phase: "cancelCleanup",
                             detail: detail,
                             payload: [
@@ -249,7 +287,8 @@ extension WineVersionManager {
                     let operationError = error.localizedDescription
                     var cleanupVerified = true
                     do {
-                        try await self.cleanup(paths: [stagingPath].compactMap { $0 })
+                        let paths = [stagingPath, runtimeCommitted ? nil : installedPath].compactMap { $0 }
+                        try await self.cleanup(paths: paths)
                         continuation.yield(.failed(operationError))
                     } catch {
                         cleanupVerified = false
@@ -257,7 +296,7 @@ extension WineVersionManager {
                         let record = RecoveryRecord(
                         kind: "wineRuntimeSetup",
                         taskID: taskID.uuidString,
-                        target: Self.fixedRuntimeTag,
+                        target: version.tagName,
                         phase: "failureCleanup",
                         detail: detail,
                         payload: [
@@ -316,14 +355,14 @@ extension WineVersionManager {
     /// The provider owns filesystem preparation; this method owns the pair
     /// record and its write/read verification.
     internal func prepareAndCommitSharedPrefix(runtime: ManagedWineRuntime) async throws {
-        guard runtime.identity == Self.fixedRuntimeTag,
+        guard Self.managedWineTags.contains(runtime.identity),
               let wineRuntimeProvider else {
             throw VersionManagerError.recoveryRequired(L10n.text("共享 prefix 缺少固定 runtime provider"))
         }
 
         let lease: SharedWinePrefixLease
         do {
-            lease = try await wineRuntimeProvider.acquireSharedPrefixLease()
+            lease = try await wineRuntimeProvider.acquireSharedPrefixLease(runtimeIdentity: runtime.identity)
         } catch let error as WineRuntimeProvider.WineError {
             throw VersionManagerError.recoveryRequired(error.localizedDescription)
         }
@@ -357,7 +396,7 @@ extension WineVersionManager {
                 identity: Self.sharedPrefixIdentity,
                 relativePath: "WinePrefixes/shared",
                 absolutePath: prefixURL.path,
-                runtimeIdentity: Self.fixedRuntimeTag,
+                runtimeIdentity: runtime.identity,
                 schemaRevision: "1",
                 state: "ready",
                 verifiedAt: Date()
@@ -391,6 +430,12 @@ extension WineVersionManager {
         root.appendingPathComponent("bin/wine")
     }
 
+    internal func markExperimentalRuntimeInstalled(tagName: String) {
+        installedVersionTags.insert(tagName)
+        cachedVersions = nil
+        cacheTimestamp = nil
+    }
+
     internal nonisolated static func isDirectory(atPath path: String) -> Bool {
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
@@ -401,6 +446,20 @@ extension WineVersionManager {
     internal func validateCatalogEntry(_ version: WineVersionInfo) throws {
         guard Self.managedWineTags.contains(version.tagName) else {
             throw VersionManagerError.versionNotFound(version.tagName)
+        }
+        // A pinned asset (signed disk image) is validated by exact identity,
+        // not by the tar.xz URL allowlist used for GitHub-release catalogs.
+        if let descriptor = WineRuntimeDescriptor.approved(tag: version.tagName),
+           descriptor.source.strategy == .pinnedAsset {
+            guard version.sourceID == descriptor.source.id,
+                  version.policyRevision == BuiltInWineVersions.officialSource.policyRevision,
+                  version.downloadURL == descriptor.assetURL,
+                  version.assetName == descriptor.assetName,
+                  version.fileSize == descriptor.assetSize,
+                  version.expectedSHA256 == descriptor.assetSHA256 else {
+                throw VersionManagerError.sourceInvalid(L10n.text("固定 Wine pinned asset 身份未通过验证"))
+            }
+            return
         }
         guard let source = BuiltInWineVersions.sourceDescriptor(for: version.sourceID),
               version.policyRevision == source.policyRevision else {
@@ -429,20 +488,28 @@ extension WineVersionManager {
 
     internal func cleanup(paths: [String]) async throws {
         let versionsRoot = (await wineVersionsDirectory()).resolvingSymlinksInPath().standardizedFileURL
-        let stagingRoot = versionsRoot.appendingPathComponent(".staging", isDirectory: true)
-        let versionsPrefix = versionsRoot.path + "/"
-        let stagingPrefix = stagingRoot.path + "/"
+        let support = await fileSystemRepository.appSupportDirectory()
+        let experimentRoots = WineRuntimeVariant.selectableCases.filter(\.isExperimental).map {
+            $0.descriptor.experimentRoot(support: support).resolvingSymlinksInPath().standardizedFileURL
+        }
 
         for path in paths where FileManager.default.fileExists(atPath: path) {
             let url = URL(fileURLWithPath: path, isDirectory: true)
             let canonical = url.resolvingSymlinksInPath().standardizedFileURL
-            let isStaging = canonical.path.hasPrefix(stagingPrefix) && canonical.path != stagingRoot.path
+            let isStaging = canonical.path.hasPrefix(versionsRoot.appendingPathComponent(".staging").path + "/")
+                || experimentRoots.contains { canonical.path.hasPrefix($0.appendingPathComponent(".staging").path + "/") }
             let isManagedVersion = canonical.deletingLastPathComponent().path == versionsRoot.path &&
                 Self.managedWineTags.contains(canonical.lastPathComponent)
-            guard isStaging || isManagedVersion else {
+            let isExperimentalRuntime = WineRuntimeVariant.selectableCases.contains { variant in
+                guard variant.isExperimental else { return false }
+                return canonical == variant.descriptor.sourceRoot(support: support).resolvingSymlinksInPath().standardizedFileURL
+            }
+            guard isStaging || isManagedVersion || isExperimentalRuntime else {
                 throw VersionManagerError.recoveryRequired(L10n.text("拒绝清理 Wine 托管目录之外的路径: %@", String(describing: path)))
             }
-            guard canonical.path.hasPrefix(versionsPrefix) else {
+            let underVersions = canonical.path.hasPrefix(versionsRoot.path + "/")
+            let underExperiment = experimentRoots.contains { canonical.path.hasPrefix($0.path + "/") }
+            guard underVersions || underExperiment else {
                 throw VersionManagerError.recoveryRequired(L10n.text("拒绝清理越界 Wine 路径: %@", String(describing: path)))
             }
             do {

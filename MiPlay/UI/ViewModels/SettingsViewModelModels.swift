@@ -27,6 +27,11 @@ enum GameDownloadPresentation {
         isActive(task) && task.cancellationPolicy != .notCancellable && !isStopping(task)
     }
 
+    static func hasUnfinishedClientConversion(_ task: ScheduledTask?) -> Bool {
+        guard let task, task.isClientConversion else { return false }
+        return task.state != .completed
+    }
+
     static func pauseButtonLabel(for task: ScheduledTask) -> String {
         switch task.type {
         case .gameInstall, .gameUpdate, .gamePredownload: return L10n.text("暂停")
@@ -62,7 +67,8 @@ enum GameDownloadPresentation {
     }
 
     static func mainlandEligibility(for game: Game) -> MainlandEligibility {
-        guard game.location?.bookmarkData != nil else { return .unsupported }
+        guard game.location?.bookmarkData != nil,
+              game.clientRegion == .cn || game.clientRegion == .unknown else { return .unsupported }
         let recovering = game.state == .gameUpdating
         if let metadata = game.lastMetadata,
            !metadata.conflictDetails.isEmpty || metadata.outcome == .versionEvidenceConflict { return .unsupported }
@@ -90,8 +96,51 @@ enum GameDownloadPresentation {
         return game.type.definition.requiresMainlandIdentityConfirmation ? .requiresConfirmation : .confirmed
     }
 
-    static func supportsChinaUpdate(_ game: Game) -> Bool {
-        game.type.definition.contentCapabilities.sophonUpdate && mainlandEligibility(for: game) != .unsupported
+    static func contentRegion(for game: Game) -> GameClientRegion? {
+        guard game.location?.bookmarkData != nil else { return nil }
+        if let metadata = game.lastMetadata,
+           !metadata.conflictDetails.isEmpty || metadata.outcome == .versionEvidenceConflict { return nil }
+        switch game.clientRegion {
+        case .global:
+            guard game.type.definition.globalGameID != nil,
+                  game.metadataFailure == nil || game.state == .gameUpdating else { return nil }
+            return .global
+        case .cn, .unknown: return mainlandEligibility(for: game) == .unsupported ? nil : .cn
+        case .channel: return nil
+        }
+    }
+
+    static func installRegion(in task: ScheduledTask?) -> GameClientRegion? {
+        guard let task, task.type == .gameInstall else { return nil }
+        guard let raw = task.context[ScheduledTask.sophonRegionContextKey] else { return .cn }
+        return GameClientRegion(rawValue: raw)
+    }
+
+    static func downloadRegions(for type: GameType) -> [GameClientRegion] {
+        GameClientRegion.allCases.filter { $0 != .unknown && type.contentCapabilities(for: $0).sophonInstall }
+    }
+
+    static func clientRegionLabel(_ region: GameClientRegion) -> String {
+        switch region {
+        case .cn: return L10n.text("国服")
+        case .global: return L10n.text("国际服")
+        case .channel: return L10n.text("B 服")
+        case .unknown: return L10n.text("未知")
+        }
+    }
+
+    static func downloadRegionLabel(_ region: GameClientRegion) -> String {
+        switch region {
+        case .cn: return L10n.text("下载国服…")
+        case .global: return L10n.text("下载国际服…")
+        case .channel: return L10n.text("下载 B 服…")
+        case .unknown: return L10n.text("下载游戏")
+        }
+    }
+
+    private static func matchesContentRegion(_ task: ScheduledTask, for game: Game) -> Bool {
+        guard let region = contentRegion(for: game) else { return false }
+        return (task.context[ScheduledTask.sophonRegionContextKey] ?? GameClientRegion.cn.rawValue) == region.rawValue
     }
 
     static func hasAvailableUpdate(_ game: Game) -> Bool {
@@ -108,23 +157,27 @@ enum GameDownloadPresentation {
 
     static func canSubmitUpdate(for game: Game, task: ScheduledTask? = nil) -> Bool {
         [.installed, .updateAvailable, .launchFailed, .gameUpdating, .launching, .running].contains(game.state)
-            && !isActive(task) && supportsChinaUpdate(game)
+            && !isActive(task) && !(game.state == .gameUpdating && hasUnfinishedClientConversion(task))
+            && game.type.definition.contentCapabilities.sophonUpdate && contentRegion(for: game) != nil
     }
 
     static func canResume(_ task: ScheduledTask?, for game: Game, using repository: GameFileSystemRepository? = nil) -> Bool {
-        guard let task, task.context["recoveryOnly"] != "true", task.gameId == game.id,
+        guard let task, !task.isClientConversion, task.context["recoveryOnly"] != "true", task.gameId == game.id,
               task.state == .failed || task.state == .cancelled else { return false }
         switch task.type {
         case .gameInstall:
-            guard game.type.definition.contentCapabilities.sophonInstall, game.state == .notInstalled,
+            guard game.state == .notInstalled, let region = installRegion(in: task), region != .unknown,
+                  game.type.contentCapabilities(for: region).sophonInstall,
                   let encoded = task.context["installBookmark"],
                   let data = Data(base64Encoded: encoded), !data.isEmpty else { return false }
             return true
         case .gameUpdate:
-            guard let location = game.location, canSubmitUpdate(for: game, task: task) else { return false }
+            guard let location = game.location, canSubmitUpdate(for: game, task: task),
+                  matchesContentRegion(task, for: game) else { return false }
             return GameFileSystemRepository.matchesUpdateDownloadTarget(task.context, location: location, using: repository)
         case .gamePredownload:
             return canPredownload(game, task: task) && task.context["predownloadVersion"]?.isEmpty == false
+                && matchesContentRegion(task, for: game)
                 && task.context["predownloadLocationBookmark"] == game.location?.bookmarkData?.base64EncodedString()
         default:
             return false
@@ -135,7 +188,7 @@ enum GameDownloadPresentation {
         [.installed, .updateAvailable, .launchFailed, .launching, .running].contains(game.state)
             && !isActive(task) && game.type.definition.contentCapabilities.sophonPredownload
             && game.location?.scope == .readWrite
-            && mainlandEligibility(for: game) != .unsupported
+            && contentRegion(for: game) != nil
     }
 
     static func canReauthorizeDirectory(for game: Game, task: ScheduledTask? = nil) -> Bool {
@@ -147,13 +200,18 @@ enum GameDownloadPresentation {
         guard let bookmark = game.location?.bookmarkData, !bookmark.isEmpty else {
             throw GameRegistry.RegistrationError.permissionRequired(L10n.text("游戏目录没有写入授权"))
         }
+        guard let region = contentRegion(for: game) else {
+            throw GameRegistry.RegistrationError.permissionRequired(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+        }
         var context = confirmedMainland ? try mainlandConfirmationContext(for: game, bookmark: confirmationBookmark) : [:]
         context["updateLocationBookmark"] = bookmark.base64EncodedString()
+        context[ScheduledTask.sophonRegionContextKey] = region.rawValue
         return context
     }
 
     static func mainlandConfirmationContext(for game: Game, bookmark: Data?) throws -> [String: String] {
-        guard let bookmark, !bookmark.isEmpty, game.location?.bookmarkData == bookmark else {
+        guard let bookmark, !bookmark.isEmpty, game.location?.bookmarkData == bookmark,
+              mainlandEligibility(for: game) != .unsupported else {
             throw GameRegistry.RegistrationError.permissionRequired(L10n.text("游戏目录已变化，请重新确认当前目录的国服身份。"))
         }
         return ["confirmedMainland": "true", "confirmedLocationBookmark": bookmark.base64EncodedString()]
@@ -203,13 +261,21 @@ enum GameDownloadPresentation {
         return context
     }
 
-    static func resultConfirmed(for task: ScheduledTask, game: Game?) -> Bool {
+    static func resultConfirmed(for task: ScheduledTask, game: Game?, using repository: GameFileSystemRepository? = nil) -> Bool {
         guard task.type == .gameInstall || task.type == .gameUpdate || task.type == .gamePredownload else { return false }
+        if task.isClientConversion {
+            guard let game, let target = task.clientConversionTarget, let location = game.location,
+                  task.context["updateLocationBookmark"] != nil else { return false }
+            return task.state == .completed && task.outcome == "clientConverted" && task.gameId == game.id
+                && game.state == .installed && game.clientRegion == target && game.version?.isEmpty == false
+                && GameFileSystemRepository.matchesUpdateDownloadTarget(task.context, location: location, using: repository)
+        }
         if task.type == .gamePredownload {
+            guard let game, matchesContentRegion(task, for: game) else { return false }
             return task.state == .completed && task.outcome == "gamePredownloaded"
-                && task.gameId == game?.id && game?.location?.bookmarkData != nil
+                && task.gameId == game.id && game.location?.bookmarkData != nil
                 && task.context["predownloadLocationPath"]?.isEmpty == false
-                && task.context["predownloadLocationPath"] == game?.location?.lastKnownPath
+                && task.context["predownloadLocationPath"] == game.location?.lastKnownPath
         }
         if task.context["recoveryOnly"] == "true" {
             return task.state == .completed && task.outcome == "gameRecovered"
@@ -218,11 +284,12 @@ enum GameDownloadPresentation {
         }
         let expected = task.type == .gameInstall ? "gameInstalled" : "gameUpdated"
         guard task.state == .completed, task.outcome == expected,
-              let game, task.gameId == game.id,
-              game.state != .notInstalled, game.state != .gameUpdating,
+              let game, task.gameId == game.id else { return false }
+        guard game.state != .notInstalled, game.state != .gameUpdating,
               game.location?.bookmarkData != nil,
               let version = game.version, !version.isEmpty else { return false }
-        return true
+        let region = task.context[ScheduledTask.sophonRegionContextKey] ?? GameClientRegion.cn.rawValue
+        return game.clientRegion == .unknown ? region == GameClientRegion.cn.rawValue : region == game.clientRegion.rawValue
     }
 }
 

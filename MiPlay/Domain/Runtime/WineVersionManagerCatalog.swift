@@ -17,156 +17,42 @@ extension WineVersionManager {
             }
         }
 
-        guard let source = BuiltInWineVersions.sourceDescriptor(for: BuiltInWineVersions.officialSource.sourceID) else {
-            throw VersionManagerError.sourceInvalid(L10n.text("缺少固定 Wine 来源"))
-        }
-        let operationID = UUID()
-        await logWriter.record(.init(
-            level: .info,
-            module: "WineVersionManager",
-            eventName: "wine.catalog.request",
-            operationID: operationID,
-            phase: "request",
-            result: "inProgress",
-            messageCode: "wine.catalog.refresh_started",
-            fields: ["sourceID": source.sourceID, "policyRevision": source.policyRevision]
-        ))
-
-        do {
-            let releases: [GitHubRelease] = try await networkProvider.request(
-                [GitHubRelease].self,
-                from: source.apiEndpoint,
-                additionalHeaders: nil
-            )
-
-            let descriptor = WineRuntimeDescriptor.stable
-            let versionsDir = await wineVersionsDirectory()
-            let versions = releases.compactMap { release -> WineVersionInfo? in
-                guard release.tagName == descriptor.source.releaseTag else { return nil }
-                guard let asset = release.assets.first(where: {
-                    $0.name.hasSuffix(".tar.xz") && source.supportsAssetName($0.name)
-                }) else { return nil }
-
-                guard let downloadURL = URL(string: asset.browserDownloadURL) else { return nil }
-                guard downloadURL.scheme == "https",
-                      downloadURL.host == source.allowedAssetHost,
-                      downloadURL.path.hasPrefix(source.allowedAssetPathPrefix) else { return nil }
-
-                let isoFormatter = ISO8601DateFormatter()
-                let publishedDate = isoFormatter.date(from: release.publishedAt) ?? Date()
-
-                let versionDir = versionsDir.appendingPathComponent(descriptor.tag)
-                let isDownloaded = FileManager.default.fileExists(atPath: versionDir.path)
-
-                return WineVersionInfo(
+        // Every selectable entry is a product-pinned catalog record: its asset
+        // identity is the complete version record, so no GitHub query is needed.
+        // The list exposes install state only; selection stays global.
+        let selectedTag = await wineRuntimeVariant().runtimeTag
+        let support = await fileSystemRepository.appSupportDirectory()
+        let entries = WineRuntimeDescriptor.approvedTags
+            .compactMap { WineRuntimeDescriptor.approved(tag: $0) }
+            .filter { $0.variant.isSelectable && $0.source.strategy == .pinnedAsset }
+            .sorted { $0.tag < $1.tag }
+            .map { descriptor in
+                WineVersionInfo(
                     id: descriptor.tag,
                     tagName: descriptor.tag,
-                    name: release.name.isEmpty ? release.tagName : release.name,
-                    downloadURL: downloadURL,
-                    fileSize: asset.size,
-                    publishedAt: publishedDate,
-                    sourceID: source.sourceID,
-                    policyRevision: source.policyRevision,
-                    assetName: asset.name,
-                    isDownloaded: isDownloaded,
-                    isSelected: runtimeRecord?.identity == descriptor.tag
-                )
-            }
-
-            // 更新缓存
-            cachedVersions = versions
-            cacheTimestamp = Date()
-
-            await logWriter.record(.init(
-                level: .info,
-                module: "WineVersionManager",
-                eventName: "wine.catalog.response",
-                operationID: operationID,
-                phase: "response",
-                result: versions.isEmpty ? "unavailable" : "completed",
-                errorCategory: versions.isEmpty ? "resourceNotFound" : "none",
-                messageCode: versions.isEmpty ? "wine.catalog.empty" : "wine.catalog.refresh_completed",
-                fields: ["sourceID": source.sourceID, "policyRevision": source.policyRevision, "itemCount": String(versions.count)]
-            ))
-
-            return versions
-        } catch let error as VersionManagerError {
-            throw error
-        } catch let error as NetworkDownloadProvider.NetworkError {
-            if case .httpError(let statusCode, let message) = error,
-               statusCode == 429 || (statusCode == 403 && Self.isGitHubRateLimit(message)) {
-                // GitHub release assets are served separately from its rate-limited
-                // REST API. This immutable fallback is pinned to the upstream
-                // release's size and SHA-256, which is checked before extraction.
-                let versionsDir = await wineVersionsDirectory()
-                let version = WineVersionInfo(
-                    id: Self.fixedRuntimeTag,
-                    tagName: Self.fixedRuntimeTag,
-                    name: BuiltInWineVersions.source(for: Self.fixedRuntimeTag)?.displayName ?? Self.fixedRuntimeTag,
-                    downloadURL: BuiltInWineVersions.fixedAssetURL,
-                    fileSize: BuiltInWineVersions.fixedAssetSize,
+                    name: descriptor.displayName,
+                    downloadURL: descriptor.assetURL,
+                    fileSize: descriptor.assetSize,
                     publishedAt: Date(timeIntervalSince1970: 0),
-                    sourceID: source.sourceID,
-                    policyRevision: source.policyRevision,
-                    assetName: BuiltInWineVersions.fixedAssetName,
-                    expectedSHA256: BuiltInWineVersions.fixedAssetSHA256,
-                    isDownloaded: FileManager.default.fileExists(atPath: versionsDir.appendingPathComponent(Self.fixedRuntimeTag).path),
-                    isSelected: runtimeRecord?.identity == Self.fixedRuntimeTag
+                    sourceID: descriptor.source.id,
+                    policyRevision: BuiltInWineVersions.officialSource.policyRevision,
+                    assetName: descriptor.assetName,
+                    expectedSHA256: descriptor.assetSHA256,
+                    isDownloaded: Self.isRuntimeInstalled(at: descriptor.sourceRoot(support: support)),
+                    isSelected: selectedTag == descriptor.tag
                 )
-                cachedVersions = [version]
-                cacheTimestamp = Date()
-                await logWriter.record(.init(
-                    level: .warning, module: "WineVersionManager", eventName: "wine.catalog.response",
-                    operationID: operationID, phase: "response", result: "completed",
-                    messageCode: "wine.catalog.pinned_fallback", fields: ["sourceID": source.sourceID, "statusCode": String(statusCode)]
-                ))
-                return [version]
             }
-            if case .httpError(let statusCode, let message) = error, statusCode == 403 {
-                await logWriter.record(.init(
-                    level: .error,
-                    module: "WineVersionManager",
-                    eventName: "wine.catalog.response",
-                    operationID: operationID,
-                    phase: "response",
-                    result: "failed",
-                    errorCategory: "apiForbidden",
-                    messageCode: "wine.catalog.forbidden",
-                    fields: ["sourceID": source.sourceID, "statusCode": "403"]
-                ))
-                throw VersionManagerError.apiForbidden(sourceID: source.sourceID, detail: message)
-            }
-            await logWriter.record(.init(
-                level: .error,
-                module: "WineVersionManager",
-                eventName: "wine.catalog.response",
-                operationID: operationID,
-                phase: "response",
-                result: "failed",
-                errorCategory: "networkUnavailable",
-                messageCode: "wine.catalog.request_failed",
-                fields: ["sourceID": source.sourceID]
-            ))
-            throw VersionManagerError.apiUnavailable(error.localizedDescription)
-        } catch {
-            await logWriter.record(.init(
-                level: .error,
-                module: "WineVersionManager",
-                eventName: "wine.catalog.response",
-                operationID: operationID,
-                phase: "response",
-                result: "failed",
-                errorCategory: "networkUnavailable",
-                messageCode: "wine.catalog.request_failed",
-                fields: ["sourceID": source.sourceID]
-            ))
-            throw VersionManagerError.apiUnavailable(error.localizedDescription)
-        }
-    }
-
-    private nonisolated static func isGitHubRateLimit(_ detail: String) -> Bool {
-        let lower = detail.lowercased()
-        return lower.contains("ratelimitremaining=0") || lower.contains("api rate limit exceeded")
+        cachedVersions = entries
+        cacheTimestamp = Date()
+        await logWriter.record(.init(
+            level: .info, module: "WineVersionManager", eventName: "wine.catalog.response",
+            operationID: UUID(), phase: "response", result: "completed",
+            messageCode: "wine.catalog.refresh_completed",
+            fields: ["sourceID": BuiltInWineVersions.officialSource.sourceID,
+                     "policyRevision": BuiltInWineVersions.officialSource.policyRevision,
+                     "itemCount": "\(entries.count)"]
+        ))
+        return entries
     }
 
     /// 获取可用版本列表（优先缓存，不抛出错误）
@@ -196,6 +82,11 @@ extension WineVersionManager {
     public func clearCatalogCache() {
         cachedVersions = nil
         cacheTimestamp = nil
+    }
+
+    func applyPersistedSelection(_ variant: WineRuntimeVariant) {
+        selectedVersionTag = variant.runtimeTag
+        clearCatalogCache()
     }
 
     // MARK: - 版本选中

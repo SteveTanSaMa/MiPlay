@@ -5,7 +5,13 @@
 //  Created by Steve Tan on 2026/7/7.
 //
 
+import Darwin
 import Foundation
+
+nonisolated struct GameLaunchTarget: Equatable, Sendable {
+    let executablePath: String
+    let region: GameClientRegion
+}
 
 // Source: Architecture Design → Service Contract → PreLaunchValidator
 // Source: UX Design → UX Principle 1 → 启动就绪前置校验
@@ -132,7 +138,7 @@ public actor PreLaunchValidator {
 
     internal func validateForLaunch(game: Game, progress: (@Sendable (Double?) async -> Void)? = nil,
                                    graphicsSettings: GraphicsLaunchSettings? = nil) async
-        -> (result: ValidationResult, lease: GameInstallationLease?) {
+        -> (result: ValidationResult, lease: GameInstallationLease?, replacement: GameLaunchDLLReplacement.Prepared?, target: GameLaunchTarget?) {
         var errors: [ValidationError] = []
         let displayName = game.type.displayName
         let operationID = UUID()
@@ -146,7 +152,6 @@ public actor PreLaunchValidator {
             result: "inProgress",
             messageCode: "launch.preflight_started"
         ))
-        let relativePaths = game.type.executableRelativePaths
         let minimumDiskSpaceRequired = game.type.launchDiskSpaceRequired
 
         // 1. 系统版本校验
@@ -161,16 +166,29 @@ public actor PreLaunchValidator {
         // inside the same security-scoped lease.
         guard let location = game.location, location.bookmarkData != nil else {
             errors.append(.permissionDenied(gameName: displayName, detail: L10n.text("没有有效 security-scoped bookmark")))
-            return (.failed(errors: errors), nil)
+            return (.failed(errors: errors), nil, nil, nil)
         }
 
-        let scopedValidation: (integrity: FileIntegrityVerifier.VerificationResult?, lease: GameInstallationLease)
+        let scopedValidation: (integrity: FileIntegrityVerifier.VerificationResult?, lease: GameInstallationLease,
+                               replacement: GameLaunchDLLReplacement?, location: GameLocation, target: GameLaunchTarget)
         do {
             scopedValidation = try await fileSystemRepository.withSecurityScopedAccess(location) { resolvedURL, resolvedLocation in
+                let support = await fileSystemRepository.appSupportDirectory()
+                let replacementStore = GameDLLReplacementStore(support: support)
+                let usesCompatibilityDLL = LaunchCompatibilityEnvironment.usesCompatibilityDLLReplacement(
+                    for: game.type, enabled: graphicsSettings?.compatibilityDLLReplacementEnabled ?? true
+                )
+                let hasReplacementWork = try replacementStore.hasWork(for: game, root: resolvedURL)
+                let hasPendingGameRestoration = !LaunchCompatibilityEnvironment.pendingGameFileRestorations(
+                    gameType: game.type, gameDirectory: resolvedURL
+                ).isEmpty
                 let stagesGameFiles = LaunchCompatibilityEnvironment.requiresGameFileWriteLease(
                     gameType: game.type, gameDirectory: resolvedURL
                 )
-                guard let lease = try GameInstallationLease.acquireIfAvailable(at: resolvedURL, access: stagesGameFiles ? .install : .play) else {
+                let needsOptiScaler = OptiScalerDeployment.enabled(game.type, graphicsSettings)
+                    || (game.type == .zenlessZoneZero && OptiScalerDeployment.pending(resolvedURL))
+                let needsWriteAccess = needsOptiScaler || hasReplacementWork || hasPendingGameRestoration || stagesGameFiles
+                guard let lease = try GameInstallationLease.acquireIfAvailable(at: resolvedURL, access: needsWriteAccess ? .install : .play) else {
                     throw ValidationError.preparationFailed(L10n.text("正在安装游戏文件（此阶段无法取消）"))
                 }
                 if FileManager.default.fileExists(atPath: resolvedURL.appendingPathComponent(SophonInstaller.transactionDirectoryName).path) {
@@ -181,23 +199,19 @@ public actor PreLaunchValidator {
                         throw ValidationError.preparationFailed(L10n.text("stale bookmark 刷新后缺少持久化边界"))
                     }
                     do {
-                        try await gameRegistry.updateResolvedLocation(id: game.id, location: resolvedLocation)
+                        try await gameRegistry.updateResolvedLocation(id: game.id, location: resolvedLocation, replacing: location)
                     } catch {
                         throw ValidationError.preparationFailed(L10n.text("stale bookmark 写回失败: %@", error.localizedDescription))
                     }
                 }
-                let executableFound = game.type.firstExistingExecutable(at: resolvedURL.path) != nil
-                guard executableFound else {
-                    let firstPath = resolvedURL.appendingPathComponent(relativePaths[0]).path
-                    throw ValidationError.executableNotFound(gameName: displayName, path: firstPath)
-                }
+                let target = try Self.launchTarget(for: game, at: resolvedURL)
                 // Check launch headroom on the bookmarked volume before
                 // reading the package payloads, which can take minutes.
                 let (free, _) = try systemDetector.getDiskSpace(at: resolvedURL.path)
                 guard free >= minimumDiskSpaceRequired else {
                     throw ValidationError.diskSpaceInsufficient(gameName: displayName, needed: minimumDiskSpaceRequired, available: free)
                 }
-                if stagesGameFiles {
+                if needsWriteAccess {
                     guard resolvedLocation.scope == .readWrite else {
                         throw ValidationError.permissionDenied(gameName: displayName, detail: L10n.text("游戏目录没有写入授权"))
                     }
@@ -205,13 +219,21 @@ public actor PreLaunchValidator {
                     _ = try LaunchCompatibilityEnvironment.restoreGameFilesBeforeVerification(
                         gameType: game.type, gameDirectory: resolvedURL
                     )
+                    if let pending = try replacementStore.pendingRestoration(for: game, root: resolvedURL),
+                       try await pending.restoreOfficial(root: resolvedURL) {
+                        await logWriter?.record(.init(
+                            level: .info, module: "PreLaunchValidator", eventName: "launch.compatibility_dll",
+                            operationID: operationID, gameID: game.id, phase: "restore", result: "completed",
+                            messageCode: "launch.compatibility_dll_restored"
+                        ))
+                    }
                 }
                 let integrity: FileIntegrityVerifier.VerificationResult?
                 if let integrityVerifier {
                     integrity = try await integrityVerifier.verify(
                         gameType: game.type,
                         installPath: resolvedURL.path,
-                        expectedVersion: game.version, progress: progress
+                        expectedVersion: game.version, expectedExecutable: target.executablePath, progress: progress
                     )
                     if let integrity {
                         let foundDamage = integrity.status == .failed && (!integrity.missingFiles.isEmpty || !integrity.corruptedFiles.isEmpty)
@@ -223,11 +245,19 @@ public actor PreLaunchValidator {
                 } else {
                     integrity = nil
                 }
-                return (integrity, lease)
+                // Bind the selected DLL to this installation's current official
+                // manifest only after validation succeeds. Missing or damaged
+                // official files still reach the normal repair flow first.
+                let replacement = if usesCompatibilityDLL && hasReplacementWork && integrity?.status == .passed {
+                    try replacementStore.configured(for: game, root: resolvedURL)
+                } else {
+                    nil as GameLaunchDLLReplacement?
+                }
+                return (integrity, lease, replacement, resolvedLocation, target)
             }
         } catch let error as ValidationError {
             errors.append(error)
-            return (.failed(errors: errors), nil)
+            return (.failed(errors: errors), nil, nil, nil)
         } catch let error as GameFileSystemRepository.FileError {
             switch error {
             case .bookmarkMissing, .bookmarkResolutionFailed, .securityScopeDenied:
@@ -235,10 +265,10 @@ public actor PreLaunchValidator {
             default:
                 errors.append(.preparationFailed(error.localizedDescription))
             }
-            return (.failed(errors: errors), nil)
+            return (.failed(errors: errors), nil, nil, nil)
         } catch {
             errors.append(.preparationFailed(error.localizedDescription))
-            return (.failed(errors: errors), nil)
+            return (.failed(errors: errors), nil, nil, nil)
         }
 
         if let integrity = scopedValidation.integrity {
@@ -277,7 +307,7 @@ public actor PreLaunchValidator {
                 errors.append(.unsupportedWineRuntime(
                     gameName: displayName, detail: L10n.text("所选实验版 Wine 不支持当前游戏或 macOS 版本")
                 ))
-            } else if !settings.runtimeVariant.isExperimental, await wineVersionManager.validatedRuntime() == nil {
+            } else if !settings.runtimeVariant.isExperimental, await wineVersionManager.validatedManagedRuntime(for: settings.runtimeVariant) == nil {
                 errors.append(.wineNotReady(gameName: displayName))
             }
         } catch {
@@ -295,7 +325,12 @@ public actor PreLaunchValidator {
                 result: "completed",
                 messageCode: "launch.preflight_passed"
             ))
-            return (.passed(), scopedValidation.lease)
+            // The launch session owns staging and exit cleanup. Retain the
+            // exclusive lease until it restores the verified official DLL.
+            let replacement = scopedValidation.replacement.map {
+                GameLaunchDLLReplacement.Prepared(policy: $0, location: scopedValidation.location)
+            }
+            return (.passed(), scopedValidation.lease, replacement, scopedValidation.target)
         }
         await logWriter?.record(.init(
             level: .error,
@@ -311,6 +346,87 @@ public actor PreLaunchValidator {
             } ? "permissionDenied" : "integrityUnsupported",
             messageCode: "launch.preflight_failed"
         ))
-        return (.failed(errors: errors), nil)
+        return (.failed(errors: errors), nil, nil, nil)
+    }
+
+    nonisolated static func launchTarget(for game: Game, at root: URL) throws -> GameLaunchTarget {
+        let directory = root.resolvingSymlinksInPath()
+        let observed = GameClientRegion.resolve(game.type, at: directory)
+        let mismatch = ValidationError.invalidFileState(gameName: game.type.displayName,
+            detail: L10n.text("该安装目录的区服已变化，请重新定位"))
+        guard game.clientRegion == .unknown || observed == .unknown || game.clientRegion == observed else {
+            throw mismatch
+        }
+        try validateChannelClient(game: game, directory: directory, observed: observed)
+
+        let region = observed == .unknown ? game.clientRegion : observed
+        let expectedName = region == .unknown ? nil : game.type.executableName(for: region)
+        let rootExecutables = game.type.executableNames.filter {
+            regularFile(at: directory.appendingPathComponent($0).path)
+        }
+        guard rootExecutables.count <= 1 else { throw mismatch }
+        let directPath = rootExecutables.first.flatMap { name -> String? in
+            guard expectedName == nil || expectedName == name else { return nil }
+            return directory.appendingPathComponent(name).path
+        }
+        let executable = directPath ?? game.type.firstExistingExecutable(at: directory.path, named: expectedName)
+        guard let executable, regularFile(at: executable) else {
+            if !rootExecutables.isEmpty { throw mismatch }
+            let missing = directory.appendingPathComponent(expectedName ?? game.type.executableRelativePaths[0]).path
+            throw ValidationError.executableNotFound(gameName: game.type.displayName, path: missing)
+        }
+        let resolvedRegion: GameClientRegion
+        if region == .unknown, game.type == .genshinImpact,
+           URL(fileURLWithPath: executable).lastPathComponent.caseInsensitiveCompare(game.type.executableName(for: .global)) == .orderedSame {
+            resolvedRegion = .global
+        } else {
+            resolvedRegion = region
+        }
+        return GameLaunchTarget(executablePath: executable, region: resolvedRegion)
+    }
+
+    private nonisolated static func regularFile(at path: String) -> Bool {
+        var information = stat()
+        return lstat(path, &information) == 0 && information.st_mode & S_IFMT == S_IFREG
+    }
+
+    nonisolated static func validateChannelClient(game: Game, at root: URL) throws {
+        let directory = root.resolvingSymlinksInPath()
+        try validateChannelClient(game: game, directory: directory, observed: GameClientRegion.resolve(game.type, at: directory))
+    }
+
+    private nonisolated static func validateChannelClient(game: Game, directory: URL, observed: GameClientRegion) throws {
+        guard game.clientRegion == .channel || observed == .channel else { return }
+        guard observed == .channel else {
+            throw ValidationError.invalidFileState(gameName: game.type.displayName,
+                                                   detail: L10n.text("该安装目录的区服已变化，请重新定位"))
+        }
+        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        defer { if descriptor >= 0 { close(descriptor) } }
+        guard descriptor >= 0, let sdk = game.type.bilibiliSDKRelativePath,
+              regularNonemptyFile(sdk, in: descriptor),
+              regularNonemptyFile("sdk_pkg_version", in: descriptor) else {
+            throw ValidationError.invalidFileState(gameName: game.type.displayName,
+                                                   detail: L10n.text("B服登录组件缺失，请使用 B 服启动器修复此目录"))
+        }
+    }
+
+    private nonisolated static func regularNonemptyFile(_ path: String, in directory: Int32) -> Bool {
+        let components = path.split(separator: "/").map(String.init)
+        guard let name = components.last else { return false }
+        var parent = dup(directory)
+        guard parent >= 0 else { return false }
+        defer { close(parent) }
+        for component in components.dropLast() {
+            let next = openat(parent, component, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            guard next >= 0 else { return false }
+            close(parent)
+            parent = next
+        }
+        let descriptor = openat(parent, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        var status = stat()
+        return fstat(descriptor, &status) == 0 && (status.st_mode & S_IFMT) == S_IFREG && status.st_size > 0
     }
 }

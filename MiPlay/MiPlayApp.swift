@@ -126,6 +126,7 @@ struct MiPlayApp: App {
 
     let libraryViewModel: LibraryViewModel
     let settingsViewModel: SettingsViewModel
+    private let firstLaunch = FirstLaunchSession()
     let newsProvider: HoYoPlayNewsProvider
     let newsImageCache: NewsBannerImageCache
     private let isUnitTestHost: Bool
@@ -135,9 +136,11 @@ struct MiPlayApp: App {
         self.isUnitTestHost = isUnitTestHost
         // Defense in depth: even if a test explicitly opens another scene, its
         // app-owned repositories must never point at the user's real data.
-        let testRoot = isUnitTestHost
-            ? FileManager.default.temporaryDirectory.appendingPathComponent("MiPlayTestHost-\(UUID().uuidString)", isDirectory: true)
-            : nil
+        let testRoot: URL? = if isUnitTestHost {
+            FileManager.default.temporaryDirectory.appendingPathComponent("MiPlayTestHost-\(UUID().uuidString)", isDirectory: true)
+        } else {
+            nil
+        }
         // 基础设施层初始化
         let fileSystem = GameFileSystemRepository(appSupportDirectory: testRoot)
         let network = NetworkDownloadProvider()
@@ -261,8 +264,9 @@ struct MiPlayApp: App {
             wineVersionManager: wineVersionMgr,
             // 官方游戏图标（侧栏显示 + 游戏 .app 打包）由视图模型在启动准备时补齐
             gameIconProvider: gameIconProvider,
-            predownloadLookup: { game, sourceVersion in
-                try await SophonMetadataClient().fetchPreDownloadVersion(for: game, from: sourceVersion)
+            regionalPredownloadLookup: { game, region, sourceVersion in
+                guard game.contentCapabilities(for: region).sophonPredownload else { return nil }
+                return try await SophonMetadataClient().fetchPreDownloadVersion(for: game, region: region, from: sourceVersion)
             }
         )
         self.settingsViewModel = SettingsViewModel(
@@ -275,9 +279,11 @@ struct MiPlayApp: App {
             backgroundMediaService: backgroundMedia
         )
 
-        // Source: QA Report → F-007 — 初始化 Wine 版本管理器
         if !isUnitTestHost {
-            Task {
+            libraryViewModel.reportStartup(.launcher, .running, "Reading launcher preferences")
+            firstLaunch.restore(from: persistence)
+            libraryViewModel.reportStartup(.launcher, .succeeded, "Launcher preferences loaded")
+            Task { [firstLaunch, settingsViewModel, libraryViewModel] in
                 await log.record(.init(
                     level: .info,
                     module: "App",
@@ -286,11 +292,23 @@ struct MiPlayApp: App {
                     result: "completed",
                     messageCode: "app.dependencies.initialized"
                 ))
-                await wineVersionMgr.initialize()
-                await scheduler.initialize()
-
-                // Wine 与素材的并行启动准备由 LibraryViewModel 统一驱动。
-                // 这里只保留管理器初始化，让设置窗口能尽早读到状态。
+                await settingsViewModel.loadGameEnvironmentSettingsIfNeeded()
+                switch firstLaunch.phase {
+                case .choosingWine:
+                    libraryViewModel.reportStartup(.settings, .running, "Reading the Wine configuration")
+                    await firstLaunch.loadSelection(settings: settingsViewModel)
+                    if firstLaunch.setupError == nil {
+                        libraryViewModel.reportStartup(.settings, .succeeded, "Wine configuration loaded")
+                    } else {
+                        libraryViewModel.reportStartup(.settings, .failed, "Could not read the Wine configuration")
+                    }
+                case .wineSetup:
+                    await firstLaunch.prepareResources(settings: settingsViewModel, library: libraryViewModel)
+                case .completed:
+                    await libraryViewModel.initialize()
+                case nil:
+                    break
+                }
             }
         }
     }
@@ -299,22 +317,24 @@ struct MiPlayApp: App {
         // Source: ADR 020 — 主窗口简化，设置移入独立窗口
         MainWindowScene(
             libraryViewModel: libraryViewModel,
+            settingsViewModel: settingsViewModel,
+            firstLaunch: firstLaunch,
             newsProvider: newsProvider,
             newsImageCache: newsImageCache,
             isUnitTestHost: isUnitTestHost,
             registerWindow: appDelegate.registerMainWindow
         )
         .commands {
-            SettingsCommands(appDelegate: appDelegate)
+            LauncherCommands(appDelegate: appDelegate, firstLaunch: firstLaunch)
         }
 
-        // Source: ADR 020 — 设置独立窗口，⌘, 由 SettingsCommands 切换打开/关闭。
+        // Source: ADR 020 — 设置独立窗口，⌘, 由 LauncherCommands 切换打开/关闭。
         // A utility panel accepts key focus without ever becoming main, so
         // native glass stays active throughout opening/closing Settings.
         UtilityWindow(L10n.text("设置"), id: AppWindowID.settings) {
             SettingsWindowScene(
+                iconURLs: libraryViewModel.gameIconURLs,
                 settingsViewModel: settingsViewModel,
-                gameIconURLs: libraryViewModel.gameIconURLs,
                 registerWindow: appDelegate.registerSettingsWindow
             )
         }
@@ -326,8 +346,9 @@ struct MiPlayApp: App {
     }
 }
 
-private struct SettingsCommands: Commands {
+private struct LauncherCommands: Commands {
     let appDelegate: AppDelegate
+    let firstLaunch: FirstLaunchSession
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
@@ -336,6 +357,7 @@ private struct SettingsCommands: Commands {
                 appDelegate.toggleSettings { openWindow(id: AppWindowID.settings) }
             }
             .keyboardShortcut(",", modifiers: .command)
+            .disabled(firstLaunch.phase != .completed)
         }
     }
 }

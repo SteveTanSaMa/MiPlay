@@ -31,6 +31,35 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         XCTAssertFalse(TaskScheduler.allowsContentTask(.gamePredownload, context: [:], capabilities: onlyInstall))
     }
 
+    func testNewFileZstdPatchRejectsBrokenFramesBeforePublishingOutput() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("empty")
+        let diff = directory.appendingPathComponent("diff")
+        let output = directory.appendingPathComponent("new.bin")
+        try Data().write(to: source)
+        let target = Data(repeating: 0x41, count: 8192)
+        // An HDIFF13 new-file literal stream with a checksummed Zstd frame,
+        // independently decoded with hpatchz against a zero-length old file.
+        let valid = try XCTUnwrap(Data(base64Encoded: "SERJRkYxMyZ6c3RkAMAAAAAAAAMAAADAABYgv38otS/9BFhNAAAQQUEBAPvfAyyx3Wzs"))
+        var corrupt = valid
+        corrupt[corrupt.count - 1] ^= 1
+        var truncated = Data(valid.dropLast())
+        truncated[25] -= 1 // Advertise the shorter frame so the outer HDiff slice still fits.
+
+        let installer = SophonInstaller()
+        for bytes in [corrupt, truncated, valid] {
+            let entry = SophonPatchFile(path: "new.bin", size: UInt64(target.count), md5: SophonMetadataClient.md5(target),
+                objectID: "fixture", objectSize: UInt64(bytes.count), offset: 0, length: UInt64(bytes.count),
+                originalPath: nil, originalSize: 0, originalMD5: nil)
+            try bytes.write(to: diff)
+            let applied = try await installer.stagePatch(source: source, diff: diff, output: output, entry: entry)
+            XCTAssertEqual(applied, bytes == valid)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: output.path), bytes == valid)
+        }
+        XCTAssertEqual(try Data(contentsOf: output), target)
+    }
+
     func testPatchDecoderDistinguishesIOFailuresFromInvalidPatch() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -315,6 +344,195 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         XCTAssertEqual(paused.state, .cancelled)
     }
 
+    func testGlobalInstallPersistsRegionAndRequestsInternationalBranch() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let type = GameType.genshinImpact
+        let game = Game(id: type.rawValue, type: type, location: nil, state: .notInstalled,
+                        version: nil, lastLaunchDate: nil, solutionApplications: [])
+        let bookmark = Data([1])
+        let resolver = BookmarkResolver(resolve: { _ in .init(url: directory, isStale: false) },
+                                        refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let requested = expectation(description: "International launcher branch requested")
+        MockURLProtocol.configure { request in
+            let url = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+            XCTAssertEqual(url?.host, "sg-hyp-api.hoyoverse.com")
+            XCTAssertEqual(url?.queryItems?.first(where: { $0.name == "launcher_id" })?.value, "VYTpXlbWo8")
+            XCTAssertEqual(url?.queryItems?.first(where: { $0.name == "game_ids[]" })?.value, "gopR6Cufr3")
+            requested.fulfill()
+            return .init(data: Data(), statusCode: 503)
+        }
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver, sophonSession: session)
+        let key = ScheduledTask.sophonRegionContextKey
+        let id = try await fixture.scheduler.enqueue(type: .gameInstall, gameId: game.id,
+            context: ["installBookmark": bookmark.base64EncodedString(), key: GameClientRegion.global.rawValue])
+        await fulfillment(of: [requested], timeout: 5)
+        let task = try await waitForTask(id, scheduler: fixture.scheduler)
+        let persisted = try await fixture.persistence.readAppData()
+        XCTAssertEqual(task.state, .failed)
+        XCTAssertEqual(task.context[key], GameClientRegion.global.rawValue)
+        XCTAssertEqual(persisted.taskHistory.first { $0.id == id.id }?.context[key], GameClientRegion.global.rawValue)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("GenshinImpact.exe").path))
+    }
+
+    func testPredownloadStopsWhenAuthorizedDirectoryNoLongerMatchesItsRegion() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let type = GameType.genshinImpact
+        try Data("[General]\ngame_version=1.0.0\nchannel=1\nsub_channel=1\ncps=mihoyo\ngame_biz=hk4e_cn\n".utf8)
+            .write(to: directory.appendingPathComponent("config.ini"))
+        try Data([1]).write(to: directory.appendingPathComponent("YuanShen.exe"))
+        let bookmark = Data([1])
+        let location = GameLocation(gameID: type.rawValue, bookmarkData: bookmark, lastKnownPath: directory.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: type.rawValue, type: type, location: location, clientRegion: .global,
+                        state: .installed, version: "1.0.0", lastLaunchDate: nil, solutionApplications: [])
+        let resolver = BookmarkResolver(resolve: { _ in .init(url: directory, isStale: false) },
+                                        refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        MockURLProtocol.configure { _ in
+            XCTFail("A pre-download must not fetch metadata after a region mismatch")
+            return .init(data: Data(), statusCode: 503)
+        }
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver, sophonSession: session)
+        let id = try await fixture.scheduler.enqueue(type: .gamePredownload, gameId: game.id,
+            context: ["predownloadVersion": "2.0.0", "predownloadLocationBookmark": bookmark.base64EncodedString(),
+                      ScheduledTask.sophonRegionContextKey: GameClientRegion.global.rawValue])
+        let task = try await waitForTask(id, scheduler: fixture.scheduler)
+        let current = await fixture.registry.getGame(by: game.id)
+        XCTAssertEqual(task.state, .failed)
+        XCTAssertNotNil(task.error)
+        XCTAssertEqual(current?.state, .installed)
+        XCTAssertEqual(current?.version, "1.0.0")
+    }
+
+    func testAlternateClientInstallRejectsANestedTargetBeforeMakingRequests() async throws {
+        let activeDirectory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: activeDirectory) }
+        let target = activeDirectory.appendingPathComponent("Bilibili", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let type = GameType.genshinImpact
+        let activeBookmark = Data([1])
+        let targetBookmark = Data([2])
+        let location = GameLocation(gameID: type.rawValue, bookmarkData: activeBookmark, lastKnownPath: activeDirectory.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: type.rawValue, type: type, location: location, clientRegion: .cn,
+                        state: .installed, version: "1.0.0", lastLaunchDate: nil, solutionApplications: [])
+        let resolver = BookmarkResolver(resolve: { bookmark in
+            .init(url: bookmark == activeBookmark ? activeDirectory : target, isStale: false)
+        }, refresh: { _, _ in activeBookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        MockURLProtocol.configure { _ in
+            XCTFail("The alternate target must be rejected before downloading")
+            return .init(data: Data(), statusCode: 503)
+        }
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver, sophonSession: session)
+        let id = try await fixture.scheduler.enqueue(type: .gameInstall, gameId: game.id,
+            context: ["installBookmark": targetBookmark.base64EncodedString(), "installPath": target.path,
+                      ScheduledTask.sophonRegionContextKey: GameClientRegion.channel.rawValue])
+        let task = try await waitForTask(id, scheduler: fixture.scheduler)
+        let current = await fixture.registry.getGame(by: game.id)
+        let expected = TaskScheduler.SchedulerError.invalidRequest(L10n.text("请选择与现有客户端分开的空目录"))
+        XCTAssertEqual(task.state, .failed)
+        XCTAssertEqual(task.error, expected.localizedDescription)
+        XCTAssertEqual(current?.clientRegion, .cn)
+        XCTAssertEqual(current?.location, location)
+        XCTAssertNil(current?.savedClientLocations[.channel])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), [])
+    }
+
+    func testClientConversionRequiresExplicitLegacyConfirmationForTheSameDirectory() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let type = GameType.honkaiStarRail
+        let bookmark = Data([1])
+        let config = directory.appendingPathComponent("config.ini")
+        try Data("[General]\ngame_version=1.0.0\nchannel=1\nsub_channel=1\ncps=mihoyo\n".utf8).write(to: config)
+        try Data([1]).write(to: directory.appendingPathComponent("StarRail.exe"))
+        let location = GameLocation(gameID: type.rawValue, bookmarkData: bookmark, lastKnownPath: directory.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: type.rawValue, type: type, location: location, clientRegion: .unknown,
+                        state: .installed, version: "1.0.0", lastLaunchDate: nil, solutionApplications: [])
+        let resolver = BookmarkResolver(resolve: { _ in .init(url: directory, isStale: false) },
+                                        refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver)
+        let registeredGame = await fixture.registry.getGame(by: game.id)
+        let selected = try XCTUnwrap(registeredGame)
+        XCTAssertEqual(selected.clientRegion, .unknown)
+        XCTAssertTrue(GameClientRegion.inspect(type, at: directory).allowsMainlandConfirmation)
+
+        do {
+            _ = try await fixture.scheduler.enqueueClientConversion(game: selected, to: .channel)
+            XCTFail("The client cannot be assumed to be mainland")
+        } catch TaskScheduler.SchedulerError.invalidRequest {}
+        do {
+            _ = try await fixture.scheduler.enqueueReceipt(type: .gameUpdate, gameId: game.id, context: [
+                ScheduledTask.clientConversionSourceKey: GameClientRegion.cn.rawValue,
+                ScheduledTask.clientConversionTargetKey: GameClientRegion.channel.rawValue,
+                "updateLocationBookmark": bookmark.base64EncodedString(),
+                "confirmedMainland": "true", "confirmedLocationBookmark": Data([2]).base64EncodedString()
+            ])
+            XCTFail("Confirmation must use the exact same bookmark as the transfer")
+        } catch TaskScheduler.SchedulerError.invalidRequest {}
+
+        try Data("[General]\ngame_version=1.0.0\nchannel=1\nsub_channel=1\ncps=hoyoverse_PC\ngame_biz=hkrpg_global\n".utf8)
+            .write(to: config)
+        do {
+            _ = try await fixture.scheduler.enqueueClientConversion(game: selected, to: .channel, confirmedMainland: true)
+            XCTFail("The confirmation cannot override known international identity")
+        } catch TaskScheduler.SchedulerError.invalidRequest {}
+        let tasks = await fixture.scheduler.allTaskSnapshots()
+        XCTAssertFalse(tasks.contains(where: \.isClientConversion))
+    }
+
+    func testResumedClientConversionCompletesOfflineAfterStateAndReceiptWereCommitted() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let type = GameType.genshinImpact
+        let bookmark = Data([1])
+        let version = "1.0.0"
+        try Data("[General]\ngame_version=\(version)\nchannel=1\nsub_channel=1\ncps=hoyoverse\ngame_biz=hk4e_global\n".utf8)
+            .write(to: directory.appendingPathComponent("config.ini"))
+        try Data([1]).write(to: directory.appendingPathComponent("GenshinImpact.exe"))
+        let location = GameLocation(gameID: type.rawValue, bookmarkData: bookmark, lastKnownPath: directory.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: type.rawValue, type: type, location: location, clientRegion: .global,
+                        state: .installed, version: version, lastLaunchDate: nil, solutionApplications: [])
+        let resolver = BookmarkResolver(resolve: { _ in .init(url: directory, isStale: false) },
+                                        refresh: { _, _ in bookmark }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        MockURLProtocol.configure { _ in
+            XCTFail("A completed conversion must finish without another download")
+            return .init(data: Data(), statusCode: 503)
+        }
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver, sophonSession: session)
+        let id = try await fixture.scheduler.enqueue(type: .gameUpdate, gameId: game.id, context: [
+            ScheduledTask.clientConversionSourceKey: GameClientRegion.cn.rawValue,
+            ScheduledTask.clientConversionTargetKey: GameClientRegion.global.rawValue,
+            "updateLocationBookmark": bookmark.base64EncodedString()
+        ])
+        let task = try await waitForTask(id, scheduler: fixture.scheduler)
+        let current = await fixture.registry.getGame(by: game.id)
+        XCTAssertEqual(task.state, .completed, task.error ?? "")
+        XCTAssertEqual(task.outcome, "clientConverted")
+        XCTAssertEqual(current?.clientRegion, .global)
+        XCTAssertEqual(current?.state, .installed)
+        XCTAssertEqual(current?.location, location)
+    }
+
     func testInstallationLeaseUsesThePhysicalDirectoryAcrossGameIDsAndPaths() throws {
         let base = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: base) }
@@ -415,6 +633,45 @@ private final class PatchCancellationCounter: @unchecked Sendable {
         XCTAssertTrue(result.sameGameWaited)
         XCTAssertTrue(result.maintenanceWaited)
         XCTAssertTrue(result.laterGameWaited)
+    }
+
+    func testPredownloadProjectsGroupChangesWithMatchingByteCounts() async throws {
+        let fixture = try await makeScheduler()
+        await fixture.scheduler.initialize()
+        let model = LibraryViewModel(gameRegistry: fixture.registry, launchOrchestrator: fixture.launchOrchestrator,
+                                     persistenceStore: fixture.persistence, taskScheduler: fixture.scheduler,
+                                     logWriter: fixture.logger)
+        let gameID = GameType.zenlessZoneZero.rawValue
+        var task = ScheduledTask(type: .gamePredownload, gameId: gameID)
+        task.state = .running
+        await fixture.scheduler.prepareProgressProbe(task, id: task.id)
+        var events = await fixture.scheduler.makeEventStream().makeAsyncIterator()
+        let group1 = L10n.text("正在预下载差分资源（阶段进度，%@/%@ 组）", "1", "2")
+        let group2 = L10n.text("正在预下载差分资源（阶段进度，%@/%@ 组）", "2", "2")
+        let boundary = TaskDownloadProgress(bytesReceived: 400, totalBytes: 1000, speed: 0)
+        let downloading = TaskDownloadProgress(bytesReceived: 600, totalBytes: 1000, speed: 0, isTransferring: true)
+        let steps: [(phase: String, bytes: TaskDownloadProgress?)] = [
+            ("正在获取预下载清单", nil), (group1, boundary), (group2, boundary), (group2, downloading)
+        ]
+        // Let the producer advance several revisions before the library sees the first group.
+        for step in steps {
+            try await fixture.scheduler.phase(task.id, step.phase,
+                                              progress: step.bytes.map { Double($0.bytesReceived) / Double($0.totalBytes) },
+                                              downloadProgress: step.bytes)
+        }
+        try await fixture.scheduler.cancel(taskId: task.id)
+        for expected in steps + [("正在暂停…", nil)] {
+            let next = await events.next()
+            let snapshot = try XCTUnwrap(next?.snapshot)
+            await model.projectGameDownload(snapshot)
+            let projectedTask = try XCTUnwrap(model.gameDownloadTasks[gameID])
+            let progress = try XCTUnwrap(model.gameDownloadProgress[gameID])
+            XCTAssertEqual(projectedTask.phaseDescription, expected.phase)
+            XCTAssertEqual(progress.phase, L10n.text(expected.phase))
+            XCTAssertEqual(progress.download, expected.bytes)
+            XCTAssertEqual(GameDownloadMeterPresentation(task: projectedTask, tick: progress).fraction,
+                           expected.bytes.map { Double($0.bytesReceived) / Double($0.totalBytes) })
+        }
     }
 
     func testPredownloadProgressThrottlesPersistenceButEmitsEveryTick() async throws {
@@ -1955,6 +2212,23 @@ private extension TaskScheduler {
         let logger = LogWriter(fileSystemRepository: fileSystem)
         let process = ProcessManager()
         let pair = try makeFixedWineRuntimePair(appSupport: support)
+        // WineForge has no LSFG trigger, so let a test fail bootstrap/registry
+        // deterministically after the isolated lease is acquired. Wrap the
+        // fixture Wine script so game execution still works.
+        let binDirectory = URL(fileURLWithPath: pair.runtime.rootPath).appendingPathComponent("bin")
+        let winePath = binDirectory.appendingPathComponent("wine")
+        let realWinePath = binDirectory.appendingPathComponent("wine.real")
+        try FileManager.default.moveItem(at: winePath, to: realWinePath)
+        try Data("""
+        #!/bin/sh
+        if [ -f "$WINEPREFIX/fail-preparation" ]; then
+          case "$1" in
+            reg|wineboot) exit 9 ;;
+          esac
+        fi
+        exec "$(dirname "$0")/wine.real" "$@"
+        """.utf8).write(to: winePath)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: winePath.path)
         let serverLog = support.appendingPathComponent("server-calls.log")
         let server = URL(fileURLWithPath: pair.runtime.rootPath).appendingPathComponent("bin/wineserver")
         let script = """
@@ -2104,13 +2378,10 @@ private extension TaskScheduler {
                 rootURL: fixture.support.appendingPathComponent("WineVersions/\(WineVersionManager.fixedRuntimeTag)"))
             let seeded = try await fixture.provider.acquireGameEnvironment(gameID: first.id, runtime: source)
             try Data().write(to: seeded.prefix.url.appendingPathComponent("fail-cleanup"))
-            try Data().write(to: seeded.prefix.url.appendingPathComponent("allow-preparation-drain"))
+            // WineForge does not support LSFG, so trigger the preparation
+            // failure directly: wineboot/reg fail while the isolated lease is held.
+            try Data().write(to: seeded.prefix.url.appendingPathComponent("fail-preparation"))
             try await fixture.provider.releaseGamePrefixLease(seeded.lease)
-            var data = try await fixture.store.readAppData()
-            // Invalid requested settings fail before any GPU probe or game
-            // process, after the isolated Wine lease has been acquired.
-            data.perGameSettings[first.id] = PerGameSettings(gameID: first.id, lsfg: LSFGSettings(enabled: true, multiplier: 99))
-            try await fixture.store.writeAppData(data)
             let failed = await fixture.orchestrator.launch(game: first)
             guard case .failure(.recoveryRequired) = failed else {
                 XCTFail("Preparation cleanup must expose recovery: \(failed)"); await fixture.cleanup(); return

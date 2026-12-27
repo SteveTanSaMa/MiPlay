@@ -37,6 +37,7 @@ struct LauncherActionLabel: View {
 struct LauncherGlassControlSurface: ViewModifier {
     var size = LauncherControlMetrics.actionSize
     let isHovered: Bool
+    var busy = false
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -51,7 +52,7 @@ struct LauncherGlassControlSurface: ViewModifier {
             .frame(width: size.width * scale, height: size.height * scale, alignment: .center)
             // This control owns its hover animation; don't apply a second
             // system interaction transform to the same glass surface.
-            .modifier(DarkGlassSurface(interactive: false, samplingSize: size))
+            .modifier(DarkGlassSurface(interactive: false, adaptsToBackground: !busy, samplingSize: size))
             .frame(width: size.width, height: size.height, alignment: .center)
             .contentShape(RoundedRectangle(cornerRadius: 16))
             .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: scale)
@@ -61,16 +62,18 @@ struct LauncherGlassControlSurface: ViewModifier {
 /// The primary action keeps a full hit region and a centered hover surface.
 struct LauncherGlassButtonStyle: ButtonStyle {
     let size: CGSize
+    let busy: Bool
     @State private var isHovered = false
     @Environment(\.isEnabled) private var isEnabled
 
-    init(size: CGSize = LauncherControlMetrics.actionSize) {
+    init(size: CGSize = LauncherControlMetrics.actionSize, busy: Bool = false) {
+        self.busy = busy
         self.size = size
     }
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .modifier(LauncherGlassControlSurface(size: size, isHovered: isHovered))
+            .modifier(LauncherGlassControlSurface(size: size, isHovered: isHovered, busy: busy))
             .onHover { isHovered = $0 && isEnabled }
             .onChange(of: isEnabled) { _, enabled in
                 if !enabled { isHovered = false }

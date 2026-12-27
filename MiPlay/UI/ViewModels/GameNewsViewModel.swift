@@ -30,7 +30,9 @@ final class GameNewsViewModel {
             news = cached
             state = cached.isEmpty ? .empty : .cached
             let age = Date().timeIntervalSince(cached.fetchedAt)
-            if !forceRefresh && age >= 0 && age < Self.cacheTTL { return }
+            let usesCommunityFallback = game == .petitPlanet
+                && cached.banners.isEmpty && cached.posts.contains { $0.publishedAt != nil }
+            if !forceRefresh && !usesCommunityFallback && age >= 0 && age < Self.cacheTTL { return }
         }
         do {
             let updated = try await provider.fetchNews(for: game)

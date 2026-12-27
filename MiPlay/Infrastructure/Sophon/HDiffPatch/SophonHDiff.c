@@ -2,14 +2,92 @@
  * 06961361340085ddb2a551775dc402172b8ca67c; see LICENSE.txt. */
 #define _IS_USED_MULTITHREAD 0
 #include "patch_implementation.h"
+#include "../Zstd/ZstdStream.h"
 #include <errno.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 typedef int (*MPCancelled)(void *context);
 typedef struct { int fd; uint64_t base; MPCancelled cancelled; void *context; int *io_error; } MPInput;
 typedef struct { int fd; uint64_t next; MPCancelled cancelled; void *context; int *io_error; } MPOutput;
+
+/* Each HDIFF13 section has its own compressed slice and decoded byte count.
+ * The decoder reads through HDiff's bounded stream, including cancellation. */
+typedef struct {
+    const hpatch_TStreamInput *source;
+    hpatch_StreamPos_t next, end, remaining_output;
+    ZSTD_DCtx *decoder;
+    ZSTD_inBuffer input;
+    size_t frame_remaining;
+    unsigned char buffer[32 * 1024];
+} MPZstdSection;
+
+static hpatch_BOOL mp_zstd_type(const char *name) { return strcmp(name, "zstd") == 0; }
+
+static hpatch_decompressHandle mp_zstd_open(hpatch_TDecompress *plugin, hpatch_StreamPos_t size,
+                                            const hpatch_TStreamInput *source,
+                                            hpatch_StreamPos_t begin, hpatch_StreamPos_t end) {
+    (void)plugin;
+    if (begin >= end || end > source->streamSize) return NULL;
+    MPZstdSection *section = calloc(1, sizeof(*section));
+    if (!section) return NULL;
+    section->decoder = ZSTD_createDStream();
+    if (!section->decoder) { free(section); return NULL; }
+    section->source = source;
+    section->next = begin;
+    section->end = end;
+    section->remaining_output = size;
+    section->input.src = section->buffer;
+    section->frame_remaining = 1;
+    return section;
+}
+
+static hpatch_BOOL mp_zstd_step(MPZstdSection *section, ZSTD_outBuffer *output) {
+    if (section->input.pos == section->input.size && section->next < section->end) {
+        size_t count = sizeof(section->buffer);
+        if (section->end - section->next < count) count = (size_t)(section->end - section->next);
+        if (!section->source->read(section->source, section->next, section->buffer, section->buffer + count))
+            return hpatch_FALSE;
+        section->next += count;
+        section->input.pos = 0;
+        section->input.size = count;
+    }
+    size_t before_in = section->input.pos, before_out = output->pos;
+    section->frame_remaining = ZSTD_decompressStream(section->decoder, output, &section->input);
+    return !ZSTD_isError(section->frame_remaining)
+        && (section->input.pos != before_in || output->pos != before_out);
+}
+
+static hpatch_BOOL mp_zstd_part(hpatch_decompressHandle handle, unsigned char *begin, unsigned char *end) {
+    MPZstdSection *section = handle;
+    ZSTD_outBuffer output = { begin, (size_t)(end - begin), 0 };
+    if (output.size > section->remaining_output) return hpatch_FALSE;
+    while (output.pos < output.size) {
+        if (!mp_zstd_step(section, &output)) return hpatch_FALSE;
+    }
+    section->remaining_output -= output.size;
+    return hpatch_TRUE;
+}
+
+static hpatch_BOOL mp_zstd_close(hpatch_TDecompress *plugin, hpatch_decompressHandle handle) {
+    (void)plugin;
+    MPZstdSection *section = handle;
+    hpatch_BOOL valid = section->remaining_output == 0;
+    /* A frame checksum can follow the last requested output byte. Finish the
+     * bounded input and reject truncation, surplus output or invalid trailers. */
+    unsigned char extra;
+    ZSTD_outBuffer trailer = { &extra, 1, 0 };
+    while (valid && (section->frame_remaining != 0 || section->next != section->end
+                     || section->input.pos != section->input.size)) {
+        valid = mp_zstd_step(section, &trailer) && trailer.pos == 0;
+    }
+    ZSTD_freeDStream(section->decoder);
+    free(section);
+    return valid;
+}
 
 /* Preserve the first operating-system failure independently of the decoder's
  * generic false result. A short read/write inside an advertised stream means
@@ -89,8 +167,13 @@ int miplay_hdiff_apply(int old_fd, int diff_fd, int out_fd, uint64_t diff_offset
     hpatch_TStreamOutput new_stream = {&new_output, new_size, 0, mp_write};
     hpatch_compressedDiffInfo info;
     if (!getCompressedDiffInfo(&info, &diff_stream) || info.oldDataSize != old_size ||
-        info.newDataSize != new_size || info.compressedCount != 0 || info.compressType[0] != '\0')
+        info.newDataSize != new_size)
         return io_error ? -io_error : 0;
-    hpatch_BOOL applied = patch_decompress(&new_stream, &old_stream, &diff_stream, 0);
+    hpatch_TDecompress zstd = { .is_can_open = mp_zstd_type, .open = mp_zstd_open,
+                                .close = mp_zstd_close, .decompress_part = mp_zstd_part };
+    hpatch_TDecompress *decoder = NULL;
+    if (mp_zstd_type(info.compressType)) decoder = &zstd;
+    else if (info.compressType[0] != '\0' || info.compressedCount != 0) return 0;
+    hpatch_BOOL applied = patch_decompress(&new_stream, &old_stream, &diff_stream, decoder);
     return io_error ? -io_error : (applied && new_output.next == new_size);
 }

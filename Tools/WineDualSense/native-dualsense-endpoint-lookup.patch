@@ -1,0 +1,207 @@
+--- a/dlls/mmdevapi/devenum.c
++++ b/dlls/mmdevapi/devenum.c
+@@ -245,6 +245,11 @@
+     MIPLAY_DUALSENSE_PHYSICAL_PATH_RETURNED = 1 << 8,
+     MIPLAY_DUALSENSE_PHYSICAL_PATH_MISSING = 1 << 9,
+     MIPLAY_DUALSENSE_REFRESHED = 1 << 10,
++    MIPLAY_DUALSENSE_ID_LOOKUP = 1 << 11,
++    MIPLAY_DUALSENSE_FRIENDLY_MATCH = 1 << 12,
++    MIPLAY_DUALSENSE_FRIENDLY_OTHER = 1 << 13,
++    MIPLAY_DUALSENSE_STATE_ACTIVE = 1 << 14,
++    MIPLAY_DUALSENSE_STATE_INACTIVE = 1 << 15,
+ };
+ 
+ static void miplay_log_dualsense_endpoint( const MMDevice *device, LONG stage, const char *phase,
+@@ -253,11 +258,19 @@
+     WCHAR module[MAX_PATH], *basename = module;
+     DWORD length, saved;
+     struct device *entry;
+-
+-    if (device->flow != eRender || !(entry = find_device_in_cache( &device->devguid )) ||
+-        !entry->miplay_dualsense || (InterlockedOr( &entry->miplay_diagnostics, stage ) & stage)) return;
++    BOOL should_log;
+ 
+     saved = GetLastError();
++    EnterCriticalSection(&device_list_lock);
++    entry = device->flow == eRender ? find_device_in_cache(&device->devguid) : NULL;
++    should_log = entry && entry->miplay_dualsense &&
++                 (!stage || !(InterlockedOr(&entry->miplay_diagnostics, stage) & stage));
++    LeaveCriticalSection(&device_list_lock);
++    if (!should_log)
++    {
++        SetLastError(saved);
++        return;
++    }
+     length = GetModuleFileNameW( NULL, module, ARRAY_SIZE(module) );
+     if (!length || length >= ARRAY_SIZE(module)) basename = NULL;
+     else
+@@ -580,6 +593,8 @@
+         RegSetValueExW(key, L"DeviceState", 0, REG_DWORD, (const BYTE *)&state, sizeof(state));
+         RegCloseKey(key);
+     }
++    miplay_log_dualsense_endpoint(device, 0, "endpoint_state",
++            state == DEVICE_STATE_ACTIVE ? "active" : "not_present", S_OK);
+     miplay_queue_endpoint_change(device, FALSE);
+ }
+ 
+@@ -817,6 +832,17 @@
+     return S_OK;
+ }
+ 
++/* The CoreAudio bridge supplies the quad full-range mask only while a synthetic
++ * endpoint is connected. Real USB DualSense audio stays on the normal path. */
++static BOOL miplay_dualsense_present(const GUID *id)
++{
++    PROPVARIANT speakers = {VT_EMPTY};
++    BOOL present = SUCCEEDED(get_driver_prop_value(id, &PKEY_AudioEndpoint_FullRangeSpeakers, &speakers)) &&
++                   speakers.vt == VT_UI4 && speakers.ulVal == KSAUDIO_SPEAKER_QUAD;
++    PropVariantClear(&speakers);
++    return present;
++}
++
+ static HRESULT load_driver_endpoints(EDataFlow flow, BOOL refresh_dualsense)
+ {
+     struct get_endpoint_ids_params params;
+@@ -851,15 +877,7 @@
+         get_device_guid(flow, dev_name, &guid);
+         if (IsEqualGUID(&guid, &GUID_NULL)) continue;
+ 
+-        if (candidate)
+-        {
+-            /* The CoreAudio bridge supplies this property only for synthetic
+-             * endpoints. Real USB DualSense audio stays on the normal path. */
+-            PROPVARIANT speakers = {VT_EMPTY};
+-            synthetic = SUCCEEDED(get_driver_prop_value(&guid, &PKEY_AudioEndpoint_FullRangeSpeakers, &speakers)) &&
+-                        speakers.vt == VT_UI4 && speakers.ulVal == KSAUDIO_SPEAKER_QUAD;
+-            PropVariantClear(&speakers);
+-        }
++        if (candidate) synthetic = miplay_dualsense_present(&guid);
+ 
+         if (refresh_dualsense)
+         {
+@@ -1086,13 +1104,26 @@
+ static HRESULT WINAPI MMDevice_GetState(IMMDevice *iface, DWORD *state)
+ {
+     MMDevice *This = impl_from_IMMDevice(iface);
++    struct device *cached;
++
+     TRACE("(%p)->(%p)\n", iface, state);
+ 
+     if (!state)
+         return E_POINTER;
+     EnterCriticalSection(&device_list_lock);
++    /* A client can keep this IMMDevice without ever subscribing or enumerating
++     * again. Check just its UID and refresh metadata/events on a transition. */
++    if (This->miplay_synthetic || (This->state == DEVICE_STATE_NOTPRESENT &&
++        (cached = find_device_in_cache(&This->devguid)) && cached->miplay_dualsense))
++    {
++        if (miplay_dualsense_present(&This->devguid) != (This->state == DEVICE_STATE_ACTIVE))
++            load_driver_endpoints(eRender, TRUE);
++    }
+     *state = This->state;
+     LeaveCriticalSection(&device_list_lock);
++    miplay_log_dualsense_endpoint(This, *state == DEVICE_STATE_ACTIVE ?
++            MIPLAY_DUALSENSE_STATE_ACTIVE : MIPLAY_DUALSENSE_STATE_INACTIVE,
++            "get_state", *state == DEVICE_STATE_ACTIVE ? "active" : "inactive", S_OK);
+     return S_OK;
+ }
+ 
+@@ -1443,40 +1474,57 @@
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI MMDevEnum_GetDevice(IMMDeviceEnumerator *iface, const WCHAR *name, IMMDevice **device)
+-{
+-    MMDevEnumImpl *This = impl_from_IMMDeviceEnumerator(iface);
++/* The caller holds device_list_lock. */
++static MMDevice *find_device_by_id(const WCHAR *name)
++{
+     MMDevice *impl;
+-    IMMDevice *dev = NULL;
+-
+-    TRACE("(%p)->(%s,%p)\n", This, debugstr_w(name), device);
+-
+-    if(!name || !device)
+-        return E_POINTER;
+-
+-    EnterCriticalSection(&device_list_lock);
++
+     LIST_FOR_EACH_ENTRY(impl, &device_list, MMDevice, entry)
+     {
+-        HRESULT hr;
+-        WCHAR *str;
+-        dev = &impl->IMMDevice_iface;
+-        hr = IMMDevice_GetId(dev, &str);
++        WCHAR *id;
++        HRESULT hr = IMMDevice_GetId(&impl->IMMDevice_iface, &id);
++        BOOL match;
++
+         if (FAILED(hr))
+         {
+             WARN("GetId failed: %08lx\n", hr);
+             continue;
+         }
+-
+-        if (str && !lstrcmpW(str, name))
+-        {
+-            CoTaskMemFree(str);
+-            IMMDevice_AddRef(dev);
+-            *device = dev;
+-            LeaveCriticalSection(&device_list_lock);
+-            miplay_log_dualsense_endpoint( impl, MIPLAY_DUALSENSE_RETURNED, "retrieve", "id_lookup", S_OK );
+-            return S_OK;
+-        }
+-        CoTaskMemFree(str);
++        match = id && !lstrcmpW(id, name);
++        CoTaskMemFree(id);
++        if (match) return impl;
++    }
++    return NULL;
++}
++
++static HRESULT WINAPI MMDevEnum_GetDevice(IMMDeviceEnumerator *iface, const WCHAR *name, IMMDevice **device)
++{
++    static const WCHAR render_prefix[] = L"{0.0.0.00000000}.";
++    MMDevEnumImpl *This = impl_from_IMMDeviceEnumerator(iface);
++    MMDevice *impl;
++
++    TRACE("(%p)->(%s,%p)\n", This, debugstr_w(name), device);
++
++    if (!name || !device) return E_POINTER;
++
++    EnterCriticalSection(&device_list_lock);
++    impl = find_device_by_id(name);
++    /* An audio engine can reopen a stored ID without enumerating or subscribing.
++     * Refresh synthetic render endpoints before using a cached inactive result. */
++    if ((!impl || impl->state == DEVICE_STATE_NOTPRESENT || impl->miplay_synthetic) &&
++        !wcsncmp(name, render_prefix, ARRAY_SIZE(render_prefix) - 1) && miplay_hotplug_enabled())
++    {
++        load_driver_endpoints(eRender, TRUE);
++        if (!impl) impl = find_device_by_id(name);
++    }
++
++    if (impl)
++    {
++        *device = &impl->IMMDevice_iface;
++        IMMDevice_AddRef(*device);
++        LeaveCriticalSection(&device_list_lock);
++        miplay_log_dualsense_endpoint(impl, MIPLAY_DUALSENSE_ID_LOOKUP, "retrieve", "id_lookup", S_OK);
++        return S_OK;
+     }
+     LeaveCriticalSection(&device_list_lock);
+     TRACE("Could not find device %s\n", debugstr_w(name));
+@@ -1998,6 +2046,14 @@
+         miplay_log_dualsense_endpoint( This->parent, returned ? MIPLAY_DUALSENSE_CONTAINER_RETURNED : MIPLAY_DUALSENSE_CONTAINER_MISSING,
+                                      "container_query", returned ? "guid_returned" : "guid_unavailable", hres );
+     }
++    else if (IsEqualPropertyKey(*key, DEVPKEY_Device_FriendlyName))
++    {
++        returned = SUCCEEDED(hres) && pv->vt == VT_LPWSTR && pv->pwszVal &&
++                   wcsstr(pv->pwszVal, L"Wireless Controller");
++        miplay_log_dualsense_endpoint(This->parent, returned ?
++                MIPLAY_DUALSENSE_FRIENDLY_MATCH : MIPLAY_DUALSENSE_FRIENDLY_OTHER,
++                "friendly_name", returned ? "wireless_controller" : "missing_or_other", hres);
++    }
+     else if (IsEqualPropertyKey(*key, PKEY_AudioEndpoint_PhysicalSpeakers))
+     {
+         returned = SUCCEEDED(hres) && pv->vt == VT_UI4 && pv->ulVal == KSAUDIO_SPEAKER_QUAD;

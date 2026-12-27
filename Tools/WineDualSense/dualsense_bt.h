@@ -22,9 +22,10 @@
  * version 2.1 of the License, or (at your option) any later version.
  */
 
-#define MGF_MAX_PADS     4
+#define MGF_MAX_PADS     5 /* four controllers plus a persistent standby endpoint */
 #define MGF_DEVICE_BASE  0x4d470100u
 #define MGF_STREAM_BASE  0x4d470200u
+#define MGF_PLACEHOLDER_LOCATION 0xffffffffu
 #define MGF_TAPS         257
 #define MGF_PAD_RATE     3000
 
@@ -34,7 +35,7 @@ struct mgf_pad
     char uid[160], name[64], model[80], socket[104];
     UInt32 period;
     Float32 volume[9];  /* element 0 is the master */
-    BOOL live;
+    BOOL live, connected, reserved;
 };
 
 struct mgf_unit
@@ -61,6 +62,25 @@ static pthread_mutex_t mgf_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mgf_pad mgf_pads[MGF_MAX_PADS];
 static struct mgf_unit *mgf_units;
 static atomic_uint mgf_stream_sequence;
+
+static void mgf_set_placeholder(struct mgf_pad *pad)
+{
+    if (!pad->location)
+    {
+        pad->period = 480;
+        for (unsigned int i = 0; i < 9; i++) pad->volume[i] = 1.0f;
+    }
+    pad->location = MGF_PLACEHOLDER_LOCATION;
+    pad->pid = 0x0ce6;
+    snprintf(pad->uid, sizeof(pad->uid),
+             "AppleUSBAudioEngine:Sony Interactive Entertainment:DualSense Wireless Controller:%x:1",
+             MGF_PLACEHOLDER_LOCATION);
+    snprintf(pad->name, sizeof(pad->name), "DualSense Wireless Controller");
+    snprintf(pad->model, sizeof(pad->model), "DualSense Wireless Controller:054C:%04X", pad->pid);
+    pad->socket[0] = '\0';
+    pad->live = TRUE;
+    pad->connected = FALSE;
+}
 
 static const char *mgf_dir(void)
 {
@@ -95,6 +115,20 @@ static BOOL mgf_socket_live(const char *path)
     return live;
 }
 
+/* Genshin closes its motion stream permanently when the standby UID
+ * disappears. Keep that endpoint and let mgf_refresh_socket_address route
+ * it to a physical pad. The pad still needs its own UID for HID pairing. */
+static BOOL mgf_keep_standby(void)
+{
+    const char *path = getenv("MIPLAY_GUI_GAME_EXECUTABLE");
+    const char *name;
+    if (!path) return FALSE;
+    name = strrchr(path, '\\');
+    name = name ? name + 1 : path;
+    if ((path = strrchr(name, '/'))) name = path + 1;
+    return !strcasecmp(name, "YuanShen.exe") || !strcasecmp(name, "GenshinImpact.exe");
+}
+
 /* Looks at the sockets again. A pad keeps its slot, and so its object ID, for
  * as long as this process lives. */
 static void mgf_scan(void)
@@ -106,7 +140,11 @@ static void mgf_scan(void)
     DIR *d;
 
     pthread_mutex_lock(&mgf_lock);
-    for (i = 0; i < MGF_MAX_PADS; i++) mgf_pads[i].live = FALSE;
+    for (i = 0; i < MGF_MAX_PADS; i++)
+    {
+        mgf_pads[i].live = FALSE;
+        mgf_pads[i].connected = FALSE;
+    }
     if (dir && (d = opendir(dir)))
     {
         while ((entry = readdir(d)))
@@ -124,16 +162,22 @@ static void mgf_scan(void)
             if (!mgf_socket_live(path)) continue;
             for (i = 0; i < MGF_MAX_PADS && !pad; i++)
                 if (mgf_pads[i].location == location && mgf_pads[i].pid == pid) pad = &mgf_pads[i];
+            if (!pad && mgf_pads[0].reserved && !mgf_pads[0].connected &&
+                !(mgf_pads[0].location == MGF_PLACEHOLDER_LOCATION && mgf_keep_standby()))
+                pad = &mgf_pads[0];
             for (i = 0; i < MGF_MAX_PADS && !pad; i++)
                 if (!mgf_pads[i].location) pad = &mgf_pads[i];
             if (!pad) continue;
             product = pid == 0x0df2 ? "DualSense Edge Wireless Controller" : "DualSense Wireless Controller";
             if (!pad->location)
             {
-                pad->location = location;
-                pad->pid = pid;
                 pad->period = 480;
                 for (i = 0; i < 9; i++) pad->volume[i] = 1.0f;
+            }
+            if (!pad->location || (pad->reserved && pad == &mgf_pads[0] && !pad->connected))
+            {
+                pad->location = location;
+                pad->pid = pid;
             }
             snprintf(pad->uid, sizeof(pad->uid), "AppleUSBAudioEngine:Sony Interactive Entertainment:%s:%x:1",
                      product, location);
@@ -141,8 +185,14 @@ static void mgf_scan(void)
             snprintf(pad->model, sizeof(pad->model), "%s:054C:%04X", product, pid);
             snprintf(pad->socket, sizeof(pad->socket), "%s", path);
             pad->live = TRUE;
+            pad->connected = TRUE;
         }
         closedir(d);
+    }
+    if (dir)
+    {
+        mgf_pads[0].reserved = TRUE;
+        if (!mgf_pads[0].connected) mgf_set_placeholder(&mgf_pads[0]);
     }
     pthread_mutex_unlock(&mgf_lock);
 }
@@ -156,15 +206,6 @@ static struct mgf_pad *mgf_pad_of(AudioObjectID id)
 static BOOL mgf_is_stream(AudioObjectID id)
 {
     return id >= MGF_STREAM_BASE && id < MGF_STREAM_BASE + MGF_MAX_PADS;
-}
-
-static unsigned int mgf_live_count(void)
-{
-    unsigned int i, n = 0;
-    pthread_mutex_lock(&mgf_lock);
-    for (i = 0; i < MGF_MAX_PADS; i++) if (mgf_pads[i].live) n++;
-    pthread_mutex_unlock(&mgf_lock);
-    return n;
 }
 
 static OSStatus mgf_device_property(struct mgf_pad *pad, const AudioObjectPropertyAddress *addr,
@@ -240,11 +281,13 @@ static OSStatus mgf_AudioObjectGetPropertyDataSize(AudioObjectID id, const Audio
     struct mgf_pad *pad;
     OSStatus sc;
 
-    if (id == kAudioObjectSystemObject && addr->mSelector == kAudioHardwarePropertyDevices)
+    if (id == kAudioObjectSystemObject && addr->mSelector == kAudioHardwarePropertyDevices &&
+        getenv("MIPLAY_DUALSENSE_DIR"))
     {
-        mgf_scan();
         if ((sc = AudioObjectGetPropertyDataSize(id, addr, qsize, q, size))) return sc;
-        *size += mgf_live_count() * sizeof(AudioObjectID);
+        /* The HAL device list can change between the size query and the read.
+         * Reserve room for the bridge separately from the physical devices. */
+        *size += MGF_MAX_PADS * sizeof(AudioObjectID);
         return noErr;
     }
     if ((pad = mgf_pad_of(id))) return mgf_device_property(pad, addr, size, NULL);
@@ -259,15 +302,24 @@ static OSStatus mgf_AudioObjectGetPropertyData(AudioObjectID id, const AudioObje
     unsigned int i;
     OSStatus sc;
 
-    if (id == kAudioObjectSystemObject && addr->mSelector == kAudioHardwarePropertyDevices)
+    if (id == kAudioObjectSystemObject && addr->mSelector == kAudioHardwarePropertyDevices &&
+        getenv("MIPLAY_DUALSENSE_DIR"))
     {
-        UInt32 room = *size;
+        const UInt32 reserve = MGF_MAX_PADS * sizeof(AudioObjectID);
+        UInt32 physical_capacity;
 
+        if (*size < reserve) return kAudioHardwareBadPropertySizeError;
+        physical_capacity = *size - reserve;
+        *size = physical_capacity;
+        /* Propagate HAL errors so MMDevice keeps the previous snapshot. */
         if ((sc = AudioObjectGetPropertyData(id, addr, qsize, q, size, data))) return sc;
+        if (*size > physical_capacity || *size % sizeof(AudioObjectID)) return kAudioHardwareBadPropertySizeError;
+
+        mgf_scan();
         pthread_mutex_lock(&mgf_lock);
         for (i = 0; i < MGF_MAX_PADS; i++)
         {
-            if (!mgf_pads[i].live || *size + sizeof(AudioObjectID) > room) continue;
+            if (!mgf_pads[i].live) continue;
             ((AudioObjectID *)data)[*size / sizeof(AudioObjectID)] = MGF_DEVICE_BASE + i;
             *size += sizeof(AudioObjectID);
         }
@@ -427,6 +479,42 @@ static int mgf_connect_stream(const struct sockaddr_un *addr)
     return fd;
 }
 
+/* The reserved endpoint may be opened before a pad has a Bluetooth writer.
+ * Refresh its peer when sending so a later attachment can start haptics on the
+ * already-running render unit. */
+static BOOL mgf_refresh_socket_address(struct mgf_unit *u)
+{
+    char path[sizeof(((struct sockaddr_un *)0)->sun_path)] = {0};
+    struct mgf_pad *pad;
+    unsigned int i;
+
+    mgf_scan();
+    pthread_mutex_lock(&mgf_lock);
+    pad = &mgf_pads[u->pad];
+    if (pad->connected && pad->socket[0])
+        snprintf(path, sizeof(path), "%s", pad->socket);
+    else if (pad->reserved)
+    {
+        for (i = 0; i < MGF_MAX_PADS; i++)
+        {
+            if (!mgf_pads[i].connected || !mgf_pads[i].socket[0]) continue;
+            snprintf(path, sizeof(path), "%s", mgf_pads[i].socket);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&mgf_lock);
+
+    if (!path[0])
+    {
+        u->socket_address.sun_path[0] = '\0';
+        errno = ENOTCONN;
+        return FALSE;
+    }
+    u->socket_address = (struct sockaddr_un){.sun_family = AF_UNIX};
+    snprintf(u->socket_address.sun_path, sizeof(u->socket_address.sun_path), "%s", path);
+    return TRUE;
+}
+
 /* The render thread owns the connected descriptor until it joins on stop.
  * A reconnected pad binds the same path, but the old datagram peer is gone.
  * Discard packets while disconnected instead of replaying stale vibration. */
@@ -445,6 +533,7 @@ static ssize_t mgf_send_haptics(struct mgf_unit *u, const void *packet, size_t b
             return -1;
         }
         u->reconnect_after = now + mgf_ticks(0.25);
+        if (!mgf_refresh_socket_address(u)) return -1;
         if ((u->fd = mgf_connect_stream(&u->socket_address)) < 0) return -1;
         fprintf(stderr, "MiPlay: DualSense host_pid=%d stream=%u event=bridge_reconnected\n",
                 getpid(), u->trace_id);
@@ -562,7 +651,7 @@ static void *mgf_render(void *arg)
                             fprintf(stderr, "MiPlay: DualSense host_pid=%d stream=%u event=nonzero_forwarded\n",
                                     getpid(), u->trace_id);
                     }
-                    else
+                    else if (send_error != ENOTCONN)
                     {
                         ++failed_signals;
                         if (failed_signals == 1)
@@ -664,31 +753,27 @@ static OSStatus mgf_AudioUnitInitialize(AudioUnit unit)
 static OSStatus mgf_AudioOutputUnitStart(AudioUnit unit)
 {
     struct mgf_unit *u = mgf_unit_of(unit);
+    BOOL connected;
 
     if (!u) return AudioOutputUnitStart(unit);
     if (u->running) return noErr;
     mgf_filter_init(u);
-    u->socket_address = (struct sockaddr_un){.sun_family = AF_UNIX};
-    pthread_mutex_lock(&mgf_lock);
-    snprintf(u->socket_address.sun_path, sizeof(u->socket_address.sun_path), "%s", mgf_pads[u->pad].socket);
-    pthread_mutex_unlock(&mgf_lock);
-    if ((u->fd = mgf_connect_stream(&u->socket_address)) < 0)
-    {
-        WARN("the DualSense Bluetooth haptics writer is unavailable\n");
-        return kAudioHardwareBadDeviceError;
-    }
+    u->fd = -1;
     u->reconnect_after = 0;
+    connected = mgf_refresh_socket_address(u);
+    if (connected && (u->fd = mgf_connect_stream(&u->socket_address)) < 0) connected = FALSE;
 
     atomic_store_explicit(&u->quit, false, memory_order_relaxed);
     if (pthread_create(&u->thread, NULL, mgf_render, u))
     {
-        close(u->fd);
+        if (u->fd >= 0) close(u->fd);
         u->fd = -1;
         return kAudioHardwareUnspecifiedError;
     }
     u->running = TRUE;
-    fprintf(stderr, "MiPlay: DualSense host_pid=%d stream=%u event=bridge_opened channels=%u rate=%.0f bits=%u\n",
-            getpid(), u->trace_id, (unsigned int)u->format.mChannelsPerFrame, u->format.mSampleRate,
+    fprintf(stderr, "MiPlay: DualSense host_pid=%d stream=%u event=bridge_opened controller_connected=%u channels=%u rate=%.0f bits=%u\n",
+            getpid(), u->trace_id, (unsigned int)connected,
+            (unsigned int)u->format.mChannelsPerFrame, u->format.mSampleRate,
             (unsigned int)u->format.mBitsPerChannel);
     return noErr;
 }

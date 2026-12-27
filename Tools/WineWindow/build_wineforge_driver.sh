@@ -17,7 +17,20 @@ fi
 winecompat_prepare wineforge "${1:-}" "${2:-}" "" windowDriver
 stock="$stock_unix/winemac.so"
 winecompat_extract
-git -C "$source_dir" apply "$tool_dir/wineforge-borderless-fullscreen.patch"
+window_arg=""
+if [[ "$runtime_tag" == "wineforge-12.0-rc2-0.6.11" ]]; then
+    # Wine 12 routes focus through macdrv_window_lost_focus and adds delegate tracing.
+    window_arg=--exclude=dlls/winemac.drv/cocoa_window.m
+    git -C "$source_dir" apply "$tool_dir/wineforge-12-cocoa-window.patch"
+fi
+if [[ "${MIPLAY_SKIP_WINEFORGE_BORDERLESS:-0}" != "1" && -f "$source_dir/dlls/winemac.drv/cocoa_fullscreen.m" ]]; then
+    git -C "$source_dir" apply $window_arg "$tool_dir/wineforge-borderless-fullscreen.patch"
+fi
+git -C "$source_dir" apply $window_arg "$tool_dir/focus-reconcile.patch"
+git -C "$source_dir" apply $window_arg "$tool_dir/wineforge-memory-diagnostics.patch"
+git -C "$source_dir" apply $window_arg "$tool_dir/wineforge-first-frame.patch"
+git -C "$source_dir" apply $window_arg "$tool_dir/wineforge-hidden-titlebar.patch"
+install -m 644 "$tool_dir/miplay_memory.h" "$source_dir/dlls/winemac.drv/miplay_memory.h"
 
 winecompat_configure 10.14 --without-sdl
 

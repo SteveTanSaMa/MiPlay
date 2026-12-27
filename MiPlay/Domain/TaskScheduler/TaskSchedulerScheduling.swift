@@ -135,10 +135,22 @@ extension TaskScheduler {
                 if deepVerification {
                     try await phase(taskID, "正在确认版本信息", progress: nil)
                 }
-                if result.outcome == .versionEvidenceConflict {
+                switch result.outcome {
+                case .unknown:
+                    let detail = result.conflictDetails.joined(separator: "\n")
+                    try await finish(
+                        taskID,
+                        state: .failed,
+                        outcome: result.outcome.rawValue,
+                        error: detail.isEmpty ? L10n.text("无法确定游戏客户端的官方更新渠道，请重新定位游戏目录") : detail,
+                        recovery: nil,
+                        phase: "无法确定游戏客户端渠道"
+                    )
+                case .versionEvidenceConflict:
                     try await gameRegistry.recordMetadataFailure(
                         id: gameID,
-                        detail: result.conflictDetails.joined(separator: "; ")
+                        detail: result.conflictDetails.joined(separator: "; "),
+                        checkedLocation: result.checkedLocation
                     )
                     try await finish(
                         taskID,
@@ -148,7 +160,7 @@ extension TaskScheduler {
                         recovery: L10n.text("确认同一游戏、渠道和 manifest 后重试"),
                         phase: "版本证据冲突，未改变游戏状态"
                     )
-                } else {
+                case .current, .updateAvailable:
                     try await gameRegistry.commitVersionCheck(id: gameID, result: result)
                     try await finish(
                         taskID,
@@ -178,16 +190,21 @@ extension TaskScheduler {
                 guard let manager = wineVersionManager else {
                     throw SchedulerError.invalidRequest(L10n.text("Wine 下载任务参数无效"))
                 }
-                if try await manager.setupExistingManagedRuntimeIfPresent() {
-                    try await phase(taskID, "正在确认已有 MiPlay Wine", progress: nil)
-                    try await finish(taskID, state: .completed, outcome: "runtimePairReady", error: nil, recovery: nil, phase: "固定 Wine runtime 和共享 prefix 已就绪")
+                let requestedTag = task.context["runtimeIdentity"] ?? WineVersionManager.fixedRuntimeTag
+                if try await manager.setupExistingManagedRuntimeIfPresent(tagName: requestedTag) {
+                    let experimental = WineRuntimeDescriptor.approved(tag: requestedTag)?.variant.isExperimental == true
+                    try await phase(taskID, experimental ? "正在确认已有 ARM64 Wine" : "正在确认已有 MiPlay Wine", progress: nil)
+                    try await finish(taskID, state: .completed,
+                                     outcome: experimental ? "experimentalRuntimeReady" : "runtimePairReady",
+                                     error: nil, recovery: nil,
+                                     phase: experimental ? "ARM64 Wine 已就绪，游戏 prefix 会在首次启动时创建" : "Wine runtime 和共享 prefix 已就绪")
                 } else {
-                    try await phase(taskID, "正在读取固定 Wine 版本信息", progress: nil)
+                    try await phase(taskID, "正在读取 Wine 版本信息", progress: nil)
                     let version = try await manager.fetchAvailableVersions().first {
-                        $0.tagName == WineVersionManager.fixedRuntimeTag
+                        $0.tagName == requestedTag
                     }
                     guard let version else {
-                        throw SchedulerError.invalidRequest(L10n.text("未找到固定 Wine 目录条目"))
+                        throw SchedulerError.invalidRequest(L10n.text("未找到 Wine 目录条目"))
                     }
                     let sessionID = UUID()
                     wineSessionIDs[taskID] = sessionID
@@ -239,7 +256,11 @@ extension TaskScheduler {
                     if let recoveryDetail {
                         try await finish(taskID, state: .failed, outcome: nil, error: recoveryDetail, recovery: recoveryDetail, phase: "Wine 安装需要恢复")
                     } else if terminal {
-                        try await finish(taskID, state: .completed, outcome: "runtimePairReady", error: nil, recovery: nil, phase: "固定 Wine runtime 和共享 prefix 已就绪")
+                        let experimental = WineRuntimeDescriptor.approved(tag: requestedTag)?.variant.isExperimental == true
+                        try await finish(taskID, state: .completed,
+                                         outcome: experimental ? "experimentalRuntimeReady" : "runtimePairReady",
+                                         error: nil, recovery: nil,
+                                         phase: experimental ? "ARM64 Wine 已就绪，游戏 prefix 会在首次启动时创建" : "固定 Wine runtime 和共享 prefix 已就绪")
                     } else {
                         throw SchedulerError.invalidRequest(L10n.text("Wine 下载未产生完成事实"))
                     }
@@ -253,7 +274,13 @@ extension TaskScheduler {
                     throw SchedulerError.invalidRequest(L10n.text("背景素材服务未配置"))
                 }
                 try await phase(taskID, "正在加载背景素材", progress: nil)
-                await backgroundMediaService.loadMedia(for: gameID)
+                if task.context[ScheduledTask.firstRunMediaKey] == "true" {
+                    await backgroundMediaService.loadMedia(for: gameID) { [weak self] transfer in
+                        await self?.reportFirstRunMediaTransfer(transfer, taskID: taskID)
+                    }
+                } else {
+                    await backgroundMediaService.loadMedia(for: gameID)
+                }
                 try Task.checkCancellation()
                 switch await backgroundMediaService.getMediaState(for: gameID) {
                 case .ready:
@@ -303,9 +330,11 @@ extension TaskScheduler {
                 let isGameDownload = task.type == .gameInstall || task.type == .gameUpdate || task.type == .gamePredownload
                 let isGameRecovery = task.type == .gameUpdate && task.context["recoveryOnly"] == "true"
                 let isPredownload = task.type == .gamePredownload
-                let resumeDescription = task.type == .gameUpdate ? L10n.text("可继续更新") : (task.type == .gameInstall ? L10n.text("可继续安装") : L10n.text("可继续下载"))
+                let resumeDescription = task.isClientConversion ? L10n.text("可在游戏设置中继续转换")
+                    : (task.type == .gameUpdate ? L10n.text("可继续更新") : (task.type == .gameInstall ? L10n.text("可继续安装") : L10n.text("可继续下载")))
                 let cancelledPhase: String
-                if task.type == .gameUpdate { cancelledPhase = "更新已暂停，可继续更新" }
+                if task.isClientConversion { cancelledPhase = "客户端转换已暂停" }
+                else if task.type == .gameUpdate { cancelledPhase = "更新已暂停，可继续更新" }
                 else if task.type == .gameInstall { cancelledPhase = "安装已暂停，可继续安装" }
                 else if isPredownload { cancelledPhase = "预下载已暂停" }
                 else { cancelledPhase = "已取消，清理已确认" }
@@ -319,7 +348,9 @@ extension TaskScheduler {
         } catch {
             do {
                 let recovery: String
-                if task.type == .gameUpdate, let gameID = task.gameId {
+                if task.isClientConversion {
+                    recovery = L10n.text("排除错误后，可在游戏设置中继续转换。")
+                } else if task.type == .gameUpdate, let gameID = task.gameId {
                     let game = await gameRegistry.getGame(by: gameID)
                     recovery = game?.state == .gameUpdating
                         ? L10n.text("排除错误后可继续更新；更新完成前无法启动游戏。") : L10n.text("可继续更新")
@@ -363,6 +394,19 @@ extension TaskScheduler {
         emit(task, persistence: .memoryOnly)
     }
 
+    private func reportFirstRunMediaTransfer(_ transfer: NetworkDownloadProvider.DownloadProgress?,
+                                             taskID: ScheduledTaskID) async {
+        guard tasks[taskID]?.state == .running, !Task.isCancelled else { return }
+        if let transfer {
+            let details = TaskDownloadProgress(bytesReceived: transfer.bytesReceived, totalBytes: transfer.totalBytes,
+                                               speed: transfer.speed, isTransferring: true)
+            try? await phase(taskID, "正在下载背景素材",
+                             progress: transfer.totalBytes > 0 ? transfer.fractionCompleted : nil, downloadProgress: details)
+        } else {
+            try? await phase(taskID, "正在加载背景素材", progress: nil)
+        }
+    }
+
     internal func phase(
         _ id: ScheduledTaskID,
         _ description: String,
@@ -375,16 +419,16 @@ extension TaskScheduler {
         task.phaseDescription = description
         task.progress = progress
         if let downloadProgress {
-            downloadProgressDetails[id] = downloadProgress
-        } else if task.type == .gameInstall || task.type == .gameUpdate || task.type == .gamePredownload {
+            task.downloadProgress = downloadProgress
+        } else if task.type == .gameInstall || task.type == .gameUpdate || task.type == .gamePredownload || task.type == .backgroundMediaLoad {
             // Sophon counts bytes per phase; a later file check or patch must
             // not inherit the previous transfer's completed byte counts.
-            downloadProgressDetails.removeValue(forKey: id)
-        } else if let previousDownloadProgress = downloadProgressDetails[id] {
+            task.downloadProgress = nil
+        } else if let previousDownloadProgress = task.downloadProgress {
             // Keep the completed transfer size visible while verification,
             // extraction, and installation continue. The speed is no longer
             // live once the download phase has ended.
-            downloadProgressDetails[id] = TaskDownloadProgress(
+            task.downloadProgress = TaskDownloadProgress(
                 bytesReceived: previousDownloadProgress.bytesReceived,
                 totalBytes: previousDownloadProgress.totalBytes,
                 speed: 0
@@ -398,7 +442,17 @@ extension TaskScheduler {
         // 内存状态与事件流每次 tick 都更新（界面即时）；预下载按 5 秒节流，
         // 其他任务保持 300ms。阶段切换和首次到达 0/1 时照常立即落盘。
         let isPredownload = task.type == .gamePredownload
-        let interval: Duration = isPredownload ? .seconds(5) : .milliseconds(300)
+        let isGameInstall = task.type == .gameInstall || task.type == .gameUpdate
+        // Game scans report "x/y" on every tick. Treating each count as a new
+        // phase rewrote the whole AppData twice a second and starved the scan.
+        // Only a semantic phase change bypasses the throttle.
+        let previousKey = Self.progressPhaseKey(previousDescription)
+        let currentKey = Self.progressPhaseKey(description)
+        let phaseChanged = previousKey != currentKey
+        // Install/update progress is cosmetic: the per-file journal is the
+        // durable source of truth. Persisting the full AppData every second
+        // starved the actual file work, so keep it to a coarse checkpoint.
+        let interval: Duration = isPredownload ? .seconds(5) : (isGameInstall ? .seconds(5) : .milliseconds(300))
         let progressPersistedRecently: Bool
         if let last = lastProgressPersistAt[id] {
             progressPersistedRecently = ContinuousClock.now - last < interval
@@ -406,17 +460,19 @@ extension TaskScheduler {
             progressPersistedRecently = false
         }
         let shouldPersist: Bool
-        if isPredownload {
-            shouldPersist = previousDescription != description
+        if isPredownload || (task.type == .backgroundMediaLoad && downloadProgress != nil) {
+            shouldPersist = phaseChanged
                 || (previousProgress == nil) != (progress == nil)
                 || (previousProgress != progress && (progress == 0 || progress == 1))
                 || !progressPersistedRecently
         } else {
-            shouldPersist = previousDescription != description
+            shouldPersist = phaseChanged
                 || progress == nil || progress == 0 || progress == 1 || !progressPersistedRecently
         }
         if shouldPersist {
-            try await commit(task)
+            // Progress ticks do not need the expensive post-write read-back;
+            // phase changes and terminal results still verify.
+            try await commit(task, verify: phaseChanged)
             lastProgressPersistAt[id] = ContinuousClock.now
         } else {
             tasks[id] = task
@@ -427,8 +483,14 @@ extension TaskScheduler {
             eventName: "task.phase",
             phase: "phaseTransition",
             result: "inProgress",
-            messageCode: "task.phase"
+            messageCode: "task.phase",
+            fields: ["phaseDescription": task.phaseDescription]
         )
+    }
+
+    /// Digits in progress text are counters, not phase identity.
+    private static func progressPhaseKey(_ description: String) -> String {
+        String(description.map { $0.isNumber ? "#" : $0 })
     }
 
     internal func finish(
@@ -448,7 +510,7 @@ extension TaskScheduler {
         task.error = error
         task.recovery = recovery
         task.revision += 1
-        downloadProgressDetails.removeValue(forKey: id)
+        task.downloadProgress = nil
         try await commit(task)
         await recordTaskEvent(
             task,

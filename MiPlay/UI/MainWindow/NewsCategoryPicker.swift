@@ -77,6 +77,7 @@ struct NewsCategoryPicker: View {
             selection = category
             return .handled
         }
+        .help(category.title)
         .accessibilityLabel(category.title)
         .accessibilityValue(selected ? L10n.text("已选中") : L10n.text("未选中"))
         .accessibilityAddTraits(selected ? [.isSelected] : [])

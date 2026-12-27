@@ -22,6 +22,8 @@ ROLE_TARGETS = {
     "input": "x86_64-windows/dinput8.dll",
     "exit": "x86_64-windows/ntdll.dll",
     "passwordFallback": "x86_64-windows/dwrite.dll",
+    "crypt32": "x86_64-windows/crypt32.dll",
+    "wintrust": "x86_64-windows/wintrust.dll",
 }
 
 

@@ -12,7 +12,7 @@ winecompat_prepare crossover "${1:-}" "${2:-}" "" --require lib/wine/x86_64-unix
 winecompat_extract
 for driver_patch in macos27-mission-control.patch game-presentation.patch macos-ime-activation.patch \
                     macos-ime-placement.patch macos-ime-commit.patch game-window-loader.patch \
-                    first-presented-frame.patch memory-diagnostics.patch; do
+                    first-presented-frame.patch memory-diagnostics.patch focus-reconcile.patch; do
     git -C "$source_dir" apply "$tool_dir/$driver_patch"
 done
 install -m 644 "$tool_dir/miplay_memory.h" "$source_dir/dlls/winemac.drv/miplay_memory.h"

@@ -1,0 +1,153 @@
+diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -476,14 +476,28 @@
+     ssize_t got;
+     unsigned int i, n;
+     BOOL nonzero;
++    int sock;
++
++    /* The receiver owns its descriptor until recv has returned, even after
++     * removal releases the pathname for a replacement pad. */
++    pthread_mutex_lock(&pad->lock);
++    sock = pad->sock;
++    pad->sock = -1;
++    pthread_mutex_unlock(&pad->lock);
++    if (sock < 0) return NULL;
+ 
+     while (!pad->quit)
+     {
+-        got = recv(pad->sock, &packet, sizeof(packet), 0);
++        got = recv(sock, &packet, sizeof(packet), 0);
+         if (got < 6 || (got - 4) % 2 || memcmp(packet.magic, "MGFH", 4)) continue;
+         n = (got - 4) / 2;
+         nonzero = FALSE;
+         pthread_mutex_lock(&pad->lock);
++        if (pad->quit)
++        {
++            pthread_mutex_unlock(&pad->lock);
++            break;
++        }
+         for (i = 0; i < n; i++)
+         {
+             if (pad->fifo_count == ARRAY_SIZE(pad->fifo))
+@@ -499,6 +513,11 @@
+         pthread_mutex_unlock(&pad->lock);
+         semaphore_signal(pad->wake);
+     }
++
++    pthread_mutex_lock(&pad->lock);
++    if (pad->lock_fd < 0) close(sock);
++    else pad->sock = sock;
++    pthread_mutex_unlock(&pad->lock);
+     return NULL;
+ }
+ 
+@@ -714,25 +733,50 @@
+ {
+     BYTE calibration[64] = {0x05};
+     CFIndex length = 41;
+-
+-    if (pad->running) return TRUE;
+-    pad->quit = FALSE;
++    BOOL attached;
++
++    pthread_mutex_lock(&pad->lock);
++    attached = pad->lock_fd >= 0;
++    if (!attached || pad->running)
++    {
++        pthread_mutex_unlock(&pad->lock);
++        return attached;
++    }
++    pthread_mutex_unlock(&pad->lock);
+ 
+     /* Reading the calibration switches the pad from its short Bluetooth
+      * report to the full 0x31 one, as Linux's driver does. */
+     IOHIDDeviceGetReport(pad->device, kIOHIDReportTypeFeature, 0x05, calibration, &length);
++
+     pthread_mutex_lock(&pad->lock);
++    if (pad->lock_fd < 0)
++    {
++        pthread_mutex_unlock(&pad->lock);
++        return FALSE;
++    }
++    if (pad->running)
++    {
++        pthread_mutex_unlock(&pad->lock);
++        return TRUE;
++    }
++
++    pad->quit = FALSE;
+     pad->input_at = mach_absolute_time();
+-    pthread_mutex_unlock(&pad->lock);
+-    if (pthread_create(&pad->writer, NULL, bt_writer, pad)) return FALSE;
++    if (pthread_create(&pad->writer, NULL, bt_writer, pad))
++    {
++        pthread_mutex_unlock(&pad->lock);
++        return FALSE;
++    }
+     if (pthread_create(&pad->receiver, NULL, bt_receiver, pad))
+     {
+         pad->quit = TRUE;
++        pthread_mutex_unlock(&pad->lock);
+         semaphore_signal(pad->wake);
+         pthread_join(pad->writer, NULL);
+         return FALSE;
+     }
+     pad->running = TRUE;
++    pthread_mutex_unlock(&pad->lock);
+     return TRUE;
+ }
+ 
+@@ -746,12 +790,32 @@
+     pad->running = FALSE;
+ }
+ 
++/* Release the bridge when IOHID reports removal, before Windows can finish
++ * tearing down this device. An old receiver exits on its next packet or
++ * receive timeout; joining it here would block the HID run loop. */
++static void bt_pad_detach(struct bt_pad *pad)
++{
++    pthread_mutex_lock(&pad->lock);
++    if (pad->lock_fd >= 0)
++    {
++        pad->quit = TRUE;
++        unlink(pad->path);
++        close(pad->lock_fd);
++        pad->lock_fd = -1;
++        if (pad->sock >= 0)
++        {
++            close(pad->sock);
++            pad->sock = -1;
++        }
++    }
++    pthread_mutex_unlock(&pad->lock);
++    semaphore_signal(pad->wake);
++}
++
+ static void bt_pad_destroy(struct bt_pad *pad)
+ {
+     bt_pad_stop(pad);
+-    close(pad->sock);
+-    unlink(pad->path);
+-    close(pad->lock_fd);
++    bt_pad_detach(pad);
+     semaphore_destroy(mach_task_self(), pad->wake);
+     pthread_mutex_destroy(&pad->lock);
+     CFRelease(pad->device);
+@@ -1145,13 +1209,14 @@
+     struct iohid_device *impl;
+ 
+     TRACE("OS/X IOHID Device Removed %p\n", IOHIDDevice);
++    impl = find_device_from_iohid(IOHIDDevice);
++    if (impl && impl->bt) bt_pad_detach(impl->bt);
+     IOHIDDeviceRegisterInputReportCallback(IOHIDDevice, NULL, 0, NULL, NULL);
+     /* Note: Yes, we leak the buffer. But according to research there is no
+              safe way to deallocate that buffer. */
+     IOHIDDeviceUnscheduleFromRunLoop(IOHIDDevice, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+     IOHIDDeviceClose(IOHIDDevice, 0);
+ 
+-    impl = find_device_from_iohid(IOHIDDevice);
+     if (impl) bus_event_queue_device_removed(&event_queue, &impl->unix_device);
+     else WARN("failed to find device for iohid device %p\n", IOHIDDevice);
+ }

@@ -25,10 +25,10 @@
 		F1000001000000000000000E /* FPSUnlockRetirementTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000E /* FPSUnlockRetirementTests.swift */; };
 		F1000001000000000000000F /* WineLaunchPreparationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000001000000000000000F /* WineLaunchPreparationTests.swift */; };
 		F10000010000000000000010 /* SophonCDNRouterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000010 /* SophonCDNRouterTests.swift */; };
+		F10000010000000000000011 /* GameLaunchNetworkWindowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000011 /* GameLaunchNetworkWindowTests.swift */; };
 		F10000010000000000000012 /* StarRailLaunchSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000012 /* StarRailLaunchSessionTests.swift */; };
 		F10000010000000000000013 /* WineRuntimeSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000013 /* WineRuntimeSelectionTests.swift */; };
 		F10000010000000000000014 /* WineExperimentalRuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000014 /* WineExperimentalRuntimeTests.swift */; };
-		F10000010000000000000015 /* WineCDCPatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000015 /* WineCDCPatchTests.swift */; };
 		F40000010000000000000001 /* RuntimeAssets in Resources */ = {isa = PBXBuildFile; fileRef = F30000010000000000000001 /* RuntimeAssets */; };
 /* End PBXBuildFile section */
 
@@ -63,10 +63,10 @@
 		F2000001000000000000000E /* FPSUnlockRetirementTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FPSUnlockRetirementTests.swift; sourceTree = "<group>"; };
 		F2000001000000000000000F /* WineLaunchPreparationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WineLaunchPreparationTests.swift; sourceTree = "<group>"; };
 		F20000010000000000000010 /* SophonCDNRouterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SophonCDNRouterTests.swift; sourceTree = "<group>"; };
+		F20000010000000000000011 /* GameLaunchNetworkWindowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameLaunchNetworkWindowTests.swift; sourceTree = "<group>"; };
 		F20000010000000000000012 /* StarRailLaunchSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StarRailLaunchSessionTests.swift; sourceTree = "<group>"; };
 		F20000010000000000000013 /* WineRuntimeSelectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WineRuntimeSelectionTests.swift; sourceTree = "<group>"; };
 		F20000010000000000000014 /* WineExperimentalRuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WineExperimentalRuntimeTests.swift; sourceTree = "<group>"; };
-		F20000010000000000000015 /* WineCDCPatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WineCDCPatchTests.swift; sourceTree = "<group>"; };
 		F30000010000000000000001 /* RuntimeAssets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = RuntimeAssets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -143,8 +143,8 @@
 				F20000010000000000000010 /* SophonCDNRouterTests.swift */,
 				F20000010000000000000012 /* StarRailLaunchSessionTests.swift */,
 				F20000010000000000000014 /* WineExperimentalRuntimeTests.swift */,
-				F20000010000000000000015 /* WineCDCPatchTests.swift */,
 				F20000010000000000000013 /* WineRuntimeSelectionTests.swift */,
+				F20000010000000000000011 /* GameLaunchNetworkWindowTests.swift */,
 			);
 			path = MiPlayTests;
 			sourceTree = "<group>";
@@ -159,6 +159,7 @@
 				E46D3B4F2FFD1E2A008D374D /* Sources */,
 				E46D3B502FFD1E2A008D374D /* Frameworks */,
 				E46D3B512FFD1E2A008D374D /* Resources */,
+				F50000010000000000000001 /* Build GameNetworkHelper */,
 			);
 			buildRules = (
 			);
@@ -239,6 +240,28 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		F50000010000000000000001 /* Build GameNetworkHelper */ = {
+			isa = PBXShellScriptBuildPhase;
+			inputPaths = (
+				"$(SRCROOT)/Tools/GameNetworkHelper/GameNetworkHelper.c",
+			);
+			name = "Build GameNetworkHelper";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/GameNetworkHelper",
+			);
+			shellPath = /bin/sh;
+			shellScript = (
+				"set -eu",
+				"mkdir -p \"$(dirname \"$SCRIPT_OUTPUT_FILE_0\")\"",
+				"/usr/bin/clang -arch arm64 -O2 -Wall -Wextra -Werror -fblocks -mmacosx-version-min=\"$MACOSX_DEPLOYMENT_TARGET\" -isysroot \"$SDKROOT\" \"$SCRIPT_INPUT_FILE_0\" -framework SystemConfiguration -framework CoreFoundation -framework Network -o \"$SCRIPT_OUTPUT_FILE_0\"",
+				"# The arm64 linker embeds an ad hoc signature. Verify it without creating a sibling signing temporary.",
+				"/usr/bin/codesign --verify --strict \"$SCRIPT_OUTPUT_FILE_0\"",
+				"",
+			);
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		E46D3B4F2FFD1E2A008D374D /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -267,8 +290,8 @@
 				F10000010000000000000010 /* SophonCDNRouterTests.swift in Sources */,
 				F10000010000000000000012 /* StarRailLaunchSessionTests.swift in Sources */,
 				F10000010000000000000014 /* WineExperimentalRuntimeTests.swift in Sources */,
-				F10000010000000000000015 /* WineCDCPatchTests.swift in Sources */,
 				F10000010000000000000013 /* WineRuntimeSelectionTests.swift in Sources */,
+				F10000010000000000000011 /* GameLaunchNetworkWindowTests.swift in Sources */,
 			);
 		};
 /* End PBXSourcesBuildPhase section */

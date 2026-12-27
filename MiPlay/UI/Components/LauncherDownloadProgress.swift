@@ -28,7 +28,7 @@ struct LauncherDownloadProgress: View {
                 .help(control.label)
             }
         }
-        .modifier(LauncherProgressSurface(compact: true))
+        .modifier(LauncherProgressSurface())
         .accessibilityElement(children: .contain)
     }
 }
@@ -55,8 +55,8 @@ struct GameDownloadMeter: View {
         let measurementPercentage = usesBackgroundPalette || download.status != nil ? percentage : nil
         VStack(alignment: .leading, spacing: 4) {
             heading(status: download.isPaused ? nil : download.status, percentage: percentage)
-            if let fraction = download.fraction {
-                ProgressView(value: fraction)
+            if download.fraction != nil || usesBackgroundPalette {
+                ProgressView(value: download.fraction)
                     .progressViewStyle(.linear)
                     .controlSize(usesBackgroundPalette ? .mini : .small)
                     .scaleEffect(x: 1, y: usesBackgroundPalette ? 0.55 : 1)
@@ -154,14 +154,12 @@ struct GameDownloadMeter: View {
 }
 
 struct LauncherProgressSurface: ViewModifier {
-    var compact = false
-
     func body(content: Content) -> some View {
         content
             .padding(.horizontal, 14)
-            .padding(.vertical, compact ? 10 : 14)
+            .padding(.vertical, 10)
             .frame(width: LauncherControlMetrics.actionSize.width)
-            .frame(minHeight: compact ? 58 : 84)
+            .frame(minHeight: 58)
             .fixedSize(horizontal: false, vertical: true)
             .modifier(DarkGlassSurface(interactive: false))
     }

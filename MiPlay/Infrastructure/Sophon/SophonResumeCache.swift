@@ -43,7 +43,7 @@ nonisolated struct SophonResumeCache {
     }
 
     /// Checks ownership; only an entirely empty ownerless cache can be adopted.
-    static func isOwned(at destination: URL, game: GameType) throws -> Bool {
+    static func isOwned(at destination: URL, game: GameType, region: GameClientRegion = .cn) throws -> Bool {
         let root = destination.appendingPathComponent(directoryName, isDirectory: true)
         guard exists(root) else { return false }
         try requireDirectory(root)
@@ -54,23 +54,61 @@ nonisolated struct SophonResumeCache {
             guard try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty else {
                 throw SophonProtocolError.corrupt("续传缓存缺少归属信息")
             }
-            let owner = Owner(format: formatVersion, game: game, region: "cn", destination: destination.path)
+            let owner = Owner(format: formatVersion, game: game, region: region.rawValue, destination: destination.path)
             try JSONEncoder().encode(owner).write(to: marker, options: .atomic)
         }
         try requireRegular(marker)
         let owner = try JSONDecoder().decode(Owner.self, from: Data(contentsOf: marker))
-        guard owner == Owner(format: formatVersion, game: game, region: "cn", destination: destination.path) else {
+        guard owner == Owner(format: formatVersion, game: game, region: region.rawValue, destination: destination.path) else {
             throw SophonProtocolError.corrupt("续传缓存与游戏或安装目录不匹配")
         }
         return true
     }
 
+    /// Context identities already include their client region. Hand off the
+    /// container without invalidating or deleting another region's resources.
+    static func handoffRegion(at destination: URL, game: GameType, from source: GameClientRegion,
+                              to target: GameClientRegion, commit: Bool) throws {
+        let root = destination.appendingPathComponent(directoryName, isDirectory: true)
+        guard exists(root) else { return }
+        try requireDirectory(root)
+        let marker = root.appendingPathComponent("owner.json")
+        guard exists(marker) else {
+            guard try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty else {
+                throw SophonProtocolError.corrupt("续传缓存缺少归属信息")
+            }
+            return
+        }
+        try requireRegular(marker)
+        guard !exists(root.appendingPathComponent("committed-install.json")) else {
+            throw SophonProtocolError.corrupt("请先完成原安装登记，再开始转服")
+        }
+        let owner = try JSONDecoder().decode(Owner.self, from: Data(contentsOf: marker))
+        let next = Owner(format: formatVersion, game: game, region: target.rawValue, destination: destination.path)
+        if commit, owner == next { return }
+        guard owner.format == formatVersion, owner.game == game,
+              owner.region == source.rawValue || (commit && owner.region == target.rawValue),
+              let resolved = realpath(owner.destination, nil) else {
+            throw SophonProtocolError.corrupt("续传缓存与源区服或游戏目录不匹配")
+        }
+        defer { free(resolved) }
+        guard String(cString: resolved) == destination.path else {
+            throw SophonProtocolError.corrupt("续传缓存与源区服或游戏目录不匹配")
+        }
+        if commit {
+            try JSONEncoder().encode(next).write(to: marker, options: .atomic)
+            let handle = try FileHandle(forReadingFrom: marker)
+            defer { try? handle.close() }
+            try handle.synchronize()
+        }
+    }
+
     /// A patch-only predownload has no FULL file list. The same context can be
     /// populated with that list when the release is installed.
-    static func open(destination: URL, game: GameType, identity: String, filePaths: [String]?) throws -> SophonResumeCache {
+    static func open(destination: URL, game: GameType, region: GameClientRegion = .cn, identity: String, filePaths: [String]?) throws -> SophonResumeCache {
         let fm = FileManager.default
         let root = destination.appendingPathComponent(directoryName, isDirectory: true)
-        try ensureOwnedRoot(destination: destination, game: game)
+        try ensureOwnedRoot(destination: destination, game: game, region: region)
         let contexts = root.appendingPathComponent("contexts", isDirectory: true)
         try ensureDirectory(contexts)
         let contextID = hash(identity)
@@ -102,25 +140,25 @@ nonisolated struct SophonResumeCache {
     }
 
     /// Establish the owner marker without adopting a non-empty unknown folder.
-    static func ensureOwnedRoot(destination: URL, game: GameType) throws {
+    static func ensureOwnedRoot(destination: URL, game: GameType, region: GameClientRegion = .cn) throws {
         let fm = FileManager.default
         let root = destination.appendingPathComponent(directoryName, isDirectory: true)
         if !exists(root) {
             try fm.createDirectory(at: root, withIntermediateDirectories: false)
             do {
-                let owner = Owner(format: formatVersion, game: game, region: "cn", destination: destination.path)
+                let owner = Owner(format: formatVersion, game: game, region: region.rawValue, destination: destination.path)
                 try JSONEncoder().encode(owner).write(to: root.appendingPathComponent("owner.json"), options: .atomic)
             } catch {
                 if (try? fm.contentsOfDirectory(atPath: root.path).isEmpty) == true { try? fm.removeItem(at: root) }
                 throw error
             }
         }
-        guard try isOwned(at: destination, game: game) else { throw SophonProtocolError.corrupt("续传缓存不可用") }
+        guard try isOwned(at: destination, game: game, region: region) else { throw SophonProtocolError.corrupt("续传缓存不可用") }
     }
 
     /// Clean only a completely empty cache shell after its receipt was removed.
-    static func cleanupEmptyOwnedRoot(destination: URL, game: GameType) throws {
-        guard try isOwned(at: destination, game: game) else { return }
+    static func cleanupEmptyOwnedRoot(destination: URL, game: GameType, region: GameClientRegion = .cn) throws {
+        guard try isOwned(at: destination, game: game, region: region) else { return }
         let fm = FileManager.default
         let root = destination.appendingPathComponent(directoryName, isDirectory: true)
         var contents = Set(try fm.contentsOfDirectory(atPath: root.path))
@@ -148,14 +186,14 @@ nonisolated struct SophonResumeCache {
     /// Called only after the installed release and registry state committed.
     /// Legacy hash-only markers can still be matched by the committed journal;
     /// richer markers also cover predownloads made with an older manifest.
-    static func cleanupCommittedUpdate(destination: URL, game: GameType, identity: String,
+    static func cleanupCommittedUpdate(destination: URL, game: GameType, region: GameClientRegion = .cn, identity: String,
                                        targetVersion: String) -> [String] {
         let fm = FileManager.default
         let root = destination.appendingPathComponent(directoryName, isDirectory: true)
         guard exists(root) else { return [] }
         var warnings: [String] = []
         do {
-            guard try isOwned(at: destination, game: game) else { return [] }
+            guard try isOwned(at: destination, game: game, region: region) else { return [] }
             let contexts = root.appendingPathComponent("contexts", isDirectory: true)
             guard exists(contexts) else { return [] }
             try requireDirectory(contexts)
@@ -177,7 +215,7 @@ nonisolated struct SophonResumeCache {
                     let matchesRelease: Bool
                     if let raw = stored.installIdentity, hash(raw) == name,
                        let decoded = try? JSONDecoder().decode(InstallIdentity.self, from: Data(raw.utf8)) {
-                        matchesRelease = decoded.game == game && decoded.region == "cn" && decoded.mode == "update"
+                        matchesRelease = decoded.game == game && decoded.region == region.rawValue && decoded.mode == "update"
                             && decoded.targetVersion == targetVersion
                     } else { matchesRelease = false }
                     guard exact || matchesRelease else { continue }
@@ -188,7 +226,7 @@ nonisolated struct SophonResumeCache {
                     if exists(context) { warnings.append("已保留无法确认归属的预下载缓存：\(name.prefix(12))") }
                 } catch { warnings.append("预下载缓存清理未完成：\(error.localizedDescription)") }
             }
-            try cleanupEmptyOwnedRoot(destination: destination, game: game)
+            try cleanupEmptyOwnedRoot(destination: destination, game: game, region: region)
         } catch { warnings.append("预下载缓存清理未完成：\(error.localizedDescription)") }
         return warnings
     }

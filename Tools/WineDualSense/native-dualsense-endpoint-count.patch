@@ -1,0 +1,13 @@
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -262,6 +262,9 @@ static NTSTATUS unix_get_endpoint_ids(void *args)
+         return STATUS_SUCCESS;
+     }
+ 
++    /* The returned list can be shorter than the size queried before hotplug. */
++    num_devices = devsize / sizeof(*devices);
++
+     addr.mScope = get_scope(params->flow);
+     addr.mElement = 0;
+ 

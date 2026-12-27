@@ -1,6 +1,167 @@
 import Foundation
 
 extension TaskScheduler {
+    internal nonisolated struct ClientConversion: Equatable, Sendable {
+        let source: GameClientRegion
+        let target: GameClientRegion
+    }
+
+    internal func enqueueClientConversion(game selected: Game, to target: GameClientRegion,
+                                          confirmedMainland: Bool = false) async throws -> TaskReceipt {
+        guard let game = await gameRegistry.getGame(by: selected.id), game.clientRegion == selected.clientRegion,
+              let location = game.location, location == selected.location, location.scope == .readWrite,
+              let bookmark = location.bookmarkData, !bookmark.isEmpty,
+              [.installed, .updateAvailable, .launchFailed].contains(game.state) else {
+            throw SchedulerError.invalidRequest(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+        }
+        let source = game.clientRegion == .unknown && confirmedMainland ? .cn : game.clientRegion
+        var context = [
+            ScheduledTask.clientConversionSourceKey: source.rawValue,
+            ScheduledTask.clientConversionTargetKey: target.rawValue,
+            "updateLocationBookmark": bookmark.base64EncodedString()
+        ]
+        if game.clientRegion == .unknown && confirmedMainland {
+            context["confirmedMainland"] = "true"
+            context["confirmedLocationBookmark"] = bookmark.base64EncodedString()
+        }
+        return try await enqueueReceipt(type: .gameUpdate, gameId: game.id, context: context)
+    }
+
+    internal func requestedClientConversion(_ context: [String: String], game: GameType) throws -> ClientConversion? {
+        let from = context[ScheduledTask.clientConversionSourceKey]
+        let to = context[ScheduledTask.clientConversionTargetKey]
+        guard from != nil || to != nil else { return nil }
+        guard let source = from.flatMap(GameClientRegion.init(rawValue:)), let target = to.flatMap(GameClientRegion.init(rawValue:)),
+              source != target, game.canConvertClient(to: source), game.canConvertClient(to: target) else {
+            throw SchedulerError.invalidRequest(L10n.text("无法识别客户端转换任务"))
+        }
+        return ClientConversion(source: source, target: target)
+    }
+
+    internal func validateClientConversion(_ conversion: ClientConversion, game: Game, context: [String: String]) throws {
+        let confirmedLegacy = isConfirmedLegacyConversion(conversion, game: game, context: context)
+        guard [.installed, .updateAvailable, .launchFailed, .gameUpdating].contains(game.state),
+              game.clientRegion == conversion.source || game.clientRegion == conversion.target || confirmedLegacy,
+              let location = game.location, location.scope == .readWrite,
+              context["updateLocationBookmark"] != nil,
+              GameFileSystemRepository.matchesUpdateDownloadTarget(context, location: location, using: gameRegistry.fileSystemRepository) else {
+            throw SchedulerError.invalidRequest(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+        }
+        if confirmedLegacy, game.state != .gameUpdating {
+            let access = try gameRegistry.fileSystemRepository.acquireSecurityScopedAccess(location)
+            defer { access.stop() }
+            let identity = GameClientRegion.inspect(game.type, at: access.url.resolvingSymlinksInPath())
+            guard identity.allowsMainlandConfirmation else {
+                throw SchedulerError.invalidRequest(L10n.text("不能确认当前安装属于国服"))
+            }
+        }
+    }
+
+    private func isConfirmedLegacyConversion(_ conversion: ClientConversion, game: Game, context: [String: String]) -> Bool {
+        game.clientRegion == .unknown && conversion.source == .cn && context["confirmedMainland"] == "true"
+            && context["updateLocationBookmark"].map { $0 == context["confirmedLocationBookmark"] } == true
+    }
+
+    private nonisolated struct InstallBase: Codable, Equatable, Sendable {
+        static let contextKey = "installBase"
+        let location: GameLocation
+        let region: GameClientRegion
+
+        init?(_ game: Game) {
+            guard let location = game.location else { return nil }
+            self.location = location
+            self.region = game.clientRegion
+        }
+    }
+
+    private func alternateInstallBase(for game: Game, target: GameClientRegion) throws -> InstallBase? {
+        guard game.savedClientLocations[target] == nil else {
+            throw SchedulerError.invalidRequest(L10n.text("游戏正在使用或已保存该客户端"))
+        }
+        if game.state == .notInstalled { return nil }
+        guard [.installed, .updateAvailable, .launchFailed].contains(game.state),
+              target != game.clientRegion,
+              let base = InstallBase(game), base.location.bookmarkData != nil else {
+            throw SchedulerError.invalidRequest(L10n.text("游戏正在使用或已保存该客户端"))
+        }
+        return base
+    }
+
+    /// Capture a known region with the queued task so that replacing files in
+    /// the same folder cannot silently redirect a paused transfer.
+    internal func bindSophonRegion(in context: inout [String: String], game: Game, isInstall: Bool) throws {
+        let requested = try requestedSophonRegion(context, for: game.type)
+        if isInstall {
+            let target = requested ?? .cn
+            context[ScheduledTask.sophonRegionContextKey] = target.rawValue
+            let base = try alternateInstallBase(for: game, target: target)
+            context[InstallBase.contextKey] = try base.map { try JSONEncoder().encode($0).base64EncodedString() }
+            return
+        }
+
+        let observed: GameClientRegion
+        if game.clientRegion == .unknown, let location = game.location,
+           let access = try? gameRegistry.fileSystemRepository.acquireSecurityScopedAccess(location) {
+            defer { access.stop() }
+            let detected = GameClientRegion.inspect(game.type, at: access.url)
+            observed = detected.allowsMainlandConfirmation
+                && (!game.type.definition.requiresMainlandIdentityConfirmation || context["confirmedMainland"] == "true")
+                ? .cn : detected.region
+        } else {
+            observed = game.clientRegion
+        }
+        let bound = try matchingSophonRegion(requested: requested, evidence: [observed], for: game.type)
+        guard bound != .channel || context["recoveryOnly"] == "true" else {
+            throw SchedulerError.invalidRequest(L10n.text("此客户端暂不支持该下载操作"))
+        }
+        if let bound { context[ScheduledTask.sophonRegionContextKey] = bound.rawValue }
+    }
+
+    internal func sophonRegion(for game: Game, context: [String: String], directory: URL,
+                               transactionRegion: GameClientRegion? = nil, isInstall: Bool = false,
+                               recoveryOnly: Bool = false) throws -> GameClientRegion {
+        let requested = try requestedSophonRegion(context, for: game.type) ?? (isInstall ? .cn : nil)
+        let detected = GameClientRegion.inspect(game.type, at: directory)
+        let evidence = [isInstall ? .unknown : game.clientRegion, detected.region, transactionRegion ?? .unknown]
+        // Recovery transactions carry their own verified identity. An old
+        // rolled-back transaction can also finish with an empty directory.
+        if !isInstall, !recoveryOnly, transactionRegion == nil, detected.region == .unknown {
+            guard detected.allowsMainlandConfirmation, requested != .global, game.clientRegion != .global else {
+                throw SchedulerError.invalidRequest(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+            }
+        }
+        // The installer checks channel fields and any required confirmation
+        // before a legacy CN candidate can reach the official package source.
+        let region = try matchingSophonRegion(requested: requested, evidence: evidence, for: game.type) ?? .cn
+        guard region != .channel || isInstall || recoveryOnly else {
+            throw SchedulerError.invalidRequest(L10n.text("此客户端暂不支持该下载操作"))
+        }
+        guard region == .cn || context["confirmedMainland"] != "true" else {
+            throw SchedulerError.invalidRequest(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+        }
+        return region
+    }
+
+    private func requestedSophonRegion(_ context: [String: String], for type: GameType) throws -> GameClientRegion? {
+        guard let raw = context[ScheduledTask.sophonRegionContextKey] else { return nil }
+        guard let region = GameClientRegion(rawValue: raw) else {
+            throw SchedulerError.invalidRequest(L10n.text("此游戏暂不支持所选区服的下载操作"))
+        }
+        return try matchingSophonRegion(requested: region, evidence: [], for: type)
+    }
+
+    private func matchingSophonRegion(requested: GameClientRegion?, evidence: [GameClientRegion],
+                                     for type: GameType) throws -> GameClientRegion? {
+        let regions = Set((evidence + [requested].compactMap { $0 }).filter { $0 != .unknown })
+        guard requested != .unknown, regions.count <= 1 else {
+            throw SchedulerError.invalidRequest(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+        }
+        guard regions.allSatisfy({ type.officialGameID(for: $0) != nil }) else {
+            throw SchedulerError.invalidRequest(L10n.text("此游戏暂不支持所选区服的下载操作"))
+        }
+        return regions.first
+    }
+
     /// Predownload owns only the verified cache. In particular it must never
     /// invoke recovery or transition the installed game's business state.
     internal func runSophonPredownload(taskID: ScheduledTaskID, task: ScheduledTask) async throws {
@@ -36,7 +197,8 @@ extension TaskScheduler {
         let repository = gameRegistry.fileSystemRepository
         let access = try repository.acquireSecurityScopedAccess(location)
         defer { access.stop() }
-        let installer = SophonInstaller(session: sophonSession)
+        let integrityCache = await repository.appSupportDirectory().appendingPathComponent("IntegrityCache", isDirectory: true)
+        let installer = SophonInstaller(session: sophonSession, integrityCacheDirectory: integrityCache)
         let directoryLock = try await installer.acquireExclusiveAccess(destination: access.url)
         defer { directoryLock.release() }
         if access.resolvedLocation.requiresPersistenceUpdate(from: location) {
@@ -45,8 +207,12 @@ extension TaskScheduler {
         guard !(await installer.hasPendingTransaction(destination: access.url)) else {
             throw SchedulerError.recoveryRequired(L10n.text("游戏存在未完成的下载事务，请先恢复游戏文件"))
         }
+        let region = try sophonRegion(for: game, context: task.context, directory: access.url)
+        guard game.type.contentCapabilities(for: region).sophonPredownload else {
+            throw SchedulerError.invalidRequest(L10n.text("此游戏暂不支持预下载"))
+        }
         let result = try await installer.preDownload(
-            game: game.type, destination: access.url, confirmedMainland: confirmedMainland,
+            game: game.type, region: region, destination: access.url, confirmedMainland: confirmedMainland,
             expectedVersion: expectedVersion, holding: directoryLock
         ) { [weak self] progress in
             guard let self else { return }
@@ -71,9 +237,25 @@ extension TaskScheduler {
         if recoveryOnly && game.state != .gameUpdating {
             throw SchedulerError.invalidRequest(L10n.text("游戏没有需要恢复的下载事务"))
         }
+        let installBase: InstallBase?
         if isInstall {
-            guard game.state == .notInstalled else { throw SchedulerError.invalidRequest(L10n.text("游戏已定位，请使用更新")) }
+            let target = try requestedSophonRegion(task.context, for: game.type) ?? .cn
+            let expected: InstallBase?
+            if let encoded = task.context[InstallBase.contextKey] {
+                guard let data = Data(base64Encoded: encoded),
+                      let decoded = try? JSONDecoder().decode(InstallBase.self, from: data) else {
+                    throw SchedulerError.invalidRequest(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+                }
+                expected = decoded
+            } else {
+                expected = nil
+            }
+            guard try alternateInstallBase(for: game, target: target) == expected else {
+                throw SchedulerError.invalidRequest(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+            }
+            installBase = expected
         } else {
+            installBase = nil
             guard game.state == .installed || game.state == .updateAvailable || game.state == .launchFailed || game.state == .gameUpdating || game.state == .launching || game.state == .running else {
                 throw SchedulerError.invalidRequest(L10n.text("游戏正在运行或尚未定位，无法更新"))
             }
@@ -93,7 +275,7 @@ extension TaskScheduler {
             guard recoveryOnly || GameFileSystemRepository.matchesUpdateDownloadTarget(task.context, location: existing, using: gameRegistry.fileSystemRepository) else {
                 throw SchedulerError.invalidRequest(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
             }
-            if task.context["confirmedMainland"] == "true" {
+            if task.context["confirmedMainland"] == "true", !task.isClientConversion {
                 guard let raw = task.context["confirmedLocationBookmark"],
                       let confirmedBookmark = Data(base64Encoded: raw),
                       confirmedBookmark == existing.bookmarkData else {
@@ -105,7 +287,12 @@ extension TaskScheduler {
         let repository = gameRegistry.fileSystemRepository
         let access = try repository.acquireSecurityScopedAccess(location)
         defer { access.stop() }
-        let installer = SophonInstaller(session: sophonSession)
+        if isInstall {
+            try ensureIndependentInstallDirectory(access.url, game: game)
+        }
+        let integrityCache = await repository.appSupportDirectory().appendingPathComponent("IntegrityCache", isDirectory: true)
+        let installer = SophonInstaller(session: sophonSession, preDownloadAvailableBytes: sophonAvailableBytes,
+                                        integrityCacheDirectory: integrityCache)
         let directoryLock = try await installer.acquireExclusiveAccess(destination: access.url)
         defer { directoryLock.release() }
         // A first install can write directly into its target. A registered
@@ -117,42 +304,66 @@ extension TaskScheduler {
         }
         defer { withExtendedLifetime(initialInstallLease) {} }
         if !isInstall, access.resolvedLocation.requiresPersistenceUpdate(from: location) {
-            try await gameRegistry.updateResolvedLocation(id: gameID, location: access.resolvedLocation)
+            try await gameRegistry.updateResolvedLocation(id: gameID, location: access.resolvedLocation, replacing: location)
         }
-        let pendingTransaction = await installer.hasPendingTransaction(destination: access.url)
-        var preparedVersion: String?
+        if !isInstall {
+            let declared = try requestedClientConversion(task.context, game: game.type)
+            let pending = try await installer.pendingConversion(destination: access.url, game: game.type)
+                .map { ClientConversion(source: $0.source, target: $0.target) }
+            if let conversion = declared ?? pending {
+                guard declared != nil || recoveryOnly, pending == nil || pending == conversion else {
+                    throw SchedulerError.recoveryRequired(L10n.text("请在游戏设置中继续上次客户端转换"))
+                }
+                try await runClientConversion(taskID: taskID, task: task, game: game, conversion: conversion,
+                                              isResuming: pending != nil, access: access, installer: installer, holding: directoryLock)
+                return
+            }
+        }
+        let transactionRegion = try await installer.recoverableTransactionRegion(destination: access.url, game: game.type)
+        let pendingTransaction = transactionRegion != nil
+        let region = try sophonRegion(for: game, context: task.context, directory: access.url,
+                                      transactionRegion: transactionRegion, isInstall: isInstall, recoveryOnly: recoveryOnly)
+        var expectedUpdateVersion: String?
         var gameLease: UpdateInstallationAccess?
         defer { withExtendedLifetime(gameLease) {} }
         if !isInstall {
+            var waitingForLowSpace = false
             if !pendingTransaction && !recoveryOnly {
-                let prepared = try await installer.downloadUpdate(game: game.type, destination: access.url,
-                                                                  confirmedMainland: task.context["confirmedMainland"] == "true",
-                                                                  holding: directoryLock) { [weak self] progress in
-                    await self?.reportSophonProgress(progress, taskID: taskID)
+                do {
+                    let prepared = try await installer.downloadUpdate(game: game.type, region: region, destination: access.url,
+                                                                      confirmedMainland: task.context["confirmedMainland"] == "true",
+                                                                      holding: directoryLock) { [weak self] progress in
+                        await self?.reportSophonProgress(progress, taskID: taskID)
+                    }
+                    expectedUpdateVersion = prepared.version
+                } catch let error as SophonInstaller.UpdatePrefetchSpaceError {
+                    try Task.checkCancellation()
+                    expectedUpdateVersion = error.targetVersion
+                    waitingForLowSpace = true
                 }
-                preparedVersion = prepared.version
             }
             let lease = try await acquireUpdateInstallationAccess(taskID: taskID, gameID: gameID,
                                                                    location: access.resolvedLocation, directory: access.url,
-                                                                   didDownload: preparedVersion != nil)
+                                                                   didDownload: expectedUpdateVersion != nil && !waitingForLowSpace,
+                                                                   waitingForLowSpace: waitingForLowSpace)
             gameLease = lease
             try await gameRegistry.beginInstallingUpdate(id: gameID, holding: lease.directory)
         }
         var recoveredInstall: SophonInstallResult?
         var resumesForwardUpdate = false
         if pendingTransaction {
-            resumesForwardUpdate = try await installer.hasResumableUpdate(destination: access.url, game: game.type)
+            resumesForwardUpdate = try await installer.hasResumableUpdate(destination: access.url, game: game.type, region: region)
             guard !isInstall || !resumesForwardUpdate else {
                 throw SchedulerError.invalidRequest(L10n.text("所选目录存在未完成的更新，请先定位该游戏并继续更新"))
             }
             try await phase(taskID, resumesForwardUpdate ? "正在继续上次中断的更新" : "正在恢复上次中断的下载", progress: nil)
-            recoveredInstall = try await installer.recover(destination: access.url, game: game.type, holding: directoryLock)
+            recoveredInstall = try await installer.recover(destination: access.url, game: game.type, region: region, holding: directoryLock)
             if resumesForwardUpdate, let completed = recoveredInstall {
-                try await finishSophon(taskID: taskID, game: game, isInstall: false, directory: access.url, result: completed, installer: installer, holding: directoryLock)
+                try await finishSophon(taskID: taskID, game: game, region: region, isInstall: false, directory: access.url, result: completed, installer: installer, holding: directoryLock)
                 return
             }
             if let completed = recoveredInstall, isInstall {
-                try await finishSophon(taskID: taskID, game: game, isInstall: true, directory: access.url, result: completed, installer: installer, holding: directoryLock)
+                try await finishSophon(taskID: taskID, game: game, region: region, isInstall: true, directory: access.url, result: completed, installer: installer, holding: directoryLock, replacing: installBase?.location)
                 return
             }
         }
@@ -169,22 +380,22 @@ extension TaskScheduler {
             let isInstalled = game.type.firstExistingExecutable(at: access.url.path) != nil
             try await gameRegistry.transitionGame(id: gameID, to: isInstalled ? .installed : .notInstalled)
             if recoveredInstall != nil {
-                try await installer.finalizeCommittedInstall(destination: access.url, game: game.type, holding: directoryLock)
+                try await installer.finalizeCommittedInstall(destination: access.url, game: game.type, region: region, holding: directoryLock)
             }
             try await finish(taskID, state: .completed, outcome: "gameRecovered", error: nil,
                              recovery: nil, phase: isInstalled ? "游戏文件已恢复" : "未完成的安装已回滚")
             return
         }
-        guard (recoveryOnly && resumesForwardUpdate) || (isInstall ? game.type.definition.contentCapabilities.sophonInstall
-                        : game.type.definition.contentCapabilities.sophonUpdate) else {
+        let capabilities = game.type.contentCapabilities(for: region)
+        guard (recoveryOnly && resumesForwardUpdate) || (isInstall ? capabilities.sophonInstall : capabilities.sophonUpdate) else {
             throw SchedulerError.invalidRequest(L10n.text("此游戏暂不支持该下载操作"))
         }
         let result: SophonInstallResult
         do {
             let mode: SophonInstallMode = isInstall ? .install :
                 (task.context["confirmedMainland"] == "true" ? .updateConfirmedMainland : .update)
-            result = try await installer.run(game: game.type, destination: access.url,
-                                             mode: mode, holding: directoryLock, expectedUpdateVersion: preparedVersion) { [weak self] progress in
+            result = try await installer.run(game: game.type, region: region, destination: access.url,
+                                             mode: mode, holding: directoryLock, expectedUpdateVersion: expectedUpdateVersion) { [weak self] progress in
                 guard let self else { return }
                 await self.reportSophonProgress(progress, taskID: taskID)
             }
@@ -196,7 +407,96 @@ extension TaskScheduler {
             }
             throw error
         }
-        try await finishSophon(taskID: taskID, game: game, isInstall: isInstall, directory: access.url, result: result, installer: installer, holding: directoryLock)
+        try await finishSophon(taskID: taskID, game: game, region: region, isInstall: isInstall, directory: access.url, result: result, installer: installer, holding: directoryLock, replacing: installBase?.location)
+    }
+
+    private func runClientConversion(taskID: ScheduledTaskID, task: ScheduledTask, game: Game, conversion: ClientConversion,
+                                     isResuming: Bool, access: SecurityScopedAccess, installer: SophonInstaller,
+                                     holding directoryLock: SophonDirectoryLock) async throws {
+        if task.isClientConversion { try validateClientConversion(conversion, game: game, context: task.context) }
+        let confirmedLegacy = isConfirmedLegacyConversion(conversion, game: game, context: task.context)
+        var completedVersionWithoutReceipt: String?
+        if !isResuming {
+            let identity = GameClientRegion.inspect(game.type, at: access.url.resolvingSymlinksInPath())
+            if [.gameUpdating, .installed].contains(game.state), game.clientRegion == conversion.target, identity.region == conversion.target,
+               let version = identity.installedVersion, version == game.version {
+                completedVersionWithoutReceipt = version
+            }
+            let sourceMatches = (game.clientRegion == conversion.source && identity.region == conversion.source)
+                || (confirmedLegacy && identity.allowsMainlandConfirmation)
+            guard !(await installer.hasPendingTransaction(destination: access.url)),
+                  completedVersionWithoutReceipt != nil || sourceMatches else {
+                throw SchedulerError.invalidRequest(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+            }
+        }
+
+        let lease = try await acquireUpdateInstallationAccess(taskID: taskID, gameID: game.id,
+            location: access.resolvedLocation, directory: access.url, didDownload: false)
+        defer { withExtendedLifetime(lease) {} }
+        guard let current = await gameRegistry.getGame(by: game.id),
+              let location = current.location, location.bookmarkData == access.resolvedLocation.bookmarkData,
+              location.bookmarkVersion == access.resolvedLocation.bookmarkVersion,
+              location.lastKnownPath == access.resolvedLocation.lastKnownPath,
+              current.clientRegion == conversion.source || current.clientRegion == .unknown && conversion.source == .cn && (confirmedLegacy || isResuming)
+                  || ((isResuming || completedVersionWithoutReceipt != nil) && current.clientRegion == conversion.target) else {
+            throw SchedulerError.invalidRequest(L10n.text("当前游戏目录的区服或状态已变化，请重新检查。"))
+        }
+        let restoreState: GameBusinessState = current.state == .updateAvailable ? .updateAvailable : .installed
+        if current.clientRegion != conversion.target {
+            try await gameRegistry.beginInstallingUpdate(id: game.id, holding: lease.directory)
+        }
+
+        do {
+            let version: String
+            if let completedVersionWithoutReceipt {
+                version = completedVersionWithoutReceipt
+            } else {
+                let result = try await installer.convert(game: game.type, from: conversion.source, to: conversion.target,
+                                                         destination: access.url, confirmedMainland: confirmedLegacy,
+                                                         holding: directoryLock) { [weak self] progress in
+                    await self?.reportSophonProgress(progress, taskID: taskID)
+                }
+                version = result.version
+            }
+            _ = try await gameRegistry.commitClientConversion(id: game.id, from: conversion.source, to: conversion.target,
+                                                             version: version, location: location)
+            if completedVersionWithoutReceipt == nil {
+                try await installer.finalizeConversion(destination: access.url, game: game.type, from: conversion.source,
+                                                       to: conversion.target, holding: directoryLock)
+            }
+            if await gameRegistry.getGame(by: game.id)?.state == .gameUpdating {
+                try await gameRegistry.transitionGame(id: game.id, to: .installed)
+            }
+        } catch {
+            // A staged download with no journal has not changed the live tree.
+            // Once a journal exists, keep the game blocked until it is resumed.
+            if !(await installer.hasPendingTransaction(destination: access.url)),
+               let latest = await gameRegistry.getGame(by: game.id), latest.clientRegion == current.clientRegion,
+               latest.clientRegion != conversion.target,
+               latest.state == .gameUpdating, latest.location == location {
+                try await gameRegistry.transitionGame(id: game.id, to: restoreState)
+            }
+            throw error
+        }
+        try await finish(taskID, state: .completed, outcome: "clientConverted", error: nil, recovery: nil,
+                         phase: "游戏客户端已转换")
+    }
+
+    private func ensureIndependentInstallDirectory(_ target: URL, game: Game) throws {
+        let repository = gameRegistry.fileSystemRepository
+        let targetPath = target.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        for saved in game.savedClientLocations.values where saved.bookmarkData != nil {
+            let access = try? repository.acquireSecurityScopedAccess(saved)
+            defer { access?.stop() }
+            let savedURL = access?.url ?? saved.lastKnownPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            guard let savedURL else { continue }
+            let savedPath = savedURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+            let commonLength = min(targetPath.count, savedPath.count)
+            let commonPath = zip(targetPath.prefix(commonLength), savedPath.prefix(commonLength))
+            if commonPath.allSatisfy({ $0.0.caseInsensitiveCompare($0.1) == .orderedSame }) {
+                throw SchedulerError.invalidRequest(L10n.text("请选择与现有客户端分开的空目录"))
+            }
+        }
     }
 
     /// An update may read the live tree while filling its private cache.
@@ -208,7 +508,7 @@ extension TaskScheduler {
     }
 
     internal func acquireUpdateInstallationAccess(taskID: ScheduledTaskID, gameID: String, location: GameLocation, directory: URL,
-                                                  didDownload: Bool) async throws -> UpdateInstallationAccess {
+                                                  didDownload: Bool, waitingForLowSpace: Bool = false) async throws -> UpdateInstallationAccess {
         let lifecycle = "game:\(gameID):lifecycle"
         let support = await gameRegistry.fileSystemRepository.appSupportDirectory()
         try await checkUpdateSessionRecovery([gameID])
@@ -249,7 +549,10 @@ extension TaskScheduler {
                 return UpdateInstallationAccess(game: lease, directory: directoryLease)
             }
             if !reportedWait {
-                let phaseText = didDownload ? ScheduledTask.sophonWaitingForGameExitPhaseDescription : "等待游戏退出后安装"
+                let phaseText: String
+                if waitingForLowSpace { phaseText = ScheduledTask.sophonLowSpaceWaitingForGameExitPhaseDescription }
+                else if didDownload { phaseText = ScheduledTask.sophonWaitingForGameExitPhaseDescription }
+                else { phaseText = "等待游戏退出后安装" }
                 try await phase(taskID, phaseText, progress: didDownload ? 1 : nil)
                 reportedWait = true
             }
@@ -279,6 +582,7 @@ extension TaskScheduler {
             // interrupt a commit that has already begun.
             task.phaseDescription = progress.message
             task.progress = progress.fractionCompleted
+            task.downloadProgress = nil
             task.revision += 1
             tasks[taskID] = task
             emit(task, persistence: .memoryOnly)
@@ -290,12 +594,13 @@ extension TaskScheduler {
         try? await phase(taskID, progress.message, progress: progress.fractionCompleted, downloadProgress: download)
     }
 
-    private func finishSophon(taskID: ScheduledTaskID, game: Game, isInstall: Bool,
+    private func finishSophon(taskID: ScheduledTaskID, game: Game, region: GameClientRegion, isInstall: Bool,
                               directory: URL, result: SophonInstallResult, installer: SophonInstaller,
-                              holding directoryLock: SophonDirectoryLock) async throws {
+                              holding directoryLock: SophonDirectoryLock, replacing expectedLocation: GameLocation? = nil) async throws {
         if isInstall {
             do {
-                _ = try await gameRegistry.locateGame(type: game.type, selectedURL: directory, installedVersion: result.version)
+                _ = try await gameRegistry.locateGame(type: game.type, selectedURL: directory, installedVersion: result.version,
+                                                      clientRegion: region, replacing: expectedLocation)
             } catch {
                 throw SchedulerError.recoveryRequired(L10n.text("游戏文件已下载，但目录登记失败。请在主窗口定位该目录：%@", String(describing: error.localizedDescription)))
             }
@@ -304,18 +609,18 @@ extension TaskScheduler {
             try await gameRegistry.updateGameVersion(id: game.id, version: result.version)
             try await gameRegistry.transitionGame(id: game.id, to: .installed)
             do {
-                let cleanupWarnings = try await installer.finalizeCommittedUpdate(destination: directory, game: game.type, holding: directoryLock)
+                let cleanupWarnings = try await installer.finalizeCommittedUpdate(destination: directory, game: game.type, region: region, holding: directoryLock)
                 for warning in cleanupWarnings {
                     await logWriter.warning(warning, module: "SophonInstaller")
                 }
             } catch {
                 // A retained receipt must continue to block launch and expose
                 // the resume action if final cleanup could not be confirmed.
-                try? await gameRegistry.transitionGame(id: game.id, to: .gameUpdating)
+                _ = try? await gameRegistry.transitionGame(id: game.id, to: .gameUpdating)
                 throw error
             }
         } else {
-            try await installer.finalizeCommittedInstall(destination: directory, game: game.type, holding: directoryLock)
+            try await installer.finalizeCommittedInstall(destination: directory, game: game.type, region: region, holding: directoryLock)
         }
         let isRecovery = tasks[taskID]?.context["recoveryOnly"] == "true"
         try await finish(taskID, state: .completed, outcome: isInstall ? "gameInstalled" : (isRecovery ? "gameRecovered" : "gameUpdated"),

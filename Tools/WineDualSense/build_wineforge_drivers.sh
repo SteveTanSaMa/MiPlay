@@ -12,10 +12,21 @@ winecompat_prepare wineforge "${1:-}" "${2:-}" "${MIPLAY_DUALSENSE_BUILD_OUTPUT:
 python3 "$tool_dir/verify_dinput_abi.py" --runtime-tag "$runtime_tag" --stock "$input_stock"
 winecompat_extract
 install -m 644 "$tool_dir/dualsense_bt.h" "$source_dir/dlls/winecoreaudio.drv/dualsense_bt.h"
-git -C "$source_dir" apply "$project_dir/Tools/WineAudio/wineforge-follow-default-output.patch"
+git -C "$source_dir" apply "$(winecompat_audio_follow_patch)"
 # The bridge transport and DInput report conversion are unchanged across the two builds.
 git -C "$source_dir" apply "$tool_dir/native-dualsense-dinput-reports.patch"
 git -C "$source_dir" apply "$tool_dir/wineforge-native-dualsense.patch"
+git -C "$source_dir" apply "$tool_dir/native-dualsense-endpoint-lookup.patch"
+git -C "$source_dir" apply "$tool_dir/native-dualsense-control-retry.patch"
+git -C "$source_dir" apply "$tool_dir/native-dualsense-endpoint-count.patch"
+git -C "$source_dir" apply "$tool_dir/native-dualsense-pad-reconnect.patch"
+git -C "$source_dir" apply "$tool_dir/native-dualsense-pcm-handshake.patch"
+python3 "$tool_dir/test_control.py" --source-root "$source_dir"
+python3 "$tool_dir/test_reconnect.py" --source-root "$source_dir"
+python3 "$tool_dir/test_endpoint_enumeration.py"
+clang -fsanitize=address,undefined "$tool_dir/test_standby.c" -framework CoreAudio \
+    -framework AudioToolbox -framework CoreFoundation -o "$work_dir/test_standby"
+"$work_dir/test_standby"
 python3 "$tool_dir/test_dinput.py" --source-root "$source_dir"
 
 sdl_include="${MIPLAY_SDL2_INCLUDE:-/opt/homebrew/opt/sdl2/include/SDL2}"

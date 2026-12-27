@@ -11,7 +11,7 @@ fi
 winecompat_prepare wineforge "${1:-}" "${2:-}" "" audio
 stock="$stock_unix/winecoreaudio.so"
 winecompat_extract
-git -C "$source_dir" apply "$tool_dir/wineforge-follow-default-output.patch"
+git -C "$source_dir" apply "$(winecompat_audio_follow_patch)"
 
 winecompat_configure 14.0 --with-coreaudio --without-sdl
 winecompat_make dlls/winecoreaudio.drv/winecoreaudio.so

@@ -14,9 +14,8 @@ public actor VersionChecker {
     /// Official HoyoPlay branch metadata used for version notifications.
     /// The response contains the latest channel branch for all supported
     /// mainland games; it is not a game-file update manifest.
-    public static let defaultRemoteManifestURL = URL(
-        string: "https://hyp-api.mihoyo.com/hyp/hyp-connect/api/getGameBranches?launcher_id=jGHBHlcOq1&language=zh-cn"
-    )!
+    public static let defaultRemoteManifestURL = GameClientRegion.cn.hoyoPlayBranchesURL()!
+    public static let defaultGlobalRemoteManifestURL = GameClientRegion.global.hoyoPlayBranchesURL()!
 
     private struct RemoteVersionEvidence: Sendable {
         let version: String
@@ -27,6 +26,7 @@ public actor VersionChecker {
     private let networkProvider: NetworkDownloadProvider
     private let logWriter: LogWriter
     private let remoteManifestURL: URL?
+    private let globalRemoteManifestURL: URL?
     private let injectedLatestVersions: [GameType: String]
     private let injectedLatestChannels: [GameType: String]
     private let integrityManifests: [GameType: FileIntegrityVerifier.Manifest]
@@ -37,6 +37,7 @@ public actor VersionChecker {
         networkProvider: NetworkDownloadProvider,
         logWriter: LogWriter,
         remoteManifestURL: URL? = nil,
+        globalRemoteManifestURL: URL? = VersionChecker.defaultGlobalRemoteManifestURL,
         latestVersions: [GameType: String] = [:],
         latestChannels: [GameType: String] = [:],
         integrityManifests: [GameType: FileIntegrityVerifier.Manifest] = [:],
@@ -46,6 +47,7 @@ public actor VersionChecker {
         self.networkProvider = networkProvider
         self.logWriter = logWriter
         self.remoteManifestURL = remoteManifestURL
+        self.globalRemoteManifestURL = globalRemoteManifestURL
         self.injectedLatestVersions = latestVersions
         self.injectedLatestChannels = latestChannels
         self.integrityManifests = integrityManifests
@@ -67,7 +69,7 @@ public actor VersionChecker {
                 throw VersionError.bookmarkRefreshRequired(L10n.text("缺少 GameRegistry 提交边界"))
             }
             do {
-                try await gameRegistry.updateResolvedLocation(id: game.id, location: access.resolvedLocation)
+                try await gameRegistry.updateResolvedLocation(id: game.id, location: access.resolvedLocation, replacing: location)
             } catch {
                 throw VersionError.bookmarkRefreshPersistenceFailed(error.localizedDescription)
             }
@@ -76,7 +78,8 @@ public actor VersionChecker {
             for: game.type,
             installPath: access.url.path,
             gameID: game.id,
-            locationRevision: access.resolvedLocation.bookmarkVersion,
+            checkedLocation: access.resolvedLocation,
+            registeredRegion: game.clientRegion,
             fileVerification: fileVerification,
             verificationProgress: verificationProgress
         )
@@ -98,7 +101,8 @@ public actor VersionChecker {
             for: gameType,
             installPath: installPath,
             gameID: nil,
-            locationRevision: nil,
+            checkedLocation: nil,
+            registeredRegion: nil,
             fileVerification: fileVerification,
             verificationProgress: verificationProgress
         )
@@ -108,7 +112,8 @@ public actor VersionChecker {
         for gameType: GameType,
         installPath: String,
         gameID: String?,
-        locationRevision: Int?,
+        checkedLocation: GameLocation?,
+        registeredRegion: GameClientRegion?,
         fileVerification: Bool,
         verificationProgress: (@Sendable (Double) async throws -> Void)?
     ) async throws -> VersionCheckResult {
@@ -123,18 +128,52 @@ public actor VersionChecker {
             result: "inProgress",
             messageCode: "metadata.version_check_started"
         ))
+        let directory = URL(fileURLWithPath: installPath, isDirectory: true)
+        let identity = GameClientRegion.inspect(gameType, at: directory)
+        let installedRegion = identity.region
+        let region: GameClientRegion
+        if installedRegion == .unknown,
+           registeredRegion == nil || (registeredRegion == .unknown && (
+                identity.allowsMainlandConfirmation || injectedLatestVersions[gameType] != nil
+           )) {
+            // The test/migration path and legacy unlabelled official CN
+            // installations still use the pre-existing version source.
+            region = .cn
+        } else {
+            region = installedRegion
+        }
+        let manifest = region == .cn ? integrityManifests[gameType] : nil
         let evidence = try await readLocalEvidence(
             for: gameType,
             installPath: installPath,
             gameID: gameID,
-            locationRevision: locationRevision,
+            locationRevision: checkedLocation?.bookmarkVersion,
+            integrityManifest: manifest,
             fileVerification: fileVerification,
             verificationProgress: verificationProgress
         )
-        let remote = try await fetchLatestVersion(for: gameType)
+        let matchesRegistration = registeredRegion == nil || registeredRegion == .unknown || registeredRegion == installedRegion
+        let hasExplicitLegacyVersion = registeredRegion == nil && injectedLatestVersions[gameType] != nil
+        if matchesRegistration, region == .channel, !hasExplicitLegacyVersion {
+            return VersionCheckResult(
+                outcome: .unknown, currentVersion: nil, latestVersion: nil,
+                updateAvailable: false, localEvidence: evidence,
+                conflictDetails: [L10n.text("请通过对应的 B 服启动器检查更新")],
+                checkedLocation: checkedLocation
+            )
+        }
+        guard matchesRegistration, gameType.officialGameID(for: region) != nil || hasExplicitLegacyVersion else {
+            return VersionCheckResult(
+                outcome: matchesRegistration ? .unknown : .versionEvidenceConflict, currentVersion: nil, latestVersion: nil,
+                updateAvailable: false, localEvidence: evidence,
+                conflictDetails: [L10n.text("无法确定游戏客户端的官方更新渠道，请重新定位游戏目录")],
+                checkedLocation: checkedLocation
+            )
+        }
+        let remote = try await fetchLatestVersion(for: gameType, region: region)
         var conflicts: [String] = []
 
-        if let manifest = integrityManifests[gameType] {
+        if let manifest {
             // A manifest strengthens the version result, but its absence does
             // not make a valid config.ini comparison impossible. Full file
             // integrity remains a separate capability.
@@ -208,7 +247,8 @@ public actor VersionChecker {
                 latestVersion: remote.version,
                 updateAvailable: false,
                 localEvidence: evidence,
-                conflictDetails: conflicts
+                conflictDetails: conflicts,
+                checkedLocation: checkedLocation
             )
         }
 
@@ -229,7 +269,9 @@ public actor VersionChecker {
             currentVersion: evidence.gameVersion,
             latestVersion: remote.version,
             updateAvailable: updateAvailable,
-            localEvidence: evidence
+            localEvidence: evidence,
+            checkedLocation: checkedLocation,
+            detectedRegion: installedRegion
         )
     }
 
@@ -238,6 +280,7 @@ public actor VersionChecker {
         installPath: String,
         gameID: String?,
         locationRevision: Int?,
+        integrityManifest: FileIntegrityVerifier.Manifest?,
         fileVerification: Bool,
         verificationProgress: (@Sendable (Double) async throws -> Void)?
     ) async throws -> LocalEvidence {
@@ -261,9 +304,10 @@ public actor VersionChecker {
             throw VersionError.fileReadFailed(error.localizedDescription)
         }
 
-        guard let text = String(data: data, encoding: .utf8) else {
+        guard var text = String(data: data, encoding: .utf8) else {
             throw VersionError.versionParseFailed(L10n.text("config.ini 不是有效 UTF-8"))
         }
+        if text.hasPrefix("\u{feff}") { text.removeFirst() }
 
         var general: [String: String] = [:]
         var configFields: [ConfigIniField] = []
@@ -273,14 +317,19 @@ public actor VersionChecker {
             if line.isEmpty || line.hasPrefix(";") || line.hasPrefix("#") { continue }
             if line.hasPrefix("[") && line.hasSuffix("]") {
                 section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                if section.caseInsensitiveCompare("General") == .orderedSame { section = "General" }
                 continue
             }
             guard !section.isEmpty, let separator = line.firstIndex(of: "=") else { continue }
-            let key = String(line[..<separator]).trimmingCharacters(in: .whitespaces)
+            let field = String(line[..<separator]).trimmingCharacters(in: .whitespaces)
+            let key = section == "General" ? field.lowercased() : field
             let value = String(line[line.index(after: separator)...])
                 .trimmingCharacters(in: .whitespaces)
             configFields.append(ConfigIniField(section: section, key: key, value: value))
             if section == "General", ["game_version", "channel", "sub_channel", "cps", "sdk_version"].contains(key) {
+                guard general[key] == nil else {
+                    throw VersionError.versionParseFailed(L10n.text("config.ini 包含重复字段：%@", key))
+                }
                 general[key] = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
             }
         }
@@ -298,7 +347,7 @@ public actor VersionChecker {
         // 逐文件 MD5 校验在两种情况下执行：显式请求（用户在设置里点"校验文件
         // 完整性"）或配置了校验清单。常规版本检查只比较声明版本，避免每次
         // 启动都全量扫盘（原神 2743 个条目 ≈ 4.5 分钟 I/O）。
-        let performsFileVerification = fileVerification || integrityManifests[gameType] != nil
+        let performsFileVerification = fileVerification || integrityManifest != nil
         let pkgValidationErrors = performsFileVerification
             ? try await validatePkgVersionEntries(
                 at: URL(fileURLWithPath: installPath, isDirectory: true),
@@ -309,7 +358,7 @@ public actor VersionChecker {
         let mapping: PkgVersionMappingStatus
         if entries.isEmpty {
             mapping = .notPresent
-        } else if let manifest = integrityManifests[gameType], !manifest.files.isEmpty,
+        } else if let manifest = integrityManifest, !manifest.files.isEmpty,
                   pkgValidationErrors.isEmpty,
                   entries.allSatisfy({ entry in
                       guard manifest.files[entry.remoteName] != nil else { return false }
@@ -452,18 +501,27 @@ public actor VersionChecker {
         return errors.sorted { $0.0 < $1.0 }.map(\.1)
     }
 
-    private func fetchLatestVersion(for gameType: GameType) async throws -> RemoteVersionEvidence {
+    private func fetchLatestVersion(for gameType: GameType, region: GameClientRegion) async throws -> RemoteVersionEvidence {
         if let injected = injectedLatestVersions[gameType] {
             guard isVersion(injected) else { throw VersionError.versionParseFailed(injected) }
             return RemoteVersionEvidence(version: injected, channel: injectedLatestChannels[gameType])
         }
-        guard let remoteManifestURL else {
+        let manifestURL = region == .global ? globalRemoteManifestURL : remoteManifestURL
+        guard let manifestURL, let gameID = gameType.officialGameID(for: region) else {
             throw VersionError.apiUnavailable(L10n.text("未配置官方版本 manifest"))
         }
         do {
-            let data = try await networkProvider.requestData(from: remoteManifestURL)
-            if let branchesResponse = try? JSONDecoder().decode(HoyoPlayBranchesResponse.self, from: data),
-               let branch = branchesResponse.data.gameBranches.first(where: { $0.game.id == gameType.definition.mainlandGameID }) {
+            let data = try await networkProvider.requestData(from: manifestURL)
+            if let branchesResponse = try? JSONDecoder().decode(HoyoPlayBranchesResponse.self, from: data) {
+                let expectedBiz = region == .global ? gameType.definition.globalBiz : gameType.definition.mainlandBiz
+                let branches = branchesResponse.data.gameBranches.filter { $0.game.id == gameID }
+                guard branchesResponse.retcode == nil || branchesResponse.retcode == 0,
+                      branches.count == 1, let branch = branches.first,
+                      branch.game.biz == expectedBiz || (region == .cn && branch.game.biz == nil),
+                      branch.main.branch == nil || branch.main.branch == "main" else {
+                    throw VersionError.apiUnavailable(L10n.text("manifest 中没有 %@",
+                                                                String(describing: gameType.rawValue)))
+                }
                 guard isVersion(branch.main.tag) else {
                     throw VersionError.versionParseFailed(branch.main.tag)
                 }
@@ -591,6 +649,7 @@ private actor VerificationProgressReporter {
 }
 
 nonisolated private struct HoyoPlayBranchesResponse: Decodable, Sendable {
+    let retcode: Int?
     let data: HoyoPlayBranchesData
 }
 
@@ -609,8 +668,10 @@ nonisolated private struct HoyoPlayBranch: Decodable, Sendable {
 
 nonisolated private struct HoyoPlayGame: Decodable, Sendable {
     let id: String
+    let biz: String?
 }
 
 nonisolated private struct HoyoPlayMainBranch: Decodable, Sendable {
     let tag: String
+    let branch: String?
 }

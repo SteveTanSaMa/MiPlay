@@ -17,6 +17,14 @@ extension LibraryViewModel {
         return WinePreparationFailurePresentation.message(startupFailure)
     }
 
+    var firstRunWineProgress: OperationProgressPresentation? {
+        guard isPreparingStartup, startupFailureDetail == nil else { return nil }
+        return .init(title: L10n.text(startupWinePhase ?? "正在准备…"),
+                     fraction: startupProgress,
+                     transfer: startupWineTransfer.flatMap(OperationProgressPresentation.Transfer.init),
+                     state: startupOperationState)
+    }
+
     var startupOperationProgress: OperationProgressPresentation? {
         guard isPreparingStartup, startupFailureDetail == nil else { return nil }
         let phase = startupFailure == nil ? startupDetail : "Checking the Wine environment"
@@ -48,7 +56,12 @@ extension LibraryViewModel {
 
     var primaryDetail: String? {
         guard !isPreparingStartup else { return nil }
-        if let launchProgress { return launchProgress.phase }
+        if launchProgress != nil, let progress = primaryOperationProgress {
+            let percentage = progress.fraction?.formatted(
+                .percent.precision(.fractionLength(0)).rounded(rule: .down).locale(L10n.locale)
+            )
+            return [progress.title, percentage].compactMap { $0 }.joined(separator: " · ")
+        }
         if selectedRecoveryRecord != nil { return nil }
         if selectedGame?.state == .gameUpdating || primaryButtonState.action == .resumeDownload, let id = selectedGameId,
            let task = gameDownloadTasks[id], !GameDownloadPresentation.isActive(task) {

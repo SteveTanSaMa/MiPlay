@@ -47,3 +47,6 @@ References/Mingora/
 # Independent fork checkouts used as MiPlay references
 References/dxmt/
 References/lsfg/
+
+# Locally prepared OptiScaler experiment
+RuntimeAssets/ZZZ-MetalFX-308613e/

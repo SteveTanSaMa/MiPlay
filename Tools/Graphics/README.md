@@ -2,7 +2,7 @@
 
 游戏设置中的“图形后端”支持 DXMT 与 GPTK（D3DMetal），下次启动生效。旧设置默认 DXMT；组件版本由所有游戏共用，后端选择按游戏单独保存。选择后立即启动，会等待该游戏的设置保存完成。
 
-“图形组件”设置内分别管理 DXMT 与 GPTK。用版本菜单切换本地已安装的组件，并通过下载链接和导入按钮添加新版。组件版本不会自动更新。
+“通用”设置内分别提供 DXMT、GPTK、LSFG 三个分组，各只有“版本、下载、导入”三行。版本下拉菜单切换本地已安装／已导入版本；每游戏页面只保留图形后端及插帧参数。下载行均为外部链接，不在设置页获取版本列表或直接下载安装。组件版本不会自动更新。
 
 ## DirectX 12（实验性）
 
@@ -10,7 +10,7 @@
 
 依据 [YAAGL main 的 780ef1a（2026-11-19）](https://github.com/yaagl/yet-another-anime-game-launcher/blob/780ef1a12dc52432c6f86f0247c0991a724003c7/src/clients/mhy/nap/program-launch-game.ts#L48-L58)，开启时将 `-use-d3d12` 作为游戏参数传给绝区零，位于 Steam 存根的游戏路径之后。关闭时只省略此参数，不写游戏配置，也不强制 D3D11。该版本仅绝区零声明 `supportsD3d12`；原神与崩铁不显示开关，忽略这项启动参数。设置结构仍按游戏保存，后续有明确支持的新游戏可在启动 profile 中加入参数。
 
-DXMT 面向 D3D10/11，因此 DX12 必须使用 GPTK；GPTK 会沿用现有的每游戏隔离部署与退出恢复，D3D12 DLL 和 Unix bridge 由已导入的组件提供。本机 GPTK 4.0b3 的 D3D12 文件、链接与导出已做只读检查；这不代表 DX12 设备创建或游戏渲染已经实测。YAAGL 将 DX12 能力标记在专用 Wine 11.17＋GPTK 4.0b2 发行版上，MiPlay 当前基础 Wine 11.0＋导入组件的实际 DX12 游戏兼容性仍需实机确认，不能仅凭版本号推断。
+DXMT 面向 D3D10/11，因此 DX12 必须使用 GPTK；GPTK 会沿用现有的每游戏隔离部署与退出恢复，D3D12 DLL 和 Unix bridge 由已导入的组件提供。LSFG 继续仅在 DXMT 下生效。本机 GPTK 4.0b4 的 D3DMetal 版本号和 Apple 框架签名已核对；这不代表 DX12 设备创建或游戏渲染已经实测。YAAGL 将 DX12 能力标记在专用 Wine 11.17＋GPTK 4.0b2 发行版上，MiPlay 当前基础 Wine 11.0＋导入组件的实际 DX12 游戏兼容性仍需实机确认，不能仅凭版本号推断。
 
 ## 组件目录与更新
 
@@ -31,17 +31,17 @@ DXMT 面向 D3D10/11，因此 DX12 必须使用 GPTK；GPTK 会沿用现有的�
         └── Apple 提供的版本与说明文档
 ```
 
-首次从随包 `RuntimeAssets/dxmt` 初始化 DXMT。用户导入新版本后，更新 MiPlay 不会覆盖其选择。导入校验架构、完整文件和链接清单及哈希，完成后才原子切换当前版本；失败保留原选择。旧版保留，可在版本菜单中切换。请重新导入完整组件来更新，不要直接覆盖哈希目录中的文件。
+首次从随包 `RuntimeAssets/dxmt` 初始化 DXMT；GPTK 在用户尚未选择任何 GPTK 版本时，从随包 `RuntimeAssets/gptk` 导入内置种子。用户导入新版本后，更新 MiPlay 不会覆盖其选择。导入校验架构、完整文件和链接清单及哈希，完成后才原子切换当前版本；失败保留原选择。旧版保留，可在版本菜单中切换。请重新导入完整组件来更新，不要直接覆盖哈希目录中的文件。
 
 - **DXMT：** 选择解压后的完整目录。支持 Yaagl 的平坦目录及 `x86_64-windows`／`x86_64-unix` 布局，NVAPI／NGX 如有提供必须配套。
-- **GPTK：** 从 [Apple Developer 下载页面](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit) 下载，导入整套 GPTK `.dmg`、内层 Evaluation environment `.dmg`，或解压后的 `redist/lib`。镜像只读挂载，导入后只卸载 MiPlay 自己的挂载点；用户原有挂载保持不动。Apple 二进制不加入 MiPlay 仓库。
+- **GPTK：** 从 [Apple Developer 下载页面](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit) 下载，导入整套 GPTK `.dmg`、内层 Evaluation environment `.dmg`，或解压后的 `redist/lib`。镜像只读挂载，导入后只卸载 MiPlay 自己的挂载点；用户原有挂载保持不动。导入后只从 MiPlay 私有快照的 D3DMetal 框架和 `libd3dshared.dylib` 移除下载隔离标记，源文件与 Apple 签名保持不动。本仓库内置 GPTK 4.0 beta 4 的 x86_64 运行组件；Apple 授权仅允许非商业分发，原始 `License.rtf` 与 `Acknowledgements.rtf` 随组件保留。
 
 导入和切换版本只写组件目录，不改正在使用的 Wine 或游戏。暂不自动追踪上游最新版，由用户决定何时更新和回退。
 
 ## 下载、版本切换与内置回退
 
-- **DXMT：** 下载链接打开 [GitHub Releases](https://github.com/3Shain/dxmt/releases)，下载并解压后，通过“导入”选择完整组件目录。版本菜单列出已安装版本，内置快照标注“内置”，选择即可回退；即使先导入其它版本，内置快照也会补齐，不覆盖当前选择。
-- **GPTK：** 下载链接直接打开 [Apple Developer 下载页面](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit)。登录 Apple 账号并下载后，导入完整或内层 DMG，也可选择组件目录。MiPlay 不接收 Apple 账号凭据；版本菜单可切回先前导入的版本。
+- **DXMT：** 下载链接打开 [GitHub Releases](https://github.com/3Shain/dxmt/releases)，下载并解压后，通过“导入”选择完整组件目录。导入后只从 MiPlay 私有快照的 `winemetal.so` 移除下载隔离标记，源文件保持原样，确保 macOS 能加载这个原生桥接库。版本菜单列出已安装版本，内置快照标注“内置”，选择即可回退；即使先导入其它版本，内置快照也会补齐，不覆盖当前选择。
+- **GPTK：** 下载链接直接打开 [Apple Developer 下载页面](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit)。登录 Apple 账号并下载后，导入完整或内层 DMG，也可选择组件目录。MiPlay 不接收 Apple 账号凭据；没有用户选择时自动使用随包 `RuntimeAssets/gptk`（4.0 beta 4），用户导入版本始终优先，版本菜单可切回先前导入的版本。
 - **LSFG：** 下载链接打开 [Lossless Scaling 的 Steam 页面](https://store.steampowered.com/app/993090/Lossless_Scaling/)。导入 `lsfg-vk.dll` 后，从 DLL 的 PE 版本资源读取版本号并显示于版本菜单；文件未提供版本时明确显示缺失，同版本的不同文件用短内容标识区分。历史文件保留在 `LSFG/Shaders/<sha256>/`，切换时重新验证后才原子更新当前选择，失败保持旧版本，运行中的游戏继续使用原文件。
 
 三个分组均使用相同的三行布局。没有额外的在线版本行、下载进度行、文件夹按钮或独立回退按钮；切换版本由下拉菜单完成。设置页不会自动请求上游网站。
@@ -93,7 +93,7 @@ Run on an otherwise idle GPU with an Apple evaluation environment mounted:
 
 ```sh
 python3 Tools/Graphics/test_backends.py \
-  --gptk '/Volumes/Evaluation environment for Windows games 4.0 beta 3/redist/lib' \
+  --gptk '/Volumes/Evaluation environment for Windows games 4.0 beta 4/redist/lib' \
   --output /tmp/MiPlay-Graphics-Wine-check
 
 python3 Tools/Graphics/test_production_deployment.py \

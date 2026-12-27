@@ -214,7 +214,7 @@ def stage(backend, *, runtime, prefix, baseline, dxmt, gptk, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wine-runtime", type=Path, default=Path.home() / "Library/Application Support/MiPlay/WineVersions/wine-crossover-11.0-1-signed")
+    parser.add_argument("--wine-runtime", type=Path, default=Path.home() / "Library/Application Support/MiPlay/WineVersions/wineforge-11.22-0.6.0.9")
     parser.add_argument("--dxmt", type=Path, default=APP / "RuntimeAssets/dxmt")
     parser.add_argument("--gptk", type=Path, required=True, help="Apple evaluation environment redist/lib")
     parser.add_argument("--output", type=Path)

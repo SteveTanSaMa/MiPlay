@@ -1,0 +1,22 @@
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -32,6 +32,8 @@
+ #import "cocoa_app.h"
+ #import "cocoa_event.h"
+ #import "cocoa_window.h"
+ #import "d3dmetal_objc.h"
+ 
++#include "miplay_memory.h"
++
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+@@ -67,7 +69,9 @@
+                     macdrv_release_event(event);
+                 }
+             }
+         }
+ 
+-        return [super nextDrawable];
++        id<CAMetalDrawable> drawable = [super nextDrawable];
++        miplay_memory_observe_drawable(drawable);
++        return drawable;
+     }

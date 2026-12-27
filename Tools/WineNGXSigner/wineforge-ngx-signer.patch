@@ -1,0 +1,68 @@
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 61e8f37..148009f 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -70,6 +70,39 @@ - (void) setContextId:(CAContextID)contextId;
+ @end
+ 
+ 
++static BOOL miplay_hidden_titlebar_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *value = getenv("MIPLAY_HIDDEN_TITLEBAR");
++        enabled = value && *value && strcmp(value, "0") != 0;
++    }
++    return enabled;
++}
++
++static void miplay_apply_hidden_titlebar(NSWindow *window)
++{
++    NSUInteger style;
++
++    if (!window || !miplay_hidden_titlebar_enabled() ||
++        !(window.styleMask & NSWindowStyleMaskTitled))
++        return;
++
++    style = window.styleMask;
++    if (!(style & NSWindowStyleMaskFullSizeContentView))
++    {
++        style |= NSWindowStyleMaskFullSizeContentView;
++        window.styleMask = style;
++    }
++    window.titlebarAppearsTransparent = YES;
++    window.titleVisibility = NSWindowTitleHidden;
++    window.toolbar = nil;
++    window.title = @"";
++    [window setMovable:YES];
++    [window setMovableByWindowBackground:YES];
++}
++
+ static NSUInteger style_mask_for_features(const struct macdrv_window_features* wf)
+ {
+     NSUInteger style_mask;
+@@ -77,6 +110,7 @@ static NSUInteger style_mask_for_features(const struct macdrv_window_features* w
+     if (wf->title_bar)
+     {
+         style_mask = NSWindowStyleMaskTitled;
++        if (miplay_hidden_titlebar_enabled()) style_mask |= NSWindowStyleMaskFullSizeContentView;
+         if (wf->close_button) style_mask |= NSWindowStyleMaskClosable;
+         if (wf->minimize_button) style_mask |= NSWindowStyleMaskMiniaturizable;
+         if (wf->resizable || wf->maximize_button) style_mask |= NSWindowStyleMaskResizable;
+@@ -978,6 +1012,7 @@ + (WineWindow*) createWindowWithFeatures:(const struct macdrv_window_features*)w
+            borderless windows and between NSWindow and NSPanel. */
+         [window setHidesOnDeactivate:NO];
+         [window setReleasedWhenClosed:NO];
++        miplay_apply_hidden_titlebar(window);
+ 
+         [window disableCursorRects];
+         [window setShowsResizeIndicator:NO];
+@@ -2750,6 +2785,7 @@ - (NSSize) window:(NSWindow*)window willUseFullScreenContentSize:(NSSize)propose
+ 
+     - (void)windowDidBecomeKey:(NSNotification *)notification
+     {
++        miplay_apply_hidden_titlebar(self);
+         if (macdrv_cocoa_fullscreen_available())
+             dispatch_async(dispatch_get_main_queue(), ^{ macdrv_cocoa_fullscreen_reconcile(self); });
+         WineApplicationController* controller = [WineApplicationController sharedController];

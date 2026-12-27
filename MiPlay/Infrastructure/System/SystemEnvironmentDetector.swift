@@ -184,10 +184,10 @@ public struct SystemEnvironmentDetector: Sendable {
         let fileManager = FileManager.default
         let url = URL(fileURLWithPath: path)
 
-        guard url.startAccessingSecurityScopedResource() else {
+        guard let access = SecurityScopedURLAccess(url: url) else {
             throw DetectionError.pathNotReachable(path)
         }
-        defer { url.stopAccessingSecurityScopedResource() }
+        defer { access.stop() }
 
         if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
                                                           .volumeAvailableCapacityKey, .volumeTotalCapacityKey]),

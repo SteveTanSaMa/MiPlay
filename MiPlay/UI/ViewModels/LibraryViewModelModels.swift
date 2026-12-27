@@ -5,6 +5,13 @@
 
 import Foundation
 
+enum FirstRunMediaState: Equatable {
+    case waiting
+    case working(OperationProgressPresentation)
+    case ready
+    case failed(String)
+}
+
 struct StartupLogLine: Identifiable, Equatable, Sendable {
     enum Status: Equatable, Sendable {
         case running, succeeded, background, failed
@@ -14,6 +21,16 @@ struct StartupLogLine: Identifiable, Equatable, Sendable {
     let step: String
     let message: String
     let status: Status
+    /// Boot-console timestamp, rendered as a dmesg-style monotonic offset.
+    let timestamp: Date
+
+    init(id: Int, step: String, message: String, status: Status, timestamp: Date = .now) {
+        self.id = id
+        self.step = step
+        self.message = message
+        self.status = status
+        self.timestamp = timestamp
+    }
 }
 
 // Source: Architecture Design -> ViewModel Layer -> LibraryViewModel

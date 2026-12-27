@@ -91,10 +91,15 @@ public enum TaskCancellationPolicy: String, Codable, Sendable {
 }
 
 public struct ScheduledTask: Codable, Sendable, Identifiable, Equatable {
+    nonisolated static let firstRunMediaKey = "firstRunMedia"
     /// Once the installer enters this phase, it must finish committing or
     /// roll back. Cancellation is no longer an actionable user request.
     nonisolated public static let sophonCommitPhaseDescription = "正在安装游戏文件（此阶段无法取消）"
     nonisolated public static let sophonWaitingForGameExitPhaseDescription = "更新已下载，等待游戏退出后安装"
+    nonisolated static let sophonLowSpaceWaitingForGameExitPhaseDescription = "磁盘空间不足，等待游戏退出后分批更新"
+    nonisolated static let sophonRegionContextKey = "clientRegion"
+    nonisolated static let clientConversionSourceKey = "clientConversionSource"
+    nonisolated static let clientConversionTargetKey = "clientConversionTarget"
     public let id: ScheduledTaskID
     public let intentID: UUID
     public let type: ScheduledTaskType
@@ -107,10 +112,30 @@ public struct ScheduledTask: Codable, Sendable, Identifiable, Equatable {
     public var state: ScheduledTaskState
     public var phaseDescription: String
     public var progress: Double?
+    /// Live byte counts belong to this revision. Task history stores only the phase and fraction.
+    public internal(set) var downloadProgress: TaskDownloadProgress?
     public var outcome: String?
     public var error: String?
     public var recovery: String?
     public var revision: UInt64
+
+    nonisolated var progressEvent: TaskProgress {
+        let phase = L10n.text(phaseDescription)
+        return TaskProgress(taskId: id, phase: phase, progress: progress, statusText: phase,
+                            download: downloadProgress)
+    }
+
+    nonisolated var isClientConversion: Bool {
+        type == .gameUpdate && (context[Self.clientConversionSourceKey] != nil || context[Self.clientConversionTargetKey] != nil)
+    }
+
+    nonisolated var clientConversionSource: GameClientRegion? {
+        context[Self.clientConversionSourceKey].flatMap(GameClientRegion.init(rawValue:))
+    }
+
+    nonisolated var clientConversionTarget: GameClientRegion? {
+        context[Self.clientConversionTargetKey].flatMap(GameClientRegion.init(rawValue:))
+    }
 
     nonisolated public var cancellationPolicy: TaskCancellationPolicy {
         if (type == .gameInstall || type == .gameUpdate), phaseDescription == Self.sophonCommitPhaseDescription {
@@ -151,7 +176,7 @@ public struct ScheduledTask: Codable, Sendable, Identifiable, Equatable {
     }
 }
 
-public struct TaskDownloadProgress: Sendable, Equatable {
+public struct TaskDownloadProgress: Codable, Sendable, Equatable {
     public let bytesReceived: Int64
     public let totalBytes: Int64
     public let speed: Double

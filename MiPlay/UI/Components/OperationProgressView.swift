@@ -1,29 +1,18 @@
 import SwiftUI
 
 struct OperationProgressView: View {
-    enum Presentation {
-        case standard
-        case launcherCard
-    }
-
     let operation: OperationProgressPresentation
     let usesBackgroundPalette: Bool
-    let target: String?
-    let presentation: Presentation
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
     init(
         _ operation: OperationProgressPresentation,
-        usesBackgroundPalette: Bool = false,
-        target: String? = nil,
-        presentation: Presentation = .standard
+        usesBackgroundPalette: Bool = false
     ) {
         self.operation = operation
         self.usesBackgroundPalette = usesBackgroundPalette
-        self.target = target
-        self.presentation = presentation
     }
 
     init(title: String, fraction: Double? = nil, detail: String? = nil, usesBackgroundPalette: Bool = false) {
@@ -44,12 +33,11 @@ struct OperationProgressView: View {
         operation.fraction != nil || operation.transfer != nil
     }
 
-    private var isLauncherCard: Bool { presentation == .launcherCard }
-    private var statusFont: Font { isLauncherCard ? .title3.weight(.semibold) : .subheadline.weight(.semibold) }
-    private var detailFont: Font { isLauncherCard ? .subheadline : .caption }
+    private let statusFont: Font = .subheadline.weight(.semibold)
+    private let detailFont: Font = .caption
 
     var body: some View {
-        VStack(alignment: .leading, spacing: isLauncherCard ? 6 : 5) {
+        VStack(alignment: .leading, spacing: 5) {
             if let context {
                 Text(verbatim: context)
                     .font(detailFont.weight(.medium))
@@ -75,7 +63,7 @@ struct OperationProgressView: View {
         .foregroundStyle(.primary)
         .frame(maxWidth: .infinity, alignment: usesBackgroundPalette || hasMeasurements || context != nil ? .leading : .trailing)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([target, context, operation.title].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel([context, operation.title].compactMap { $0 }.joined(separator: ", "))
         .accessibilityValue([
             percentage ?? (operation.state == .working ? L10n.text("进行中") : nil),
             operation.detail,
@@ -87,7 +75,7 @@ struct OperationProgressView: View {
             if operation.fraction == nil {
                 activityIndicator
                     .alignmentGuide(.firstTextBaseline) { dimensions in
-                        dimensions[VerticalAlignment.center] + (isLauncherCard ? 5 : 4)
+                        dimensions[VerticalAlignment.center] + 4
                     }
             }
             Text(verbatim: operation.title)
@@ -118,12 +106,12 @@ struct OperationProgressView: View {
                 } else {
                     ProgressView()
                         .progressViewStyle(.circular)
-                        .controlSize(isLauncherCard ? .regular : .small)
+                        .controlSize(.small)
                 }
             }
         }
-        .font(.system(size: isLauncherCard ? 17 : 14, weight: .medium))
-        .frame(width: isLauncherCard ? 20 : 16, height: isLauncherCard ? 20 : 16)
+        .font(.system(size: 14, weight: .medium))
+        .frame(width: 16, height: 16)
         .modifier(AdaptiveForegroundProtection(isEnabled: usesBackgroundPalette))
         .accessibilityHidden(true)
     }
@@ -138,7 +126,7 @@ struct OperationProgressView: View {
                     .frame(width: geometry.size.width * fraction)
             }
         }
-        .frame(height: isLauncherCard ? 7 : (usesBackgroundPalette ? 6 : 5))
+        .frame(height: usesBackgroundPalette ? 6 : 5)
         .modifier(AdaptiveForegroundProtection(isEnabled: usesBackgroundPalette))
         .accessibilityHidden(true)
     }

@@ -13,19 +13,13 @@ from wine_catalog import (ASSETS, PROJECT, default_tag, digest, installed_root, 
 
 
 RECIPES = {
-    "crossover": {
-        "audio": "WineAudio/build_driver.sh",
-        "haptics": "WineDualSense/build_drivers.sh",
-        "input": "WineDualSense/build_dinput.sh",
-        "window": "WineWindow/build_driver.sh",
-        "exit": "WineExit/build_driver.sh",
-    },
     "wineforge": {
         "audio": "WineAudio/build_wineforge_driver.sh",
         "haptics": "WineDualSense/build_wineforge_drivers.sh",
         "window-driver": "WineWindow/build_wineforge_driver.sh",
         "window-loader": "WineWindow/build_wineforge_loader.sh",
         "password-fallback": "WineFonts/build_wineforge_password_mask.sh",
+        "ngx-signer": "WineNGXSigner/build_wineforge_signer.sh",
     },
 }
 

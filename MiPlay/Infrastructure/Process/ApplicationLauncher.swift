@@ -122,6 +122,37 @@ public final class ApplicationLauncher: Sendable {
 
     nonisolated public init() {}
 
+    /// The running game-window app discovered by its LaunchServices identifier.
+    public struct GameWindowIdentity: Sendable, Equatable {
+        public let bundleIdentifier: String
+        public let bundleURL: URL
+        public let processIdentifier: pid_t
+        public let isActive: Bool
+    }
+
+    /// Stable window bundle identifier shared with `GameAppRegistration`.
+    nonisolated public static func windowBundleIdentifier(for gameType: GameType) -> String {
+        GameAppRegistration.windowBundleIdentifier(for: gameType)
+    }
+
+    /// Best-effort lookup of the visible game-window app. Wine owns the window
+    /// and the loader re-execs that process into the signed `GameWindow.app`;
+    /// when the handoff fails, no process carries the identifier and the Dock
+    /// falls back to a generic icon. Never throws and never blocks launch.
+    @MainActor
+    public static func gameWindowIdentity(for gameType: GameType) -> GameWindowIdentity? {
+        let expected = windowBundleIdentifier(for: gameType)
+        guard let application = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleIdentifier == expected
+        }) else { return nil }
+        return GameWindowIdentity(
+            bundleIdentifier: expected,
+            bundleURL: application.bundleURL ?? URL(fileURLWithPath: "/"),
+            processIdentifier: application.processIdentifier,
+            isActive: application.isActive
+        )
+    }
+
     /// LaunchServices may report the Wine child's PID after application
     /// registration. Only the token-bound receipt identifies the helper that
     /// waits for wineserver and publishes the final status.
@@ -172,6 +203,7 @@ public final class ApplicationLauncher: Sendable {
             key == "MIPLAY_GAME_EXECUTABLE" || key == "MIPLAY_WAIT_WINESERVER" ||
             key == "MIPLAY_DUALSENSE_DIR" || key == "MIPLAY_FIRST_FRAME_PATH" || key.hasPrefix("MIPLAY_GUI_GAME_") ||
             key.hasPrefix("MIPLAY_MEMORY_") ||
+            ProcessManager.proxyEnvironmentKeys.contains(key) ||
             GraphicsLaunchEnvironment.isControlledKey(key)
         }.sorted()
         for key in keys {

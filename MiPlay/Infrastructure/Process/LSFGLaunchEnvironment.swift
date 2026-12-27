@@ -53,6 +53,7 @@ nonisolated enum LSFGLaunchEnvironment {
     static func prepare(settings: LSFGSettings, wine: URL, support: URL,
                         session: UUID, components: URL = LSFGResources.componentDirectory,
                         processManager: ProcessManager,
+                        gameLogDirectory: URL? = nil,
                         toolRunner: LSFGResources.ToolRunner? = nil) async throws -> Plan? {
         guard settings.enabled else { return nil }
         _ = try settings.validated()
@@ -62,13 +63,21 @@ nonisolated enum LSFGLaunchEnvironment {
         let gameDriver = wine.deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("lib/libMoltenVK.dylib")
         guard FileManager.default.fileExists(atPath: gameDriver.path) else {
-            throw LSFGResources.Failure.invalidComponent("Wine MoltenVK 驱动缺失")
+            throw LSFGResources.Failure.invalidComponent(L10n.text("Wine MoltenVK 驱动缺失"))
         }
         let root = support.appendingPathComponent("LSFG", isDirectory: true)
         let cache = root.appendingPathComponent("Cache", isDirectory: true)
-        let logs = root.appendingPathComponent("Logs", isDirectory: true)
-        for url in [cache, logs] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let logs: URL
+        if let routed = gameLogDirectory?.appendingPathComponent("LSFG", isDirectory: true),
+           ApplicationLauncher.GameOutputLog.ensureOwnedDirectory(routed) {
+            logs = routed
+        } else {
+            logs = root.appendingPathComponent("Logs", isDirectory: true)
+            try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        }
         let log = logs.appendingPathComponent("\(session.uuidString).log")
+        let preflightLog = logs.appendingPathComponent("\(session.uuidString)-preflight.log")
         do {
             let arguments = ["--dll", shader.path, "--driver", component.driver.path, "--warmup"]
             let environment = ["XDG_CACHE_HOME": cache.path]
@@ -80,13 +89,13 @@ nonisolated enum LSFGLaunchEnvironment {
                     executablePath: component.preflight.path, arguments: arguments,
                     environment: environment, timeout: 60)
             }
-            try output.write(to: logs.appendingPathComponent("\(session.uuidString)-preflight.log"), atomically: true, encoding: .utf8)
+            try? output.write(to: preflightLog, atomically: true, encoding: .utf8)
             guard output.contains("check=warmup status=ok"), output.contains("status=ok scope=shaders_and_driver") else {
-                throw LSFGResources.Failure.preflight("未收到完整的 GPU 预检结果")
+                throw LSFGResources.Failure.preflight(L10n.text("未收到完整的 GPU 预检结果"))
             }
         } catch is CancellationError { throw CancellationError() }
         catch let ProcessManager.ProcessError.exitWithError(_, _, output) {
-            try? output.write(to: logs.appendingPathComponent("\(session.uuidString)-preflight.log"), atomically: true, encoding: .utf8)
+            try? output.write(to: preflightLog, atomically: true, encoding: .utf8)
             let reason = output.split(whereSeparator: \.isNewline)
                 .last(where: { $0.contains("LSFGM_PREFLIGHT") && $0.contains("status=error") })
                 .map(String.init) ?? "预检进程异常退出，请查看 LSFG 日志。"

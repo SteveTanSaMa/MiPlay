@@ -64,8 +64,8 @@ selection changes atomically and old packages remain valid for active sessions.
   `LSFGM_GENERATOR_MOLTENVK` selects the private generation driver. Wine's
   game driver is not replaced. The user's selected game locale is preserved
   through the existing managed Wine locale policy.
-- Session logs are under `MiPlay/LSFG/Logs`. `prepared` means preflight passed
-  and generation was requested. `LSFGM_METAL_STATS` reports separate submitted
+- Session logs are under `MiPlay/Logs/<Game>/<Region>/LSFG`. `prepared` means
+  preflight passed and generation was requested. `LSFGM_METAL_STATS` reports separate submitted
   and valid presentation callbacks; only positive `generated_displayed` is
   evidence of generated frame presentation. Neither counter measures physical
   scanout or input-to-photon latency.

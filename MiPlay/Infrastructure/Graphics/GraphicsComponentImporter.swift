@@ -43,8 +43,10 @@ actor GraphicsComponentImporter {
     ) async throws -> Result {
         try Task.checkCancellation()
         guard source.isFileURL else { throw Failure.invalid(L10n.text("请选择本地文件夹或磁盘镜像")) }
-        let scoped = source.startAccessingSecurityScopedResource()
-        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        guard let sourceAccess = SecurityScopedURLAccess(url: source) else {
+            throw Failure.invalid(L10n.text("无法取得所选组件的文件访问权限"))
+        }
+        defer { sourceAccess.stop() }
         let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
         if values.isDirectory == true {
             return Result(component: try await store.importComponent(from: source, backend: backend), cleanupWarning: nil)

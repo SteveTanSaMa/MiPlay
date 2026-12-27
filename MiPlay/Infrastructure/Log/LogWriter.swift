@@ -66,12 +66,12 @@ public actor LogWriter {
         "LibraryViewModel", "LogWriter", "MediaTranscoder", "NetworkDownloadProvider",
         "PerformanceOptionManager", "PersistenceStore", "PreLaunchValidator", "ProcessManager", "SettingsViewModel",
         "SolutionEngine", "TaskScheduler", "VersionChecker", "WineRuntimeProvider",
-        "WineVersionDownloader", "WineVersionManager", "WineExperimentalRuntimeManager"
+        "WineVersionDownloader", "WineVersionManager"
     ]
 
     private static let allowedResults: Set<String> = [
         "accepted", "started", "inProgress", "completed", "failed", "cancelled",
-        "rejected", "unavailable", "recoveryRequired", "unknown"
+        "rejected", "unavailable", "fallback", "recoveryRequired", "unknown"
     ]
 
     private static let allowedErrorCategories: Set<String> = [
@@ -79,7 +79,7 @@ public actor LogWriter {
         "apiNotFound", "apiRateLimited", "apiServerError", "apiNetworkError", "assetForbidden",
         "assetRateLimited", "assetServerError", "assetResourceNotFound", "rateLimited", "resourceNotFound", "catalogInvalid", "integrityFailed",
         "integrityUnsupported", "processStartFailed", "processTimedOut", "processExitedAbnormally",
-        "terminationUnconfirmed", "userCancelled", "cancellationUnconfirmed", "conflict",
+        "terminationUnconfirmed", "userCancelled", "cancellationUnconfirmed", "conflict", "resourceBusy",
         "persistenceCorrupted", "migrationFailed", "writeFailed", "logFlushFailed", "logExportFailed",
         "recoveryRequired", "unknown"
     ]
@@ -88,7 +88,7 @@ public actor LogWriter {
         "statusCode", "retryAfter", "itemCount", "bytesReceived", "totalBytes", "exitCode",
         "signal", "timeoutSeconds", "attempt", "revision", "fileCount", "changed", "cleanupVerified",
         "hashedFiles", "cachedFiles", "hashedBytes",
-        "graphicsBackend", "directX12Requested", "directX12ArgumentApplied",
+        "graphicsBackend", "armTranslator", "directX12Requested", "directX12ArgumentApplied",
         "automaticReliefRequested", "mallocSpaceEfficient",
         "runtimeVariant", "wineTag", "graphicsComponent", "graphicsVersion", "archiveKind", "baselineTag",
         "reasonCode", "sourceID", "policyRevision", "assetSize", "md5Present", "sizePresent",
@@ -96,7 +96,8 @@ public actor LogWriter {
         "responseKind", "persistence", "recordID", "flushedThroughSequence", "eventCount", "wineAudioDriverApplied",
         "wineWindowDriverApplied", "wineWindowLoaderApplied", "wineWindowBundlePrepared", "wineExitModuleApplied",
         "wineExitCleanupBuiltIn", "wineInputModuleApplied", "winePasswordFallbackApplied",
-        "nativeDualSenseApplied", "dualSenseDeviceLookupApplied"
+        "nativeDualSenseApplied", "nativeDualSenseArtifactsReady", "dualSenseDeviceLookupApplied",
+        "bundleIdentifier", "expectedBundleIdentifier", "processIdentifier", "windowActive"
     ]
 
     private static let sensitiveFieldKeys: Set<String> = [

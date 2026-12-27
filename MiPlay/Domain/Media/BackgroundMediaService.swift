@@ -65,6 +65,8 @@ public final class BackgroundMediaService {
     // MARK: - Published State（按游戏）
 
     internal var mediaStates: [String: MediaState] = [:]
+    typealias TransferObserver = @Sendable (NetworkDownloadProvider.DownloadProgress?) async -> Void
+    @ObservationIgnored internal var transferObservers: [UUID: TransferObserver] = [:]
     internal var presentedMediaStates: [String: MediaState] = [:]
     internal var backgroundModes: [String: BackgroundMode] = [:]
     internal var customImagePaths: [String: String] = [:]
@@ -190,21 +192,24 @@ public final class BackgroundMediaService {
     internal func restoreCachedMedia(preferredGameID: String?) async {
         let gameIDs = GameType.allCases.map(\.rawValue)
         let orderedIDs = gameIDs.filter { $0 == preferredGameID } + gameIDs.filter { $0 != preferredGameID }
-        for gameID in orderedIDs where backgroundLoadGenerations[gameID] == nil {
-            let generation = UUID()
-            backgroundLoadGenerations[gameID] = generation
-            if getBackgroundMode(for: gameID) == .custom {
-                await loadCustomMedia(for: gameID)
-                continue
-            }
-            if let groupID = lastCachedBackgroundIds[gameID] {
-                await presentLoadedMedia(for: gameID, backgroundId: groupID, generation: generation,
-                                         persistSelection: false)
-            }
-            if presentedMediaStates[gameID] == nil,
-               !(await restorePreservedBackground(for: gameID, generation: generation)) {
-                await presentLoadedMedia(for: gameID, generation: generation, persistSelection: false)
-            }
+        for gameID in orderedIDs { await restoreCachedMedia(for: gameID) }
+    }
+
+    internal func restoreCachedMedia(for gameID: String) async {
+        guard backgroundLoadGenerations[gameID] == nil else { return }
+        let generation = UUID()
+        backgroundLoadGenerations[gameID] = generation
+        if getBackgroundMode(for: gameID) == .custom {
+            await loadCustomMedia(for: gameID)
+            return
+        }
+        if let groupID = lastCachedBackgroundIds[gameID] {
+            await presentLoadedMedia(for: gameID, backgroundId: groupID, generation: generation,
+                                     persistSelection: false)
+        }
+        if presentedMediaStates[gameID] == nil,
+           !(await restorePreservedBackground(for: gameID, generation: generation)) {
+            await presentLoadedMedia(for: gameID, generation: generation, persistSelection: false)
         }
     }
 

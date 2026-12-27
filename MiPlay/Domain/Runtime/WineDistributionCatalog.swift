@@ -3,6 +3,7 @@ import Foundation
 nonisolated struct WineDistributionArchive: Decodable, Sendable {
     enum Kind: String, Decodable, Sendable {
         case tarXZ
+        case signedZip
         case diskImage
     }
 
@@ -56,13 +57,6 @@ nonisolated struct WineDistributionCatalog: Decodable, Sendable {
             let sha256: String
         }
 
-        struct Differential: Decodable, Sendable {
-            let baselineTag: String
-            let name: String
-            let size: Int64
-            let sha256: String
-        }
-
         let family: String
         let selectionID: String
         let displayName: String
@@ -75,19 +69,12 @@ nonisolated struct WineDistributionCatalog: Decodable, Sendable {
         let archive: WineDistributionArchive
         let supportsColdStorage: Bool
         let officialArchiveCacheName: String?
-        let differential: Differential?
-    }
-
-    struct CDC: Decodable, Sendable {
-        let legacyTargetTag: String
-        let wineForgeBaselineTag: String
     }
 
     let schemaVersion: Int
     let defaultTag: String
     let defaultTagsByFamily: [String: String]
     let distributions: [String: Distribution]
-    let cdc: CDC?
 
     static let bundled: Self = {
         guard let url = Bundle.main.url(forResource: "wine-distributions", withExtension: "json", subdirectory: "RuntimeAssets"),
@@ -103,43 +90,17 @@ nonisolated struct WineDistributionCatalog: Decodable, Sendable {
         guard catalog.schemaVersion == 1,
               let defaultDistribution = catalog.distributions[catalog.defaultTag],
               defaultDistribution.selectable,
-              defaultDistribution.source.strategy == .githubReleaseMetadata,
+              // The default may be a GitHub-release catalog entry or an
+              // immutable pinned asset (e.g. a signed disk image). The asset
+              // identity is verified before any extraction either way.
+              defaultDistribution.source.strategy == .githubReleaseMetadata
+                || defaultDistribution.source.strategy == .pinnedAsset,
               catalog.defaultTagsByFamily.allSatisfy({ catalog.distributions[$0.value]?.family == $0.key }),
               Set(catalog.distributions.values.map(\.selectionID)).count == catalog.distributions.count,
-              catalog.distributions.allSatisfy({ validComponent($0.key) && validDistribution($0.value) }),
-              catalog.hasValidDifferentials else {
+              catalog.distributions.allSatisfy({ validComponent($0.key) && validDistribution($0.value) }) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         return catalog
-    }
-
-    func isDifferentialBaseline(tag: String) -> Bool {
-        distributions.values.contains { $0.differential?.baselineTag == tag }
-    }
-
-    private var hasValidDifferentials: Bool {
-        if let cdc {
-            guard distributions[cdc.legacyTargetTag]?.differential != nil,
-                  distributions[cdc.wineForgeBaselineTag]?.family == "wineforge" else { return false }
-        }
-        for (tag, distribution) in distributions {
-            guard let differential = distribution.differential else { continue }
-            guard distributions[differential.baselineTag] != nil,
-                  Self.validComponent(differential.name), differential.name.hasSuffix(".cdc.zst"),
-                  differential.name != distribution.officialArchiveCacheName,
-                  differential.size > 0, differential.sha256.count == 64,
-                  differential.sha256.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return false }
-            // A baseline may itself be a registered target, but hard references
-            // must be acyclic so every runtime can be provisioned independently.
-            var visited = Set([tag])
-            var next = differential.baselineTag
-            while let baseline = distributions[next] {
-                guard visited.insert(next).inserted else { return false }
-                guard let parent = baseline.differential else { break }
-                next = parent.baselineTag
-            }
-        }
-        return true
     }
 
     private static func validDistribution(_ item: Distribution) -> Bool {
@@ -159,8 +120,8 @@ nonisolated struct WineDistributionCatalog: Decodable, Sendable {
         case .tarXZ:
             return asset.name.hasSuffix(".tar.xz") && archive.appPath == nil && archive.teamID == nil
                 && !archive.enginePath.contains("/")
-        case .diskImage:
-            return asset.name.hasSuffix(".dmg")
+        case .diskImage, .signedZip:
+            return asset.name.hasSuffix(archive.kind == .signedZip ? ".zip" : ".dmg")
                 && archive.appPath.map({ validRelativePath($0) && $0.hasSuffix(".app") }) == true
                 && archive.teamID.map({ id in
                     id.count == 10 && id.allSatisfy { $0.isASCII && ($0.isUppercase || $0.isNumber) }

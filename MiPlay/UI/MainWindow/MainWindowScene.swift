@@ -14,6 +14,8 @@ import UniformTypeIdentifiers
 /// 主窗口场景。MiPlay 的核心交互场景。
 struct MainWindowScene: Scene {
     let libraryViewModel: LibraryViewModel
+    let settingsViewModel: SettingsViewModel
+    let firstLaunch: FirstLaunchSession
     let newsProvider: HoYoPlayNewsProvider
     let newsImageCache: NewsBannerImageCache
     let isUnitTestHost: Bool
@@ -27,6 +29,8 @@ struct MainWindowScene: Scene {
                 } else {
                     MainWindowContentView(
                         libraryViewModel: libraryViewModel,
+                        settingsViewModel: settingsViewModel,
+                        firstLaunch: firstLaunch,
                         newsProvider: newsProvider,
                         newsImageCache: newsImageCache
                     )
@@ -49,6 +53,8 @@ struct MainWindowContentView: View {
 
     // Source: Code Review → CR-3 — @State 语义误用
     let libraryViewModel: LibraryViewModel
+    let settingsViewModel: SettingsViewModel
+    let firstLaunch: FirstLaunchSession
     let newsProvider: HoYoPlayNewsProvider
     let newsImageCache: NewsBannerImageCache
     /// 游戏库为空时默认选中的占位游戏类型
@@ -62,19 +68,18 @@ struct MainWindowContentView: View {
     @State private var isConfirmingDownloadResume = false
     @State private var isConfirmingPredownload = false
     @State private var isAppActive = false
-    @State private var waitsForStartupIntro: Bool
     @State private var recoveryDirectoryRequest: Game?
     @State private var isChoosingRecoveryDirectory = false
 
-    init(libraryViewModel: LibraryViewModel, newsProvider: HoYoPlayNewsProvider, newsImageCache: NewsBannerImageCache) {
-        self.libraryViewModel = libraryViewModel
-        self.newsProvider = newsProvider
-        self.newsImageCache = newsImageCache
-        _waitsForStartupIntro = State(initialValue: libraryViewModel.isPreparingStartup)
-    }
+    private enum Screen { case startup, wineSetup, library }
 
-    private var showsStartup: Bool {
-        libraryViewModel.isPreparingStartup || waitsForStartupIntro
+    private var screen: Screen {
+        switch firstLaunch.phase {
+        case nil, .choosingWine, .wineSetup: return .wineSetup
+        case .completed:
+            if firstLaunch.needsBootConsole || libraryViewModel.isPreparingStartup { return .startup }
+            return .library
+        }
     }
 
     private var shouldMonitorPredownloads: Bool {
@@ -82,7 +87,7 @@ struct MainWindowContentView: View {
     }
 
     private var predownloadOffers: [String: String] {
-        guard !showsStartup else { return [:] }
+        guard screen == .library else { return [:] }
         return libraryViewModel.unstartedPredownloadVersions
     }
 
@@ -119,33 +124,13 @@ struct MainWindowContentView: View {
     }
 
     private var selectedDownloadMeter: GameDownloadMeterPresentation? {
-        guard let task = selectedDownloadTask, let gameID = task.gameId else { return nil }
-        let tick = libraryViewModel.gameDownloadProgress[gameID]
-        guard GameDownloadMeterPresentation.isTransferring(task, tick: tick) else { return nil }
-        return .init(task: task, tick: tick)
-    }
-
-    private var primaryProgressDetails: OperationProgressPresentation? {
-        let state = effectivePrimaryButtonState
-        guard state.isLoading,
-              let progress = libraryViewModel.primaryOperationProgress,
-              progress.title != state.label || progress.fraction != nil ||
-              progress.context != nil || progress.detail != nil else { return nil }
-        return progress
-    }
-
-    private var completedPredownloadVersion: String? {
-        guard let game = libraryViewModel.selectedGame,
-              let task = libraryViewModel.gameDownloadTasks[game.id], task.type == .gamePredownload,
-              let version = libraryViewModel.availablePredownloadVersion(for: game.id),
-              task.context["predownloadVersion"] == version,
-              GameDownloadPresentation.resultConfirmed(for: task, game: game) else { return nil }
-        return version
+        guard let task = selectedDownloadTask, let gameID = task.gameId,
+              !libraryViewModel.isDownloadPauseRequested(for: task.id) else { return nil }
+        return .init(launcherTask: task, tick: libraryViewModel.gameDownloadProgress[gameID])
     }
 
     var body: some View {
         windowContent
-            .task { await libraryViewModel.initialize() }
             .task(id: shouldMonitorPredownloads) {
                 guard shouldMonitorPredownloads else { return }
                 await libraryViewModel.pollPredownloadAvailability()
@@ -212,36 +197,47 @@ struct MainWindowContentView: View {
 
     private var windowContent: some View {
         ZStack {
-            if showsStartup {
+            switch screen {
+            case .startup:
                 LauncherStartupView(lines: libraryViewModel.startupLogLines,
-                                    isReady: !libraryViewModel.isPreparingStartup,
                                     failure: libraryViewModel.startupFailureDetail,
-                                    progress: libraryViewModel.startupOperationProgress,
-                                    onIntroFinished: { waitsForStartupIntro = false }) {
+                                    progress: libraryViewModel.startupOperationProgress) {
                     Task { await libraryViewModel.retryStartupPreparation() }
                 }
+                .task { await firstLaunch.presentBootConsole(library: libraryViewModel) }
+                .transition(.opacity)
+                .zIndex(2)
+            case .wineSetup:
+                FirstRunDownloadView(
+                    libraryViewModel: libraryViewModel, settings: settingsViewModel,
+                    setupStarted: firstLaunch.phase == .wineSetup,
+                    isStartingSetup: firstLaunch.isStartingSetup, setupError: firstLaunch.setupError,
+                    onStartSetup: {
+                        Task { await firstLaunch.prepareResources(settings: settingsViewModel, library: libraryViewModel) }
+                    },
+                    onRetryMedia: { Task { await libraryViewModel.retryFirstRunMedia() } },
+                    onFinish: { firstLaunch.finish(library: libraryViewModel) }
+                )
                 .transition(.opacity)
                 .zIndex(1)
-            } else {
+            case .library:
                 mainContent
+                    .onAppear { libraryViewModel.loadFirstHomeIconsIfNeeded() }
                     .modifier(AdaptiveBackgroundStyle(
                         media: effectiveGameType.flatMap { libraryViewModel.backgroundMedia[$0] },
                         availableMedia: Array(libraryViewModel.backgroundMedia.values)
                     ))
+                    // Draw the tooltip above the shared GlassEffectContainer.
+                    .overlayPreferenceValue(NewsTitleTooltip.Preference.self) { tooltip in
+                        if let tooltip { tooltip }
+                    }
                     .transition(.identity)
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.38), value: showsStartup)
-        .alert(L10n.text("错误"), isPresented: .init(
-            get: { !showsStartup && libraryViewModel.errorMessage != nil },
-            set: { if !$0 { libraryViewModel.clearError() } }
-        )) {
-            Button(L10n.text("确定")) { libraryViewModel.clearError() }
-        } message: {
-            Text(libraryViewModel.errorMessage ?? "")
-        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: screen)
         .toastPresenter(libraryViewModel.toastCenter, alignment: .topTrailing,
-                        insets: EdgeInsets(top: 36, leading: 0, bottom: 0, trailing: Self.controlsInsets.trailing))
+                        insets: EdgeInsets(top: 36, leading: 0, bottom: 0, trailing: Self.controlsInsets.trailing),
+                        includesFailures: false, launcherGlass: true)
     }
 
     /// 主内容区域：导航栏在左下角，内容居中
@@ -301,49 +297,50 @@ struct MainWindowContentView: View {
     }
 
     private var launcherActions: some View {
-        let progress = primaryProgressDetails
-        return VStack(alignment: .trailing, spacing: 12) {
+        VStack(alignment: .trailing, spacing: 12) {
             downloadActivity
-            if let progress {
-                OperationProgressView(progress, usesBackgroundPalette: true,
-                                      target: effectiveGameType?.displayName,
-                                      presentation: .launcherCard)
-                    .modifier(LauncherProgressSurface())
-            }
             HStack(alignment: .bottom, spacing: 10) {
                 downloadControls
                 if let type = installationMenuType {
+                    let regions = GameDownloadPresentation.downloadRegions(for: type)
                     GameInstallationMenu(
-                        canDownload: libraryViewModel.canInstallGame(for: type.rawValue),
-                        download: { chooseInstallationDirectory(for: type) },
+                        canDownload: regions.contains { libraryViewModel.canInstallGame(for: type.rawValue, region: $0) },
+                        downloadableRegions: regions,
+                        download: { chooseInstallationDirectory(for: type, region: $0) },
                         locate: { locateGame(type: type) }
                     )
                 } else {
                     PrimaryActionButton(
                         state: effectivePrimaryButtonState,
-                        detail: progress == nil ? libraryViewModel.primaryDetail : nil,
+                        detail: libraryViewModel.primaryDetail,
                         action: activatePrimaryAction
                     )
                     .contextMenu {
                         if effectivePrimaryButtonState.action == .resumeDownload, let type = effectiveGameType {
-                            Button(L10n.text("选择安装目录")) { chooseInstallationDirectory(for: type) }
+                            Button(L10n.text("选择安装目录")) { chooseInstallationDirectory(for: type, region: pendingInstallRegion) }
                         }
                     }
                 }
             }
         }
+        .launcherFailurePresenter(libraryViewModel.toastCenter, error: libraryViewModel.errorMessage,
+                                  dismissError: libraryViewModel.clearError)
     }
 
     @ViewBuilder
     private var downloadActivity: some View {
         if let game = libraryViewModel.selectedGame, let task = selectedDownloadTask, let meter = selectedDownloadMeter {
-            LauncherDownloadProgress(download: meter, gameName: game.type.displayName,
+            let name = GameDownloadPresentation.installRegion(in: task).map {
+                "\(game.type.displayName) · \(GameDownloadPresentation.clientRegionLabel($0))"
+            } ?? game.type.displayName
+            LauncherDownloadProgress(download: meter, gameName: name,
                                      control: downloadPauseControl(for: task, game: game))
         }
     }
 
     private func downloadPauseControl(for task: ScheduledTask, game: Game) -> LauncherDownloadProgress.Control? {
-        guard GameDownloadPresentation.canPause(task) else { return nil }
+        guard GameDownloadPresentation.canPause(task),
+              !libraryViewModel.isDownloadPauseRequested(for: task.id) else { return nil }
         let label = task.type == .gamePredownload ? L10n.text("暂停预下载") : GameDownloadPresentation.pauseButtonLabel(for: task)
         return .init(symbol: "pause.fill", label: label) {
             Task {
@@ -356,7 +353,9 @@ struct MainWindowContentView: View {
 
     @ViewBuilder
     private var downloadControls: some View {
-        if let game = libraryViewModel.selectedGame {
+        if let game = libraryViewModel.selectedGame,
+           !(GameDownloadPresentation.hasUnfinishedClientConversion(selectedDownloadTask)
+                && (GameDownloadPresentation.isActive(selectedDownloadTask) || game.state == .gameUpdating)) {
             let task = selectedDownloadTask
             let size = CGSize(width: 168, height: LauncherControlMetrics.actionSize.height)
             if let task, GameDownloadPresentation.isActive(task) {
@@ -382,14 +381,10 @@ struct MainWindowContentView: View {
                         requestUpdate(for: game)
                     }
                 }
-                if let version = libraryViewModel.availablePredownloadVersion(for: game.id),
-                   libraryViewModel.canStartPredownload(for: game.id), !(canResume && task?.type == .gamePredownload) {
-                    let completed = completedPredownloadVersion == version
+                if let version = predownloadOffers[game.id] {
                     PrimaryActionButton(
-                        state: .enabled(label: completed ? L10n.text("重新预下载") : L10n.text("预下载 %@", version),
-                                        action: .predownload),
-                        detail: completed ? L10n.text("上次预下载完成（%@）", version)
-                            : L10n.text("游玩时可下载官方预更新包，正式更新时再应用"),
+                        state: .enabled(label: L10n.text("预下载 %@", version), action: .predownload),
+                        detail: L10n.text("游玩时可下载官方预更新包，正式更新时再应用"),
                         size: size
                     ) {
                         requestPredownload(for: game)
@@ -407,7 +402,7 @@ struct MainWindowContentView: View {
             recoveryDirectoryRequest = game
             isChoosingRecoveryDirectory = true
         } else if action == .chooseInstallationDirectory {
-            if let type = effectiveGameType { chooseInstallationDirectory(for: type) }
+            if let type = effectiveGameType { chooseInstallationDirectory(for: type, region: pendingInstallRegion) }
         } else {
             let selection = libraryViewModel.selectedGameId
             Task {
@@ -479,18 +474,27 @@ struct MainWindowContentView: View {
         }
     }
 
-    private func chooseInstallationDirectory(for type: GameType) {
-        guard libraryViewModel.canInstallGame(for: type.rawValue) else { return }
+    private var pendingInstallRegion: GameClientRegion? {
+        GameDownloadPresentation.installRegion(in: selectedDownloadTask)
+    }
+
+    private func chooseInstallationDirectory(for type: GameType, region: GameClientRegion?) {
+        guard let region, libraryViewModel.canInstallGame(for: type.rawValue, region: region) else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
         panel.prompt = L10n.text("选择安装目录")
-        panel.message = L10n.text("选择用于安装「%@」国服的专用空文件夹，或此前中断下载的目录。", type.displayName)
+        panel.message = L10n.text("选择用于安装「%@」（%@）的专用空文件夹，或此前中断下载的同一区服目录。",
+                                  type.displayName, GameDownloadPresentation.clientRegionLabel(region))
+        if pendingInstallRegion == region, let path = selectedDownloadTask?.context["installPath"] {
+            panel.directoryURL = URL(fileURLWithPath: path, isDirectory: true)
+        }
         let completion: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK, let url = panel.url else { return }
-            Task { await libraryViewModel.installGame(type: type, selectedURL: url) }
+            guard response == .OK, let url = panel.url, effectiveGameType == type,
+                  libraryViewModel.canInstallGame(for: type.rawValue, region: region) else { return }
+            Task { await libraryViewModel.installGame(type: type, selectedURL: url, region: region) }
         }
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
             panel.beginSheetModal(for: window, completionHandler: completion)

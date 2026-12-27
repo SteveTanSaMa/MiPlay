@@ -15,29 +15,31 @@ nonisolated public struct SophonBuild: Sendable {
     public let version: String
     public let categories: [SophonCategory]
     let game: GameType
+    let region: GameClientRegion
     let branch: String
     let packageID: String
     let password: String
     let diffTags: [String]
 }
 
-/// Read-only official mainland metadata; never persists or logs branch credentials.
+/// Read-only official game metadata; never persists or logs branch credentials.
 nonisolated public struct SophonMetadataClient: Sendable {
     private let session: URLSession
     public init(session: URLSession = .shared) { self.session = session }
 
-    public func fetchBuild(for game: GameType, audioLanguages: Set<String> = ["zh-cn"]) async throws -> SophonBuild {
-        guard let build = try await fetchBuild(for: game, audioLanguages: audioLanguages, preDownload: false) else {
-            throw SophonProtocolError.invalidResponse("未找到完整的国服游戏分支")
+    public func fetchBuild(for game: GameType, region: GameClientRegion = .cn, audioLanguages: Set<String> = ["zh-cn"],
+                           version: String? = nil) async throws -> SophonBuild {
+        guard let build = try await fetchBuild(for: game, region: region, audioLanguages: audioLanguages, preDownload: false, version: version) else {
+            throw SophonProtocolError.invalidResponse("未找到完整的游戏分支")
         }
         return build
     }
 
     /// Checks only the lightweight branch endpoint. Network and malformed
     /// metadata failures remain distinguishable from an absent pre-download.
-    public func fetchPreDownloadVersion(for game: GameType, from installedVersion: String? = nil) async throws -> String? {
-        guard game.definition.contentCapabilities.sophonPredownload else { return nil }
-        let branches = try await fetchBranches(for: game)
+    public func fetchPreDownloadVersion(for game: GameType, region: GameClientRegion = .cn, from installedVersion: String? = nil) async throws -> String? {
+        guard game.contentCapabilities(for: region).sophonPredownload else { return nil }
+        let branches = try await fetchBranches(for: game, region: region)
         guard let branch = try preDownloadBranch(in: branches) else { return nil }
         guard let target = branch["tag"] as? String else { return nil }
         if let installedVersion {
@@ -47,23 +49,55 @@ nonisolated public struct SophonMetadataClient: Sendable {
         return target
     }
 
-    public func fetchPreDownloadBuild(for game: GameType, audioLanguages: Set<String> = ["zh-cn"]) async throws -> SophonBuild? {
-        guard game.definition.contentCapabilities.sophonPredownload else { return nil }
-        return try await fetchBuild(for: game, audioLanguages: audioLanguages, preDownload: true)
+    public func fetchPreDownloadBuild(for game: GameType, region: GameClientRegion = .cn, audioLanguages: Set<String> = ["zh-cn"]) async throws -> SophonBuild? {
+        guard game.contentCapabilities(for: region).sophonPredownload else { return nil }
+        return try await fetchBuild(for: game, region: region, audioLanguages: audioLanguages, preDownload: true)
     }
 
-    private func fetchBranches(for game: GameType) async throws -> [String: Any] {
-        let gameID = game.definition.mainlandGameID
-        var branchesURL = URLComponents(string: "https://hyp-api.mihoyo.com/hyp/hyp-connect/api/getGameBranches")!
-        branchesURL.queryItems = [URLQueryItem(name: "launcher_id", value: "jGHBHlcOq1"), URLQueryItem(name: "game_ids[]", value: gameID)]
-        let response = try await getJSON(try require(branchesURL.url, "无效的分支 URL"))
+    private func fetchBranches(for game: GameType, region: GameClientRegion) async throws -> [String: Any] {
+        let gameID = try SophonGameProfile.gameID(for: game, region: region)
+        let branchesURL = try require(game.hoyoPlayBranchesURL(for: region), "无效的分支 URL")
+        let response = try await getJSON(branchesURL)
         let data = try dictionary(response["data"], "缺少分支数据")
         guard let records = data["game_branches"] as? [[String: Any]], records.count == 1,
               let returnedGame = records[0]["game"] as? [String: Any],
               returnedGame["id"] as? String == gameID else {
-            throw SophonProtocolError.invalidResponse("未找到完整的国服游戏分支")
+            throw SophonProtocolError.invalidResponse("未找到完整的游戏分支")
+        }
+        let expectedBiz = region == .global ? game.definition.globalBiz : game.definition.mainlandBiz
+        let returnedBiz = returnedGame["biz"] as? String
+        guard returnedBiz == expectedBiz || (region == .cn && returnedBiz == nil) else {
+            throw SophonProtocolError.invalidResponse("官方游戏分支的客户端标识不匹配")
         }
         return records[0]
+    }
+
+    func fetchChannelSDK(for game: GameType) async throws -> SophonChannelSDK {
+        let gameID = try SophonGameProfile.gameID(for: game, region: .channel)
+        guard let branchesURL = game.hoyoPlayBranchesURL(for: .channel),
+              var components = URLComponents(url: branchesURL, resolvingAgainstBaseURL: false) else {
+            throw SophonProtocolError.invalidResponse("无效的 B 服渠道组件地址")
+        }
+        components.path = "/hyp/hyp-connect/api/getGameChannelSDKs"
+        components.queryItems = (components.queryItems ?? []) + [
+            URLQueryItem(name: "channel", value: "14"), URLQueryItem(name: "sub_channel", value: "0")
+        ]
+        let response = try await getJSON(try require(components.url, "无效的 B 服渠道组件地址"))
+        let payload = try dictionary(response["data"], "缺少 B 服渠道组件元数据")
+        guard let entries = payload["game_channel_sdks"] as? [[String: Any]], entries.count == 1,
+              let record = entries.first, let identity = record["game"] as? [String: Any],
+              identity["id"] as? String == gameID, identity["biz"] as? String == game.definition.mainlandBiz,
+              let archive = record["channel_sdk_pkg"] as? [String: Any],
+              let size = Self.integer(archive["size"]), size > 0, size <= SophonChannelSDK.maximumArchiveSize,
+              let estimatedSize = Self.integer(archive["decompressed_size"]), estimatedSize > 0,
+              Int64(estimatedSize) <= SophonChannelSDK.maximumExtractedSize,
+              let md5 = archive["md5"] as? String, SophonPatchClient.isMD5(md5),
+              let urlText = archive["url"] as? String, let url = URL(string: urlText),
+              url.scheme == "https", url.host == "launcher-webstatic.mihoyo.com",
+              url.port == nil, url.user == nil, url.password == nil, url.fragment == nil else {
+            throw SophonProtocolError.invalidResponse("官方 B 服渠道组件元数据无效")
+        }
+        return SophonChannelSDK(url: url, archiveSize: size, md5: md5.lowercased())
     }
 
     private func preDownloadBranch(in branches: [String: Any]) throws -> [String: Any]? {
@@ -99,15 +133,28 @@ nonisolated public struct SophonMetadataClient: Sendable {
         return .orderedSame
     }
 
-    private func fetchBuild(for game: GameType, audioLanguages: Set<String>, preDownload: Bool) async throws -> SophonBuild? {
-        let branches = try await fetchBranches(for: game)
+    /// ZZZ 3.4 split each voice pack into its own audio category such as
+    /// zh-cn-10100. Treat those numeric subcategories as part of the selected
+    /// language while keeping unrelated fields (zh-cn-extra) out.
+    static func audioCategoryBelongs(field: String, to audioLanguages: Set<String>) -> Bool {
+        audioLanguages.contains { language in
+            if field == language { return true }
+            guard field.hasPrefix(language + "-") else { return false }
+            let suffix = field.dropFirst(language.count + 1)
+            return !suffix.isEmpty && suffix.allSatisfy { $0.isNumber }
+        }
+    }
+
+    private func fetchBuild(for game: GameType, region: GameClientRegion, audioLanguages: Set<String>, preDownload: Bool,
+                            version: String? = nil) async throws -> SophonBuild? {
+        let branches = try await fetchBranches(for: game, region: region)
         let branch: [String: Any]
         if preDownload {
             guard let selected = try preDownloadBranch(in: branches) else { return nil }
             branch = selected
         } else {
             guard let selected = branches["main"] as? [String: Any] else {
-                throw SophonProtocolError.invalidResponse("未找到完整的国服游戏分支")
+                throw SophonProtocolError.invalidResponse("未找到完整的游戏分支")
             }
             branch = selected
         }
@@ -116,16 +163,22 @@ nonisolated public struct SophonMetadataClient: Sendable {
               let packageID = branch["package_id"] as? String,
               let password = branch["password"] as? String,
               let descriptors = branch["categories"] as? [[String: Any]] else {
-            throw SophonProtocolError.invalidResponse("未找到完整的国服游戏分支")
+            throw SophonProtocolError.invalidResponse("未找到完整的游戏分支")
         }
         // FULL resource categories include all of ZZZ's numeric resource groups.
-        // Include the explicitly selected voice packs while preserving all FULL resources.
+        // ZZZ 3.4 moved each voice pack into its own audio category
+        // (zh-cn-10100, zh-cn-10101, ...) while the aggregate zh-cn manifest
+        // still publishes Audio_Chinese_pkg_version. Selecting only the exact
+        // language field silently omitted those packs and let the diff list
+        // delete installed files that the release still requires.
         let selected = descriptors.filter { category in
             guard let field = category["matching_field"] as? String,
                   let type = category["type"] as? String,
                   let scenarios = category["scenarios"] as? [String],
                   scenarios.contains("CATEGORY_SCENARIO_FULL") else { return false }
-            return type == "CATEGORY_TYPE_RESOURCE" || (type == "CATEGORY_TYPE_AUDIO" && audioLanguages.contains(field))
+            if type == "CATEGORY_TYPE_RESOURCE" { return true }
+            guard type == "CATEGORY_TYPE_AUDIO" else { return false }
+            return Self.audioCategoryBelongs(field: field, to: audioLanguages)
         }
         guard selected.contains(where: { $0["matching_field"] as? String == "game" }) else {
             throw SophonProtocolError.invalidResponse("缺少游戏主要资源分类")
@@ -135,11 +188,16 @@ nonisolated public struct SophonMetadataClient: Sendable {
                 throw SophonProtocolError.invalidResponse(L10n.text("缺少已选择的语音分类：%@", language))
             }
         }
-        var buildURL = URLComponents(string: "https://api-takumi.mihoyo.com/downloader/sophon_chunk/api/getBuild")!
+        var buildURL = SophonGameProfile.downloadEndpoint("getBuild", region: region)
         buildURL.queryItems = [URLQueryItem(name: "branch", value: branchName), URLQueryItem(name: "package_id", value: packageID), URLQueryItem(name: "password", value: password)]
+        if let version, version != branchVersion {
+            _ = try Self.compareVersions(version, branchVersion)
+            buildURL.queryItems?.append(URLQueryItem(name: "tag", value: version))
+        }
+        let expectedVersion = version ?? branchVersion
         let buildResponse = try await getJSON(try require(buildURL.url, "无效的构建 URL"))
         let buildData = try dictionary(buildResponse["data"], "缺少构建数据")
-        guard let version = buildData["tag"] as? String, version == branchVersion,
+        guard let version = buildData["tag"] as? String, version == expectedVersion,
               let manifests = buildData["manifests"] as? [[String: Any]] else {
             throw SophonProtocolError.invalidResponse("缺少游戏清单")
         }
@@ -183,7 +241,7 @@ nonisolated public struct SophonMetadataClient: Sendable {
                                              manifestMD5: md5.lowercased(), chunkPrefix: chunkBase,
                                              chunkSuffix: chunkSuffix))
         }
-        return SophonBuild(version: version, categories: categories, game: game, branch: branchName,
+        return SophonBuild(version: version, categories: categories, game: game, region: region, branch: branchName,
                            packageID: packageID, password: password,
                            diffTags: branch["diff_tags"] as? [String] ?? [])
     }
@@ -195,7 +253,7 @@ nonisolated public struct SophonMetadataClient: Sendable {
         guard build.diffTags.contains(installedVersion) else {
             return try await historicalFiles(for: build, installedVersion: installedVersion)
         }
-        var components = URLComponents(string: "https://api-takumi.mihoyo.com/downloader/sophon_chunk/api/getPatchBuild")!
+        var components = SophonGameProfile.downloadEndpoint("getPatchBuild", region: build.region)
         components.queryItems = [URLQueryItem(name: "branch", value: build.branch), URLQueryItem(name: "package_id", value: build.packageID), URLQueryItem(name: "password", value: build.password)]
         var request = URLRequest(url: try require(components.url, "无效的差分清单 URL"))
         request.httpMethod = "POST"
@@ -241,7 +299,7 @@ nonisolated public struct SophonMetadataClient: Sendable {
     /// that exact version. The caller subtracts the new manifests and removes
     /// only old files whose on-disk content still matches their old checksum.
     private func historicalFiles(for build: SophonBuild, installedVersion: String) async throws -> [SophonDeletedFile] {
-        var components = URLComponents(string: "https://api-takumi.mihoyo.com/downloader/sophon_chunk/api/getBuild")!
+        var components = SophonGameProfile.downloadEndpoint("getBuild", region: build.region)
         components.queryItems = [URLQueryItem(name: "branch", value: build.branch), URLQueryItem(name: "package_id", value: build.packageID), URLQueryItem(name: "password", value: build.password), URLQueryItem(name: "tag", value: installedVersion)]
         let response = try await getJSON(try require(components.url, "无效的历史清单 URL"))
         guard let data = response["data"] as? [String: Any], data["tag"] as? String == installedVersion,

@@ -1,0 +1,81 @@
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 68b1564..e0ecedd 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2239,6 +2239,7 @@ - (void)applicationDidBecomeActive:(NSNotification *)notification
+ 
+         [self updateFullscreenWindows];
+         [self adjustWindowLevels:YES];
++        dispatch_async(dispatch_get_main_queue(), ^{ macdrv_cocoa_miplay_reconcile_focus(); });
+ 
+         if (beenActive)
+             [self unminimizeWindowIfNoneVisible];
+diff --git a/dlls/winemac.drv/cocoa_window.h b/dlls/winemac.drv/cocoa_window.h
+index a5ee46d..b2a82c8 100644
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -110,3 +110,8 @@ - (void) updateForCursorClipping;
+     - (void) setRetinaMode:(BOOL)mode;
+ 
+ @end
++
++/* MiPlay: re-assert the front game window when the application is active but
++   macOS has left no key window after a window level or presentation-option
++   change. Defined in cocoa_window.m. */
++extern void macdrv_cocoa_miplay_reconcile_focus(void);
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 5df00f4..b4abdf9 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -944,6 +944,42 @@ - (BOOL) isOpaque
+ @end
+ 
+ 
++/***********************************************************************
++ *              macdrv_cocoa_miplay_reconcile_focus
++ *
++ * macOS can leave the application active with no key window after a window
++ * level or presentation-option change. Wine learns about focus only through
++ * -windowDidBecomeKey:, so a dropped key window can leave keyboard or mouse
++ * capture pending until the user activates another application. Only MiPlay's
++ * signed game-window process opts in, and only when the application is active
++ * and no window is key; a real switch to another application clears
++ * NSApp.active and is never fought.
++ */
++void macdrv_cocoa_miplay_reconcile_focus(void)
++{
++    WineApplicationController* controller;
++    NSString* identifier;
++    WineWindow* front;
++
++    if (![NSThread isMainThread])
++    {
++        dispatch_async(dispatch_get_main_queue(), ^{ macdrv_cocoa_miplay_reconcile_focus(); });
++        return;
++    }
++
++    if (![NSApp isActive] || [NSApp isHidden] || [NSApp keyWindow]) return;
++
++    identifier = NSBundle.mainBundle.bundleIdentifier;
++    if (![identifier hasPrefix:@"dev.miplay.game."] || ![identifier hasSuffix:@".window"]) return;
++
++    controller = [WineApplicationController sharedController];
++    front = [controller frontWineWindow];
++    if (!front || [front isMiniaturized] || ![front isOnActiveSpace] || front.disabled) return;
++
++    [front makeKeyWindow];
++}
++
++
+ @implementation WineWindow
+ 
+     static WineWindow* causing_becomeKeyWindow;
+@@ -2877,6 +2913,8 @@ - (void)windowDidResignKey:(NSNotification *)notification
+         event = macdrv_create_event(WINDOW_LOST_FOCUS, self);
+         [queue postEvent:event];
+         macdrv_release_event(event);
++
++        dispatch_async(dispatch_get_main_queue(), ^{ macdrv_cocoa_miplay_reconcile_focus(); });
+     }
+ 
+     - (void)windowDidResize:(NSNotification *)notification skipSizeMove:(BOOL)skipSizeMove

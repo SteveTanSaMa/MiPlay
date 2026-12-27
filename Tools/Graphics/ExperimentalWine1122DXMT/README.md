@@ -2,7 +2,7 @@
 
 This path uses `ExperimentalDXMTComponentStore` and the shared
 `ExperimentalDXMTDeployment` journal in each private ARM64 generation.
-GPTK and the stable Wine driver replacements are unsupported here. Existing
+GPTK, LSFG and the stable Wine driver replacements are unsupported here. Existing
 prefixes and stable `Graphics/*/current.json` selections are never imported.
 
 The Wine 11.22 archive has native ARM64 Mach-O loader, ntdll, winemac and FEX

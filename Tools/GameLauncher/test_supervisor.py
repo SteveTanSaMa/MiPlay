@@ -88,6 +88,12 @@ def main():
         run("wrong-loader", 0, actual_loader=other_loader, matches=False)
         run("wrong-named-loader", 0, named_loader=named_loaders[1], matches=False)
         run("arm64-bundle-alias", 7, actual_loader=arm_entry, actual_server=arm_server)
+        # MetalSharp has a separate entry point and a loader alias inside lib/wine.
+        arm_loader.parents[3].joinpath("wine").symlink_to("wine.app/Contents/MacOS/wine")
+        arm_entry.unlink()
+        shutil.copy2(fixture, arm_entry)
+        run("arm64-metalsharp", 7, actual_loader=arm_entry, actual_server=arm_server,
+            named_loader=arm_loader)
 
         moltenvk = root / "moltenvk"
         moltenvk.mkdir()
@@ -123,6 +129,19 @@ def main():
         assert observed["DYLD_LIBRARY_PATH"] == str(moltenvk)
         assert observed["MVK_CONFIG_LOG_LEVEL"] == "<unset>"
         assert "renderer-waiter-clean" in accepted.stdout
+
+        # A nested Wine/CrossOver session must not decide this game's loader
+        # or page size. The current game's translator still reaches Wine.
+        inherited = {"WINELOADERNOEXEC": "1", "WINE_4K_PAGES": "0", "WINE_LINUXHOST": "1",
+                     "CX_ALT_LOADER_SOCKET": "/old/socket", "CX_X86_EMULATOR": "fex",
+                     "CX_GRAPHICS_BACKEND": "dxmt", "ACTIVE_GRAPHICS_BACKEND": "dxmt"}
+        for mode in ("0", "1"):
+            env = launch | inherited | {"METALSHARP_CROSSARCHITECTURE": mode}
+            result = subprocess.run(command, env=env, text=True, capture_output=True, check=True, timeout=5)
+            for key in inherited:
+                assert f"{key}=<unset>\n" in result.stdout
+            assert f"METALSHARP_CROSSARCHITECTURE={mode}\n" in result.stdout
+            assert "renderer-waiter-clean" in result.stdout
 
         # With no explicit renderer selected, these values model the runtime
         # variables inherited by a different launch through LaunchServices.

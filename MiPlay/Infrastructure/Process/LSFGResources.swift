@@ -33,11 +33,11 @@ nonisolated enum LSFGResources {
 
         var errorDescription: String? {
             switch self {
-            case .unavailable: return "LSFG 组件尚未安装，请使用包含插帧组件的 MiPlay 构建。"
-            case .invalidComponent(let file): return "LSFG 组件校验失败：\(file)"
-            case .invalidShader: return "请选择 Lossless Scaling 的 lsfg-vk.dll；该文件未通过 shader 资源检查。"
-            case .missingShader: return "请先在通用设置的“LSFG”分组中导入自己的 lsfg-vk.dll。"
-            case .preflight(let reason): return "LSFG GPU 预检未通过：\(reason)"
+            case .unavailable: return L10n.text("LSFG 组件尚未安装，请使用包含插帧组件的 MiPlay 构建。")
+            case .invalidComponent(let file): return L10n.text("LSFG 组件校验失败：%@", String(describing: file))
+            case .invalidShader: return L10n.text("请选择 Lossless Scaling 的 lsfg-vk.dll；该文件未通过 shader 资源检查。")
+            case .missingShader: return L10n.text("请在“图形组件”页的 LSFG 分组导入自己的 lsfg-vk.dll")
+            case .preflight(let reason): return L10n.text("LSFG GPU 预检未通过：%@", String(describing: reason))
             }
         }
     }
@@ -150,7 +150,7 @@ nonisolated enum LSFGResources {
                 throw Failure.invalidComponent(tool.lastPathComponent)
             }
         }
-        guard !library.path.contains(":") else { throw Failure.invalidComponent("插帧库路径包含冒号") }
+        guard !library.path.contains(":") else { throw Failure.invalidComponent(L10n.text("插帧库路径包含冒号")) }
         return Component(library: library, driver: root.appendingPathComponent("libMoltenVK.generator.dylib"),
                          preflight: preflight, shaderCheck: checker, identity: digest(bytes))
     }
@@ -162,7 +162,7 @@ nonisolated enum LSFGResources {
               Array(data[0..<4]) == [0xcf, 0xfa, 0xed, 0xfe],
               Array(data[4..<8]) == [7, 0, 0, 1],
               Array(data[12..<16]) == [UInt8(fileType), 0, 0, 0] else {
-            throw Failure.invalidComponent("\(url.lastPathComponent) 需要 x86_64 Mach-O")
+            throw Failure.invalidComponent(L10n.text("%@ 需要 x86_64 Mach-O", String(describing: url.lastPathComponent)))
         }
     }
 

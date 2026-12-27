@@ -8,6 +8,31 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Security
+
+/// Security-scoped bookmark flags are valid only while the app uses App Sandbox.
+/// MiPlay runs unsandboxed so Wine and its game processes can operate normally;
+/// detect the signed entitlement instead of assuming Xcode's current setting.
+nonisolated public enum BookmarkAccessPolicy {
+    nonisolated public static let requiresSecurityScope: Bool = {
+        let environmentHasSandboxContainer = ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+        guard let task = SecTaskCreateFromSelf(nil) else { return environmentHasSandboxContainer }
+        let entitlement = SecTaskCopyValueForEntitlement(task, "com.apple.security.app-sandbox" as CFString, nil)
+        return (entitlement as? Bool) == true || environmentHasSandboxContainer
+    }()
+
+    nonisolated public static func creationOptions(for scope: GameLocation.Scope,
+                                                   requiresSecurityScope: Bool = Self.requiresSecurityScope) -> URL.BookmarkCreationOptions {
+        guard requiresSecurityScope else { return [] }
+        return scope == .readOnly
+            ? [.withSecurityScope, .securityScopeAllowOnlyReadAccess]
+            : [.withSecurityScope]
+    }
+
+    nonisolated public static func resolutionOptions(requiresSecurityScope: Bool = Self.requiresSecurityScope) -> URL.BookmarkResolutionOptions {
+        requiresSecurityScope ? [.withSecurityScope] : []
+    }
+}
 
 // Source: Architecture Design → Service Contract → GameFileSystemRepository
 // Source: Architecture Design → ADR 003 → Actor 隔离
@@ -30,44 +55,50 @@ public struct BookmarkResolver: @unchecked Sendable {
     public let refresh: @Sendable (URL, GameLocation.Scope) throws -> Data
     public let startAccessing: @Sendable (URL) -> Bool
     public let stopAccessing: @Sendable (URL) -> Void
+    public let requiresSecurityScope: Bool
 
     nonisolated public init(
         resolve: @escaping @Sendable (Data) throws -> Resolution,
         refresh: @escaping @Sendable (URL, GameLocation.Scope) throws -> Data,
         startAccessing: @escaping @Sendable (URL) -> Bool,
-        stopAccessing: @escaping @Sendable (URL) -> Void
+        stopAccessing: @escaping @Sendable (URL) -> Void,
+        requiresSecurityScope: Bool = true
     ) {
         self.resolve = resolve
         self.refresh = refresh
         self.startAccessing = startAccessing
         self.stopAccessing = stopAccessing
+        self.requiresSecurityScope = requiresSecurityScope
     }
 
     nonisolated public static var system: BookmarkResolver {
-        BookmarkResolver(
+        let requiresSecurityScope = BookmarkAccessPolicy.requiresSecurityScope
+        return BookmarkResolver(
             resolve: { bookmarkData in
                 var stale = false
                 let url = try URL(
                     resolvingBookmarkData: bookmarkData,
-                    options: [.withSecurityScope],
+                    options: BookmarkAccessPolicy.resolutionOptions(requiresSecurityScope: requiresSecurityScope),
                     relativeTo: nil,
                     bookmarkDataIsStale: &stale
                 )
                 return Resolution(url: url, isStale: stale)
             },
             refresh: { url, scope in
-                let options: URL.BookmarkCreationOptions = scope == .readOnly
-                    ? [.withSecurityScope, .securityScopeAllowOnlyReadAccess]
-                    : [.withSecurityScope]
                 return try url.bookmarkData(
-                    options: options,
+                    options: BookmarkAccessPolicy.creationOptions(for: scope, requiresSecurityScope: requiresSecurityScope),
                     includingResourceValuesForKeys: nil,
                     relativeTo: nil
                 )
             },
             startAccessing: { $0.startAccessingSecurityScopedResource() },
-            stopAccessing: { $0.stopAccessingSecurityScopedResource() }
+            stopAccessing: { $0.stopAccessingSecurityScopedResource() },
+            requiresSecurityScope: requiresSecurityScope
         )
+    }
+
+    nonisolated public func creationOptions(for scope: GameLocation.Scope) -> URL.BookmarkCreationOptions {
+        BookmarkAccessPolicy.creationOptions(for: scope, requiresSecurityScope: requiresSecurityScope)
     }
 }
 
@@ -79,15 +110,18 @@ nonisolated public final class SecurityScopedAccess: @unchecked Sendable {
 
     private let lock = NSLock()
     private let stopAccessing: @Sendable (URL) -> Void
+    private let didStartAccessing: Bool
     private var isStopped = false
 
     fileprivate init(
         url: URL,
         resolvedLocation: GameLocation,
+        didStartAccessing: Bool,
         stopAccessing: @escaping @Sendable (URL) -> Void
     ) {
         self.url = url
         self.resolvedLocation = resolvedLocation
+        self.didStartAccessing = didStartAccessing
         self.stopAccessing = stopAccessing
     }
 
@@ -99,7 +133,38 @@ nonisolated public final class SecurityScopedAccess: @unchecked Sendable {
         }
         isStopped = true
         lock.unlock()
-        stopAccessing(url)
+        if didStartAccessing { stopAccessing(url) }
+    }
+
+    deinit { stop() }
+}
+
+/// Holds an NSOpenPanel URL's temporary scope when one exists. An unsandboxed
+/// build can read the selected path directly, so a missing scope is not a
+/// denial in that configuration.
+nonisolated public final class SecurityScopedURLAccess: @unchecked Sendable {
+    public let url: URL
+
+    private let didStartAccessing: Bool
+    private let lock = NSLock()
+    private var isStopped = false
+
+    nonisolated public init?(url: URL, requiresSecurityScope: Bool = BookmarkAccessPolicy.requiresSecurityScope) {
+        let didStartAccessing = url.startAccessingSecurityScopedResource()
+        guard didStartAccessing || !requiresSecurityScope else { return nil }
+        self.url = url
+        self.didStartAccessing = didStartAccessing
+    }
+
+    nonisolated public func stop() {
+        lock.lock()
+        guard !isStopped else {
+            lock.unlock()
+            return
+        }
+        isStopped = true
+        lock.unlock()
+        if didStartAccessing { url.stopAccessingSecurityScopedResource() }
     }
 
     deinit { stop() }
@@ -164,9 +229,7 @@ public actor GameFileSystemRepository {
 
     /// Creates the bookmark while the URL returned by NSOpenPanel is still authorized.
     public nonisolated func makeGameLocation(gameID: String, for url: URL, scope: GameLocation.Scope = .readOnly) throws -> GameLocation {
-        let options: URL.BookmarkCreationOptions = scope == .readOnly
-            ? [.withSecurityScope, .securityScopeAllowOnlyReadAccess]
-            : [.withSecurityScope]
+        let options = bookmarkResolver.creationOptions(for: scope)
         do {
             let data = try url.bookmarkData(options: options, includingResourceValuesForKeys: nil, relativeTo: nil)
             return GameLocation(
@@ -208,7 +271,8 @@ public actor GameFileSystemRepository {
         }
         let resolvedURL = resolution.url
 
-        guard bookmarkResolver.startAccessing(resolvedURL) else {
+        let didStartAccessing = bookmarkResolver.startAccessing(resolvedURL)
+        guard didStartAccessing || !bookmarkResolver.requiresSecurityScope else {
             throw FileError.securityScopeDenied(location.lastKnownPath ?? location.gameID)
         }
 
@@ -222,7 +286,7 @@ public actor GameFileSystemRepository {
                 // fact. Keep the stale bit only as an input condition.
                 resolvedLocation.resolutionState = .resolvable
             } catch {
-                bookmarkResolver.stopAccessing(resolvedURL)
+                if didStartAccessing { bookmarkResolver.stopAccessing(resolvedURL) }
                 throw FileError.bookmarkResolutionFailed(L10n.text("stale bookmark 更新失败: %@", String(describing: error.localizedDescription)))
             }
         } else {
@@ -232,6 +296,7 @@ public actor GameFileSystemRepository {
         return SecurityScopedAccess(
             url: resolvedURL,
             resolvedLocation: resolvedLocation,
+            didStartAccessing: didStartAccessing,
             stopAccessing: bookmarkResolver.stopAccessing
         )
     }

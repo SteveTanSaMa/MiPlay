@@ -6,6 +6,7 @@ nonisolated enum WineCompatibilityCatalog {
         case windowDriver, windowLoader, audio
         case hapticsUnixBus, hapticsAudio, hapticsWindowsBus, hapticsMMDevice, input
         case exit, passwordFallback
+        case crypt32, wintrust
 
         var target: (unix: Bool, name: String) {
             switch self {
@@ -18,6 +19,8 @@ nonisolated enum WineCompatibilityCatalog {
             case .input: (false, "dinput8.dll")
             case .exit: (false, "ntdll.dll")
             case .passwordFallback: (false, "dwrite.dll")
+            case .crypt32: (false, "crypt32.dll")
+            case .wintrust: (false, "wintrust.dll")
             }
         }
 
@@ -42,6 +45,13 @@ nonisolated enum WineCompatibilityCatalog {
 
         let entryPoint: EntryPoint
         let usesCrossOverLoaderPaths: Bool
+        /// Whether the patched window driver consumes `MIPLAY_GUI_GAME_NAME`
+        /// and `MIPLAY_GUI_GAME_ICON`. Loader-only drivers take the name and
+        /// icon from the signed `GameWindow.app` bundle instead. Absent in
+        /// older catalogs means the branded driver behavior.
+        let providesGameIdentity: Bool?
+
+        var usesGameIdentityEnvironment: Bool { providesGameIdentity ?? true }
     }
 
     struct PrefixBootstrap: Decodable, Sendable {
@@ -61,6 +71,7 @@ nonisolated enum WineCompatibilityCatalog {
         let requirements: [String: [String]]
         let windowRegistration: WindowRegistration?
         let graphicsEnvironment: GraphicsEnvironment
+        let lsfgBackends: [GraphicsBackend]
         let prefixBootstrap: PrefixBootstrap
         let providesMemoryDiagnostics: Bool
         let exitCleanupBuiltIn: Bool
@@ -112,6 +123,10 @@ nonisolated enum WineCompatibilityCatalog {
     }()
 
     static func profile(for runtimeTag: String) -> Profile? { profiles[runtimeTag] }
+
+    static func supportsLSFG(runtimeTag: String, backend: GraphicsBackend) -> Bool {
+        profiles[runtimeTag]?.lsfgBackends.contains(backend) == true
+    }
 
     static func decode(_ data: Data) -> [String: Profile] {
         guard let manifest = try? JSONDecoder().decode(Manifest.self, from: data),

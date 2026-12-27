@@ -10,6 +10,8 @@ struct ToastMessage: Identifiable {
         case warning
         case error
 
+        var isFailure: Bool { self == .warning || self == .error }
+
         var symbol: String {
             switch self {
             case .information: return "info.circle.fill"
@@ -59,15 +61,33 @@ final class ToastCenter {
 }
 
 extension View {
-    func toastPresenter(_ center: ToastCenter, alignment: Alignment, insets: EdgeInsets) -> some View {
-        modifier(ToastPresenter(center: center, alignment: alignment, insets: insets))
+    func toastPresenter(_ center: ToastCenter, alignment: Alignment, insets: EdgeInsets,
+                        includesFailures: Bool = true, launcherGlass: Bool = false) -> some View {
+        modifier(ToastPresenter(center: center, placement: .overlay(alignment, insets, includesFailures: includesFailures), launcherGlass: launcherGlass))
+    }
+
+    func launcherFailurePresenter(_ center: ToastCenter, error: String?, dismissError: @escaping () -> Void) -> some View {
+        modifier(ToastPresenter(center: center, placement: .launcher(error, dismissError: dismissError), launcherGlass: true))
     }
 }
 
 private struct ToastPresenter: ViewModifier {
+    enum Placement {
+        case overlay(Alignment, EdgeInsets, includesFailures: Bool)
+        case launcher(String?, dismissError: () -> Void)
+
+        func accepts(_ kind: ToastMessage.Kind) -> Bool {
+            switch self {
+            case .overlay(_, _, let includesFailures): return includesFailures || !kind.isFailure
+            case .launcher: return kind.isFailure
+            }
+        }
+    }
+
     let center: ToastCenter
-    let alignment: Alignment
-    let insets: EdgeInsets
+    let placement: Placement
+    let launcherGlass: Bool
+    @State private var diagnostics: ToastMessage?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var windowReference = WindowReference()
@@ -82,18 +102,29 @@ private struct ToastPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         let message = current
-        content
+        placedContent(content)
             .background {
                 WindowRegistrar { windowReference.window = $0 }
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-            .overlay(alignment: alignment) {
-                if let message {
-                    ToastBanner(message: message) { dismiss(message.id) }
-                        .padding(insets)
-                        .transition(.opacity)
+            .sheet(item: $diagnostics) { report in
+                VStack(alignment: .leading, spacing: 16) {
+                    Label(report.title, systemImage: report.kind.symbol).font(.headline)
+                    ScrollView {
+                        Text(verbatim: report.detail ?? "")
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 240)
+                    HStack {
+                        Spacer()
+                        Button(L10n.text("好")) { diagnostics = nil }
+                            .keyboardShortcut(.defaultAction)
+                    }
                 }
+                .padding(24)
+                .frame(width: 460)
             }
             .onReceive(center.messages, perform: enqueue)
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)
@@ -115,8 +146,37 @@ private struct ToastPresenter: ViewModifier {
             }
     }
 
+    @ViewBuilder
+    private func placedContent(_ content: Content) -> some View {
+        switch placement {
+        case .overlay(let alignment, let insets, _):
+            content.overlay(alignment: alignment) {
+                if let current {
+                    ToastBanner(message: current, launcherGlass: launcherGlass, diagnostics: $diagnostics) { dismiss(current.id) }
+                        .padding(insets)
+                        .transition(.opacity)
+                }
+            }
+        case .launcher(let error, let dismissError):
+            VStack(alignment: .trailing, spacing: 12) {
+                if let error {
+                    ToastBanner(message: .init(title: L10n.text("错误"), detail: error, kind: .error), launcherGlass: launcherGlass, diagnostics: $diagnostics, dismiss: dismissError)
+                        .task(id: error) {
+                            if visibleWindow?.isKeyWindow == true {
+                                AccessibilityNotification.Announcement(error).post()
+                            }
+                        }
+                } else if let current {
+                    ToastBanner(message: current, launcherGlass: launcherGlass, diagnostics: $diagnostics) { dismiss(current.id) }
+                        .transition(.opacity)
+                }
+                content
+            }
+        }
+    }
+
     private func enqueue(_ message: ToastMessage) {
-        guard visibleWindow != nil else { return }
+        guard placement.accepts(message.kind), visibleWindow != nil else { return }
         if let current {
             guard !current.matchesContent(of: message),
                   !pending.contains(where: { $0.matchesContent(of: message) }) else { return }
@@ -154,12 +214,9 @@ private struct ToastPresenter: ViewModifier {
 
 private struct ToastBanner: View {
     let message: ToastMessage
+    let launcherGlass: Bool
+    @Binding var diagnostics: ToastMessage?
     let dismiss: () -> Void
-
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    private let shape = RoundedRectangle(cornerRadius: 14)
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -175,7 +232,7 @@ private struct ToastBanner: View {
                 if let detail = message.detail {
                     Text(verbatim: detail)
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(launcherGlass ? Color.white.opacity(0.95) : Color.secondary)
                         .lineLimit(4)
                 }
             }
@@ -184,6 +241,16 @@ private struct ToastBanner: View {
             .help(message.announcement)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(message.announcement)
+
+            if message.kind.isFailure, let detail = message.detail,
+               detail.count > 48 || detail.split(separator: "\n").count > 2 {
+                Button { diagnostics = message } label: {
+                    Image(systemName: "info.circle").frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.text("查看详情"))
+                .accessibilityLabel(L10n.text("查看详情"))
+            }
 
             Button(action: dismiss) {
                 Image(systemName: "xmark")
@@ -198,19 +265,36 @@ private struct ToastBanner: View {
         }
         .padding(12)
         .frame(width: 360, alignment: .leading)
-        .background {
-            if reduceTransparency || contrast == .increased {
-                shape.fill(Color(nsColor: .windowBackgroundColor))
-            } else {
-                shape.fill(.thickMaterial)
-            }
-        }
-        .overlay {
-            shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.4 : 0.12))
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
-        .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
+        .modifier(ToastSurface(launcherGlass: launcherGlass))
         .accessibilityElement(children: .contain)
+    }
+}
+
+private struct ToastSurface: ViewModifier {
+    let launcherGlass: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        if launcherGlass {
+            content
+                .modifier(AdaptiveForegroundProtection(isText: true))
+                .modifier(DarkGlassSurface(interactive: false, adaptsToBackground: false))
+        } else {
+            let shape = RoundedRectangle(cornerRadius: 16)
+            content
+                .background {
+                    if reduceTransparency || contrast == .increased {
+                        shape.fill(Color(nsColor: .windowBackgroundColor))
+                    } else {
+                        shape.fill(.thickMaterial)
+                    }
+                }
+                .overlay {
+                    shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.4 : 0.12))
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+        }
     }
 }

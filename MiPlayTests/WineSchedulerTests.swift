@@ -255,6 +255,27 @@ import XCTest
         XCTAssertEqual(persisted.sharedWinePrefix?.absolutePath, prefixURL.path)
         let readiness = await manager.checkReadiness()
         XCTAssertEqual(readiness, .ready(versionPath: runtimeRoot.path))
+
+        // Reproduce a Wine 12 install interrupted after committing the runtime
+        // while the existing shared seed still belongs to Wine 11.22.
+        let tag = "wineforge-12.0-rc2-0.6.11"
+        let nextRoot = runtimeRoot.deletingLastPathComponent().appendingPathComponent(tag)
+        try FileManager.default.copyItem(at: runtimeRoot, to: nextRoot)
+        try await manager.markVersionInstalled(tagName: tag)
+        let failure = RecoveryRecord(kind: "wineRuntimeSetup", target: tag,
+            phase: "runtimePairCommit", detail: "expired lease",
+            payload: ["prefixIdentity": WineVersionManager.sharedPrefixIdentity,
+                      "runtimePath": nextRoot.resolvingSymlinksInPath().path])
+        try await persistence.appendRecoveryRecord(failure)
+        let repaired = try await manager.setupExistingManagedRuntimeIfPresent(tagName: tag)
+        XCTAssertTrue(repaired)
+        let updated = try await persistence.readAppData()
+        XCTAssertEqual(updated.sharedWinePrefix?.runtimeIdentity, tag)
+        XCTAssertNotNil(updated.recoveryRecords.first { $0.id == failure.id }?.resolvedAt)
+        let lease = try await manager.acquireSharedPrefixLease()
+        XCTAssertEqual(lease.prefix.runtimeIdentity, tag)
+        try await provider.releaseSharedPrefixLease(lease)
+
     }
 
     func testPreLaunchValidatorRequiresIntegrityManifestBeforeLaunch() async throws {
@@ -358,6 +379,378 @@ import XCTest
         guard full.errors.count == 1, case .diskSpaceInsufficient(_, _, 0) = full.errors[0] else {
             return XCTFail("Expected the launch space check to fail before integrity verification")
         }
+    }
+
+    private func makeLaunchDLLFixture() throws -> (directory: URL, gameRoot: URL, official: Data,
+                                                   replacement: Data, policy: GameLaunchDLLReplacement) {
+        let directory = try makeTemporaryDirectory()
+        let gameRoot = directory.appendingPathComponent("Game", isDirectory: true)
+        let replacementURL = directory.appendingPathComponent("Compatibility/replacement/mhypbase.dll")
+        let backupURL = directory.appendingPathComponent("Compatibility/official/mhypbase.dll")
+        try FileManager.default.createDirectory(at: gameRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: replacementURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let official = Data("official game library contents".utf8)
+        let replacement = Data("local compatibility library".utf8)
+        try official.write(to: gameRoot.appendingPathComponent("mhypbase.dll"))
+        try replacement.write(to: replacementURL)
+        let policy = GameLaunchDLLReplacement(replacementURL: replacementURL, backupURL: backupURL,
+            officialSHA256: SHA256.hash(data: official).lowercaseHexString, officialSize: UInt64(official.count),
+            replacementSHA256: SHA256.hash(data: replacement).lowercaseHexString, replacementSize: UInt64(replacement.count))
+        return (directory, gameRoot, official, replacement, policy)
+    }
+
+    private func importedDLLFixtureBytes(_ marker: UInt8 = 1) -> Data {
+        var bytes = Data(repeating: 0, count: 128)
+        bytes[0] = 0x4d; bytes[1] = 0x5a; bytes[60] = 64
+        bytes[64] = 0x50; bytes[65] = 0x45; bytes[68] = 0x64; bytes[69] = 0x86
+        bytes[87] = 0x20; bytes[88] = 0x0b; bytes[89] = 0x02; bytes[127] = marker
+        return bytes
+    }
+
+    private func writeDLLManifest(_ bytes: Data, root: URL) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try bytes.write(to: root.appendingPathComponent("mhypbase.dll"))
+        let entry = VersionChecker.PkgVersionEntry(remoteName: "mhypbase.dll", fileSize: Int64(bytes.count),
+                                                   md5: Insecure.MD5.hash(data: bytes).lowercaseHexString)
+        try JSONEncoder().encode(entry).write(to: root.appendingPathComponent("pkg_version"))
+    }
+
+    private func dllGame(_ type: GameType, root: URL, version: String = "1.0.0") -> Game {
+        Game(id: type.rawValue, type: type, installPath: root.path, state: .installed, version: version,
+             lastLaunchDate: nil, solutionApplications: [])
+    }
+
+    func testImportedLaunchDLLSelectionIsIndependentForAllGames() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = GameDLLReplacementStore(support: directory.appendingPathComponent("Support"))
+        let source = directory.appendingPathComponent("mhypbase.dll")
+        var selections: [GameType: GameDLLReplacementStore.Selection] = [:]
+        for (index, type) in GameType.allCases.enumerated() {
+            let replacement = importedDLLFixtureBytes(UInt8(index + 1))
+            try replacement.write(to: source)
+            let selected = try await store.importLibrary(from: source, for: type)
+            selections[type] = selected
+            let root = directory.appendingPathComponent(type.rawValue)
+            let official = Data("official \(type.rawValue)".utf8)
+            try writeDLLManifest(official, root: root)
+            let game = dllGame(type, root: root)
+            let policy = try XCTUnwrap(store.configured(for: game, root: root))
+            XCTAssertEqual(policy.replacementSHA256, selected.sha256)
+            XCTAssertTrue(try store.hasWork(for: game, root: root))
+            try await policy.applyAfterVerification(root: root)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("mhypbase.dll")), replacement)
+            XCTAssertNotNil(try store.pendingRestoration(for: game, root: root))
+            let restored = try await policy.restoreOfficial(root: root)
+            XCTAssertTrue(restored)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("mhypbase.dll")), official)
+            XCTAssertNil(try store.pendingRestoration(for: game, root: root))
+        }
+        let reopened = GameDLLReplacementStore(support: store.support)
+        for type in GameType.allCases { XCTAssertEqual(try reopened.selection(for: type), selections[type]) }
+        XCTAssertEqual(Set(selections.values.map(\.sha256)).count, GameType.allCases.count)
+    }
+
+    func testImportedLaunchDLLRecoverySurvivesReimportRemovalAndDeletedPayload() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = directory.appendingPathComponent("Game")
+        let store = GameDLLReplacementStore(support: directory.appendingPathComponent("Support"))
+        let source = directory.appendingPathComponent("mhypbase.dll")
+        try importedDLLFixtureBytes().write(to: source)
+        _ = try await store.importLibrary(from: source, for: .honkaiStarRail)
+        let official = Data("official HSR library".utf8)
+        try writeDLLManifest(official, root: root)
+        let game = dllGame(.honkaiStarRail, root: root)
+        let first = try XCTUnwrap(store.configured(for: game, root: root))
+        try await first.applyAfterVerification(root: root)
+        try importedDLLFixtureBytes(2).write(to: source)
+        let second = try await store.importLibrary(from: source, for: game.type)
+        XCTAssertNotEqual(first.replacementSHA256, second.sha256)
+        try store.removeSelection(for: game.type)
+        try FileManager.default.removeItem(at: first.replacementURL)
+        XCTAssertNil(try store.selection(for: game.type))
+        XCTAssertTrue(try store.hasWork(for: game, root: root))
+        let reopened = GameDLLReplacementStore(support: store.support)
+        let recovery = try XCTUnwrap(reopened.pendingRestoration(for: game, root: root))
+        XCTAssertEqual(recovery.replacementSHA256, first.replacementSHA256)
+        let restored = try await recovery.restoreOfficial(root: root)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("mhypbase.dll")), official)
+        XCTAssertNil(try reopened.pendingRestoration(for: game, root: root))
+        XCTAssertFalse(try reopened.hasWork(for: game, root: root))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.backupURL.path))
+    }
+
+    func testImportedLaunchDLLRecoveryIsBoundToInstallationAndOfficialManifest() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = directory.appendingPathComponent("Game")
+        let otherRoot = directory.appendingPathComponent("OtherGame")
+        let store = GameDLLReplacementStore(support: directory.appendingPathComponent("Support"))
+        let source = directory.appendingPathComponent("mhypbase.dll")
+        try importedDLLFixtureBytes().write(to: source)
+        _ = try await store.importLibrary(from: source, for: .genshinImpact)
+        try writeDLLManifest(Data("first official".utf8), root: root)
+        try writeDLLManifest(Data("other official".utf8), root: otherRoot)
+        let game = dllGame(.genshinImpact, root: root)
+        let policy = try XCTUnwrap(store.configured(for: game, root: root))
+        try await policy.applyAfterVerification(root: root)
+        XCTAssertNil(try store.pendingRestoration(for: game, root: otherRoot))
+        do {
+            _ = try await policy.restoreOfficial(root: otherRoot)
+            XCTFail("A restore snapshot must not apply to another installation")
+        } catch {}
+        let updated = Data("second official after independent update".utf8)
+        try writeDLLManifest(updated, root: root)
+        XCTAssertNil(try store.pendingRestoration(for: game, root: root))
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("mhypbase.dll")), updated)
+        let next = try XCTUnwrap(store.configured(for: dllGame(game.type, root: root, version: "2.0.0"), root: root))
+        XCTAssertNotEqual(next.backupURL, policy.backupURL)
+        try await next.applyAfterVerification(root: root)
+        _ = try await next.restoreOfficial(root: root)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: policy.backupURL.path))
+        XCTAssertEqual(try Data(contentsOf: next.backupURL), updated)
+    }
+
+    func testImportedLaunchDLLRejectsUnknownOfficialAndChangedManifest() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = directory.appendingPathComponent("Game")
+        let store = GameDLLReplacementStore(support: directory.appendingPathComponent("Support"))
+        let source = directory.appendingPathComponent("mhypbase.dll")
+        try importedDLLFixtureBytes().write(to: source)
+        _ = try await store.importLibrary(from: source, for: .genshinImpact)
+        let official = Data("official verified library".utf8)
+        try writeDLLManifest(official, root: root)
+        let game = dllGame(.genshinImpact, root: root)
+        let policy = try XCTUnwrap(store.configured(for: game, root: root))
+        let manifest = root.appendingPathComponent("pkg_version")
+        var changed = try Data(contentsOf: manifest)
+        changed.append(0x0a)
+        try changed.write(to: manifest)
+        do {
+            try await policy.applyAfterVerification(root: root)
+            XCTFail("Manifest changes since verification must prevent replacement")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("mhypbase.dll")), official)
+        XCTAssertNil(try store.pendingRestoration(for: game, root: root))
+        let fresh = try XCTUnwrap(store.configured(for: game, root: root))
+        try await fresh.applyAfterVerification(root: root)
+        let unknown = Data("unknown external mutation".utf8)
+        try unknown.write(to: root.appendingPathComponent("mhypbase.dll"))
+        XCTAssertThrowsError(try store.configured(for: game, root: root))
+        let recovery = try XCTUnwrap(store.pendingRestoration(for: game, root: root))
+        do {
+            _ = try await recovery.restoreOfficial(root: root)
+            XCTFail("An unrecognized target must remain untouched")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("mhypbase.dll")), unknown)
+        XCTAssertNotNil(try store.pendingRestoration(for: game, root: root))
+    }
+
+    func testImportedLaunchDLLRejectsInvalidPEAndUnverifiedLegacyPayload() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = GameDLLReplacementStore(support: directory.appendingPathComponent("Support"))
+        let source = directory.appendingPathComponent("mhypbase.dll")
+        try Data("not a DLL".utf8).write(to: source)
+        do {
+            _ = try await store.importLibrary(from: source, for: .genshinImpact)
+            XCTFail("An arbitrary file must not become a selected DLL")
+        } catch {}
+        XCTAssertNil(try store.selection(for: .genshinImpact))
+        let legacy = store.support.appendingPathComponent("GameCompatibility/ZenlessZoneZero/3.3.0/replacement/mhypbase.dll")
+        try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try importedDLLFixtureBytes().write(to: legacy)
+        XCTAssertThrowsError(try store.selection(for: .zenlessZoneZero))
+        try store.removeSelection(for: .zenlessZoneZero)
+        XCTAssertNil(try store.selection(for: .zenlessZoneZero), "A removed selection must not migrate again")
+    }
+
+    func testConcurrentIdenticalLaunchDLLImportsReuseOneImmutablePayload() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = GameDLLReplacementStore(support: directory.appendingPathComponent("Support"))
+        let source = directory.appendingPathComponent("mhypbase.dll")
+        try importedDLLFixtureBytes().write(to: source)
+        let selections = try await withThrowingTaskGroup(of: GameDLLReplacementStore.Selection.self) { group in
+            for _ in 0..<8 {
+                group.addTask { try await store.importLibrary(from: source, for: .honkaiStarRail) }
+            }
+            var result: [GameDLLReplacementStore.Selection] = []
+            for try await selected in group { result.append(selected) }
+            return result
+        }
+        XCTAssertEqual(selections.count, 8)
+        XCTAssertEqual(Set(selections.map(\.sha256)).count, 1)
+        XCTAssertEqual(try store.selection(for: .honkaiStarRail), selections.first)
+        try store.removeSelection(for: .honkaiStarRail)
+        XCTAssertNil(try store.selection(for: .honkaiStarRail))
+    }
+
+    func testCancelledLaunchDLLImportKeepsThePreviousSelection() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = GameDLLReplacementStore(support: directory.appendingPathComponent("Support"))
+        let source = directory.appendingPathComponent("mhypbase.dll")
+        try importedDLLFixtureBytes().write(to: source)
+        let original = try await store.importLibrary(from: source, for: .genshinImpact)
+        try importedDLLFixtureBytes(2).write(to: source)
+        let task = Task { try await store.importLibrary(from: source, for: .genshinImpact) }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("An already cancelled import must not change the selection")
+        } catch is CancellationError {}
+        XCTAssertEqual(try store.selection(for: .genshinImpact), original)
+    }
+
+    func testLaunchDLLReplacementBacksUpOfficialAndRestoresBeforeNextVerification() async throws {
+        let fixture = try makeLaunchDLLFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let target = fixture.gameRoot.appendingPathComponent("mhypbase.dll")
+        let initial = try await fixture.policy.prepareForVerification(root: fixture.gameRoot)
+        XCTAssertFalse(initial)
+        XCTAssertEqual(try Data(contentsOf: target), fixture.official)
+        try await fixture.policy.applyAfterVerification(root: fixture.gameRoot)
+        XCTAssertEqual(try Data(contentsOf: target), fixture.replacement)
+        XCTAssertEqual(try Data(contentsOf: fixture.policy.backupURL), fixture.official)
+        let backupBefore = try FileManager.default.attributesOfItem(atPath: fixture.policy.backupURL.path)
+
+        let restored = try await fixture.policy.prepareForVerification(root: fixture.gameRoot)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(try Data(contentsOf: target), fixture.official)
+        try await fixture.policy.applyAfterVerification(root: fixture.gameRoot)
+        XCTAssertEqual(try Data(contentsOf: target), fixture.replacement)
+        XCTAssertEqual(try Data(contentsOf: fixture.policy.backupURL), fixture.official)
+        let backupAfter = try FileManager.default.attributesOfItem(atPath: fixture.policy.backupURL.path)
+        XCTAssertEqual(backupBefore[.systemFileNumber] as? NSNumber, backupAfter[.systemFileNumber] as? NSNumber)
+        XCTAssertEqual(backupBefore[.modificationDate] as? Date, backupAfter[.modificationDate] as? Date)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: fixture.gameRoot.path)
+            .contains { $0.hasPrefix(".miplay-launch-dll-") })
+    }
+
+    func testLaunchDLLReplacementPreservesFilesWhenSourceBackupOrTargetIsInvalid() async throws {
+        let fixture = try makeLaunchDLLFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let target = fixture.gameRoot.appendingPathComponent("mhypbase.dll")
+        let wrongSource = Data(repeating: 0, count: fixture.replacement.count)
+        try wrongSource.write(to: fixture.policy.replacementURL)
+        do {
+            try await fixture.policy.applyAfterVerification(root: fixture.gameRoot)
+            XCTFail("A same-size replacement with the wrong hash must fail")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: target), fixture.official)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.policy.backupURL.path))
+
+        try fixture.replacement.write(to: fixture.policy.replacementURL)
+        let unknown = Data("unknown installed data".utf8)
+        try unknown.write(to: target)
+        let unrecognized = try await fixture.policy.prepareForVerification(root: fixture.gameRoot)
+        XCTAssertFalse(unrecognized)
+        XCTAssertEqual(try Data(contentsOf: target), unknown)
+        do {
+            try await fixture.policy.applyAfterVerification(root: fixture.gameRoot)
+            XCTFail("An unverified installed DLL must not be backed up or replaced")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: target), unknown)
+
+        try fixture.replacement.write(to: target)
+        do {
+            _ = try await fixture.policy.prepareForVerification(root: fixture.gameRoot)
+            XCTFail("A missing official backup must prevent restoration")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: target), fixture.replacement)
+        try FileManager.default.createDirectory(at: fixture.policy.backupURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let badBackup = Data(repeating: 0, count: fixture.official.count)
+        try badBackup.write(to: fixture.policy.backupURL)
+        do {
+            _ = try await fixture.policy.prepareForVerification(root: fixture.gameRoot)
+            XCTFail("An invalid official backup must prevent restoration")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: target), fixture.replacement)
+        try fixture.official.write(to: target)
+        do {
+            try await fixture.policy.applyAfterVerification(root: fixture.gameRoot)
+            XCTFail("An existing invalid backup must be preserved and reported")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: target), fixture.official)
+        XCTAssertEqual(try Data(contentsOf: fixture.policy.backupURL), badBackup)
+
+        try FileManager.default.removeItem(at: target)
+        let missing = try await fixture.policy.prepareForVerification(root: fixture.gameRoot)
+        XCTAssertFalse(missing)
+        do {
+            try await fixture.policy.applyAfterVerification(root: fixture.gameRoot)
+            XCTFail("The helper must not repair an absent installed file")
+        } catch {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    func testLaunchDLLRestorationSurvivesRemovedSourceAndPreservesUnknownFiles() async throws {
+        let fixture = try makeLaunchDLLFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let target = fixture.gameRoot.appendingPathComponent("mhypbase.dll")
+        try await fixture.policy.applyAfterVerification(root: fixture.gameRoot)
+        try FileManager.default.removeItem(at: fixture.policy.replacementURL)
+        let restored = try await fixture.policy.restoreOfficial(root: fixture.gameRoot)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(try Data(contentsOf: target), fixture.official)
+        let repeated = try await fixture.policy.restoreOfficial(root: fixture.gameRoot)
+        XCTAssertFalse(repeated)
+
+        let unknown = Data("independently changed game library".utf8)
+        try unknown.write(to: target)
+        do {
+            _ = try await fixture.policy.restoreOfficial(root: fixture.gameRoot)
+            XCTFail("Exit restoration must preserve a library changed by another writer")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: target), unknown)
+        XCTAssertEqual(try Data(contentsOf: fixture.policy.backupURL), fixture.official)
+
+        try fixture.replacement.write(to: target)
+        try Data(repeating: 0, count: fixture.official.count).write(to: fixture.policy.backupURL)
+        do {
+            _ = try await fixture.policy.restoreOfficial(root: fixture.gameRoot)
+            XCTFail("An invalid official backup must fail without destroying the installed replacement")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: target), fixture.replacement)
+    }
+
+    func testLaunchDLLReplacementRejectsSymlinkedLibraries() async throws {
+        let fixture = try makeLaunchDLLFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let target = fixture.gameRoot.appendingPathComponent("mhypbase.dll")
+        let other = fixture.directory.appendingPathComponent("other.dll")
+        try fixture.replacement.write(to: other)
+        try FileManager.default.removeItem(at: fixture.policy.replacementURL)
+        try FileManager.default.createSymbolicLink(at: fixture.policy.replacementURL, withDestinationURL: other)
+        do {
+            try await fixture.policy.applyAfterVerification(root: fixture.gameRoot)
+            XCTFail("A symlinked replacement must fail")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: target), fixture.official)
+        try FileManager.default.removeItem(at: fixture.policy.replacementURL)
+        try fixture.replacement.write(to: fixture.policy.replacementURL)
+        try FileManager.default.removeItem(at: target)
+        try FileManager.default.createSymbolicLink(at: target, withDestinationURL: other)
+        do {
+            _ = try await fixture.policy.prepareForVerification(root: fixture.gameRoot)
+            XCTFail("A symlinked installed DLL must fail")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: other), fixture.replacement)
+        try FileManager.default.removeItem(at: target)
+        try fixture.official.write(to: target)
+        try fixture.official.write(to: other)
+        try FileManager.default.createDirectory(at: fixture.policy.backupURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: fixture.policy.backupURL, withDestinationURL: other)
+        do {
+            try await fixture.policy.applyAfterVerification(root: fixture.gameRoot)
+            XCTFail("A symlinked official backup must fail")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: target), fixture.official)
+        XCTAssertEqual(try Data(contentsOf: other), fixture.official)
     }
 
     func testPreLaunchValidatorStaleWritebackFailureBlocksValidation() async throws {
@@ -706,79 +1099,28 @@ import XCTest
         XCTAssertTrue(remainingStaging.isEmpty, "remaining staging entries: \(remainingStaging)")
     }
 
-    func testWineSchedulerPublishesDownloadMetrics() async throws {
-        let archive = try makeWineArchive(fillerBytes: 20_000)
-        let network = try makeWineNetwork(archive: archive, chunkDelay: 0.01)
-        let fixture = try await makeScheduler(networkProvider: network)
-        let progressStream = await fixture.scheduler.makeProgressStream()
-        let progressCollector = Task { () -> TaskProgress? in
-            for await progress in progressStream {
-                guard progress.phase == L10n.text("正在下载 Wine"), progress.download != nil else { continue }
-                return progress
-            }
-            return nil
-        }
+    // The fixed Wine runtime now installs from a pinned signed disk image.
+    // Extraction cannot be synthesized in a unit test, so download/extraction
+    // progress plumbing is covered by the transport tests and the opt-in
+    // MIPLAY_TEST_WINEFORGE_DMG integration check.
 
-        let receipt = try await fixture.scheduler.enqueueReceipt(
-            type: .wineRuntimeSetup,
-            gameId: nil,
-            context: ["runtimeIdentity": WineVersionManager.fixedRuntimeTag]
-        )
-        let result = try await waitForTask(receipt.taskID, scheduler: fixture.scheduler)
-        let progress = await progressCollector.value
-
-        XCTAssertEqual(result.state, .completed, result.error ?? result.recovery ?? "no detail")
-        XCTAssertNotNil(progress)
-        XCTAssertGreaterThan(progress?.download?.totalBytes ?? 0, 0)
-        XCTAssertGreaterThanOrEqual(progress?.download?.bytesReceived ?? -1, 0)
-        XCTAssertGreaterThanOrEqual(progress?.download?.speed ?? -1, 0)
-    }
-
-    func testWineSchedulerRetainsTransferSizeDuringExtraction() async throws {
-        let archive = try makeWineArchive(fillerBytes: 20_000)
-        let network = try makeWineNetwork(archive: archive, chunkDelay: 0.01)
-        let fixture = try await makeScheduler(networkProvider: network)
-        let progressStream = await fixture.scheduler.makeProgressStream()
-        let progressCollector = Task { () -> TaskProgress? in
-            for await progress in progressStream {
-                guard progress.phase == L10n.text("正在解压 Wine") else { continue }
-                return progress
-            }
-            return nil
-        }
-
-        let receipt = try await fixture.scheduler.enqueueReceipt(
-            type: .wineRuntimeSetup,
-            gameId: nil,
-            context: ["runtimeIdentity": WineVersionManager.fixedRuntimeTag]
-        )
-        let result = try await waitForTask(receipt.taskID, scheduler: fixture.scheduler)
-        let progress = await progressCollector.value
-
-        XCTAssertEqual(result.state, .completed, result.error ?? result.recovery ?? "no detail")
-        XCTAssertNotNil(progress)
-        XCTAssertGreaterThan(progress?.download?.bytesReceived ?? -1, 0)
-        XCTAssertGreaterThan(progress?.download?.totalBytes ?? 0, 0)
-        XCTAssertEqual(progress?.download?.speed, 0)
-    }
-
+    /// The commit boundary normalizes an executable bit stripped by extraction;
+    /// the pinned DMG itself is covered by the opt-in integration test.
     func testWineRuntimeCommitNormalizesBinaryPermissions() async throws {
-        let archive = try makeWineArchive(fillerBytes: 20_000)
-        let fixture = try await makeScheduler(networkProvider: makeWineNetwork(archive: archive))
-        let receipt = try await fixture.scheduler.enqueueReceipt(
-            type: .wineRuntimeSetup,
-            gameId: nil,
-            context: ["runtimeIdentity": WineVersionManager.fixedRuntimeTag]
-        )
-        let result = try await waitForTask(receipt.taskID, scheduler: fixture.scheduler)
+        let fixture = try await makeScheduler()
+        let repository = await fixture.registry.fileSystemRepository
+        let support = await repository.appSupportDirectory()
+        let pair = try makeFixedWineRuntimePair(appSupport: support)
+        let binaryURL = URL(fileURLWithPath: pair.runtime.binaryPath)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: binaryURL.path)
 
-        XCTAssertEqual(result.state, .completed, result.error ?? result.recovery ?? "no detail")
-        let runtime = await fixture.wineManager.validatedRuntime()
-        XCTAssertNotNil(runtime)
-        if let binaryPath = runtime?.rootURL.appendingPathComponent("bin/wine").path {
-            let mode = try FileManager.default.attributesOfItem(atPath: binaryPath)[.posixPermissions] as? NSNumber
-            XCTAssertEqual(mode.map { $0.intValue & 0o111 }, 0o111)
-        }
+        try await fixture.wineManager.markVersionInstalled(tagName: WineVersionManager.fixedRuntimeTag)
+
+        let mode = try FileManager.default.attributesOfItem(atPath: binaryURL.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode.map { $0.intValue & 0o111 }, 0o111)
+        let record = try await fixture.persistence.readAppData().managedWineRuntime
+        XCTAssertEqual(record?.identity, WineVersionManager.fixedRuntimeTag)
+        XCTAssertEqual(record?.binaryPath, binaryURL.path)
     }
 
     func testWineInterruptedTaskBecomesRecoveryRequiredWithoutAutomaticRetry() async throws {
@@ -814,38 +1156,26 @@ import XCTest
         XCTAssertEqual(data.taskHistory.first?.status, ScheduledTaskState.failed.rawValue)
     }
 
+    /// A failed runtime-record write must not commit the install, and a retry
+    /// after the failure clears must succeed.
     func testWineInstallDoesNotCompleteWhenPersistenceFailsAndCanRetry() async throws {
-        let archive = try makeWineArchive(fillerBytes: 1_000)
-        let network = try makeWineNetwork(archive: archive)
-        let fixture = try await makeScheduler(networkProvider: network)
-        let version = WineVersionInfo(
-            id: WineVersionManager.fixedRuntimeTag,
-            tagName: WineVersionManager.fixedRuntimeTag,
-            name: "Test",
-            downloadURL: URL(string: "https://github.com/yaagl/anime-game-wine/releases/download/wine-crossover-11.0-1-signed/wine-crossover-11.0-1-osx64-signed.tar.xz")!,
-            fileSize: Int64(archive.count),
-            publishedAt: Date()
-        )
+        let fixture = try await makeScheduler()
+        let repository = await fixture.registry.fileSystemRepository
+        let support = await repository.appSupportDirectory()
+        _ = try makeFixedWineRuntimePair(appSupport: support)
 
         await fixture.persistence.injectWriteFailure("安装记录写入失败")
-        let firstPhases = await collectWinePhases(
-            fixture.wineManager.downloadAndInstall(version: version, taskID: UUID())
-        )
-        XCTAssertTrue(firstPhases.contains { if case .failed = $0 { return true }; return false })
-        XCTAssertFalse(firstPhases.contains { if case .completed = $0 { return true }; return false })
+        do {
+            try await fixture.wineManager.markVersionInstalled(tagName: WineVersionManager.fixedRuntimeTag)
+            XCTFail("A failed persistence write must not complete the install")
+        } catch { }
         let failedData = try await fixture.persistence.readAppData()
         XCTAssertNil(failedData.managedWineRuntime)
-        XCTAssertNil(failedData.sharedWinePrefix)
 
         await fixture.persistence.clearWriteFailure()
-        let secondPhases = await collectWinePhases(
-            fixture.wineManager.downloadAndInstall(version: version, taskID: UUID())
-        )
-        XCTAssertTrue(secondPhases.contains { if case .installed = $0 { return true }; return false }, "phases: \(secondPhases)")
-        XCTAssertTrue(secondPhases.contains { if case .completed = $0 { return true }; return false }, "phases: \(secondPhases)")
+        try await fixture.wineManager.markVersionInstalled(tagName: WineVersionManager.fixedRuntimeTag)
         let completedData = try await fixture.persistence.readAppData()
         XCTAssertEqual(completedData.managedWineRuntime?.identity, WineVersionManager.fixedRuntimeTag)
-        XCTAssertEqual(completedData.sharedWinePrefix?.identity, WineVersionManager.sharedPrefixIdentity)
     }
 
     func testScheduledTaskCancellationPoliciesMatchSideEffectBoundaries() {
@@ -1106,11 +1436,13 @@ import XCTest
             prefixURL: prefix,
             fileManager: fileManager
         )
-        // 国服 7.1.0 实测：直启会被 HoYoKProtect 内核驱动加载失败挡住（WDFLDR），
-        // 因此默认走 Steam 兼容存根；存根路径的代价是强制退出菜单多一个 "wine" 条目
-        // （详见 `LaunchCompatibilityEnvironment.launchInvocation` 注释）。
+        // 国服 7.2.0 实测：HoYoKProtect 经 Steam 存根仍会加载内核驱动，云端参数
+        // 经存根转发后不再走驱动加载（WineForge 11.22 无 WDFLDR 错误）。
         XCTAssertEqual(invocation.program, "C:\\windows\\system32\\steam.exe")
-        XCTAssertEqual(invocation.arguments, ["Z:\\games\\YuanShen.exe"])
+        XCTAssertEqual(invocation.arguments, [
+            "Z:\\games\\YuanShen.exe",
+            "-platform_type", "CLOUD_THIRD_PARTY_PC", "-is_cloud", "1",
+        ])
         XCTAssertEqual(
             LaunchCompatibilityEnvironment.additionalEnvironment(for: .genshinImpact)["WINEESYNC"],
             "1"
@@ -1188,8 +1520,10 @@ import XCTest
 
         XCTAssertEqual(staging.missingAssetNames.count, 9)
         XCTAssertEqual(LaunchCompatibilityEnvironment.missingRequiredLaunchAssets(for: .zenlessZoneZero, staging: staging).count, 4)
-        XCTAssertEqual(staging.stagedGameFiles.count, 1)
-        XCTAssertTrue(fileManager.fileExists(atPath: vulkanURL.path + ".miplay-launch-bak"))
+        // ZZZ no longer stages its bundled Vulkan loader; that path is
+        // recovery-only for interrupted older sessions.
+        XCTAssertEqual(staging.stagedGameFiles.count, 0)
+        XCTAssertTrue(fileManager.fileExists(atPath: vulkanURL.path))
 
         let invocation = LaunchCompatibilityEnvironment.launchInvocation(
             gameType: .zenlessZoneZero,

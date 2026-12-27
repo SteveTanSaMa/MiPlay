@@ -1,10 +1,33 @@
+diff --git a/loader/main.c b/loader/main.c
+index 71ba308..734b537 100644
 --- a/loader/main.c
 +++ b/loader/main.c
-@@ -164,16 +164,74 @@
+@@ -164,16 +164,102 @@ static void *try_dlopen( const char *argv0 )
  }
  
  
 +#if defined(__APPLE__) && defined(__x86_64__)
++/* The direct launcher may pass a Unix executable path while the environment
++ * carries the Z: Windows form; accept either spelling of the same file. */
++static int miplay_guest_path_matches( const char *expected, const char *actual )
++{
++    char unix_path[PATH_MAX];
++    const char *src;
++    size_t i = 0;
++
++    if (!strcasecmp( expected, actual )) return 1;
++    if ((expected[0] != 'Z' && expected[0] != 'z') || expected[1] != ':') return 0;
++    src = expected + 2;
++    while (*src)
++    {
++        if (i + 1 >= sizeof(unix_path)) return 0;
++        unix_path[i++] = (*src == '\\') ? '/' : *src;
++        src++;
++    }
++    unix_path[i] = 0;
++    return !strcmp( unix_path, actual );
++}
++
 +/*
 + * Give just the selected Windows game the identity of its signed macOS
 + * window bundle. WineForge derives its loader from ntdll.so, so starting
@@ -17,19 +40,21 @@
 +    const char *expected = getenv( "MIPLAY_GUI_GAME_EXECUTABLE" );
 +    const char *actual, *separator;
 +    struct stat current_loader, runtime_loader, bundled_loader;
-+    char current[PATH_MAX], runtime_exe[PATH_MAX], *saved_arg;
++    char current[PATH_MAX], current_real[PATH_MAX], runtime_exe[PATH_MAX], bundle_real[PATH_MAX], *saved_arg;
 +    uint32_t current_length = sizeof(current);
 +    size_t runtime_directory_length;
 +
-+    /* Only a Wine-created game child may adopt the bundle. */
++    /* The direct route starts the game before the Wine server socket and
++     * WINELOADERNOEXEC exist. The path and inode checks below are the identity
++     * proof: only the selected game executable, launched through the signed
++     * bundle entry, can satisfy them. */
 +    if (argc < 2 || !bundle_exe || bundle_exe[0] != '/' || !runtime_ntdll ||
-+        runtime_ntdll[0] != '/' || !expected || !*expected ||
-+        !getenv( "WINESERVERSOCKET" ) || !getenv( "WINELOADERNOEXEC" ))
++        runtime_ntdll[0] != '/' || !expected || !*expected)
 +        return NULL;
 +
 +    actual = argv[1];
 +    if (!strncmp( actual, "\\??\\", 4 ) || !strncmp( actual, "\\\\?\\", 4 )) actual += 4;
-+    if (strcasecmp( expected, actual )) return NULL;
++    if (!miplay_guest_path_matches( expected, actual )) return NULL;
 +
 +    /* The bundle entry and the loader adjacent to ntdll must be hardlinks
 +     * to this loader. This is also the launch supervisor's process identity. */
@@ -47,7 +72,12 @@
 +        current_loader.st_dev != bundled_loader.st_dev || current_loader.st_ino != bundled_loader.st_ino)
 +        return NULL;
 +
-+    if (!strcmp( current, bundle_exe )) return dlopen( runtime_ntdll, RTLD_NOW );
++    /* The bundle entry and the runtime loader are hardlinks to the same inode,
++     * so compare canonical paths to tell the re-exec'd process from the
++     * original one (macOS may resolve /tmp to /private/tmp). */
++    if (realpath( current, current_real ) && realpath( bundle_exe, bundle_real ) &&
++        !strcmp( current_real, bundle_real ))
++        return dlopen( runtime_ntdll, RTLD_NOW );
 +
 +    /* Re-exec before AppKit checks in while retaining Wine's server socket. */
 +    saved_arg = argv[0];

@@ -109,7 +109,8 @@ extension TaskScheduler {
         }
 
         let restoreGraphics = game.type != .honkaiStarRail && access.resolvedLocation.scope == .readWrite
-            && !LaunchCompatibilityEnvironment.pendingGameFileRestorations(gameType: game.type, gameDirectory: access.url).isEmpty
+            && (!LaunchCompatibilityEnvironment.pendingGameFileRestorations(gameType: game.type, gameDirectory: access.url).isEmpty
+                || (game.type == .zenlessZoneZero && OptiScalerDeployment.pending(access.url)))
         if automatic && restoreGraphics {
             throw SchedulerError.recoveryRequired(L10n.text("游戏存在未完成的文件恢复，请先校验游戏文件"))
         }
@@ -184,17 +185,23 @@ extension TaskScheduler {
                 }
             }
             try Task.checkCancellation()
-            _ = try await SophonInstaller(session: sophonSession).repair(game: game.type, destination: access.url,
-                expectedVersion: repairRequest.version, paths: remaining, holding: directoryLease) { [weak self] tick in
-                    await self?.reportIntegrityProgress(taskID, phase: "正在修复游戏文件", fraction: tick.fractionCompleted)
-                }
+            if !remaining.isEmpty {
+                let region = try sophonRegion(for: game, context: repairContext ?? [:], directory: access.url)
+                _ = try await SophonInstaller(session: sophonSession).repair(game: game.type, region: region, destination: access.url,
+                    expectedVersion: repairRequest.version, paths: remaining, holding: directoryLease) { [weak self] tick in
+                        await self?.reportIntegrityProgress(taskID, phase: "正在修复游戏文件", fraction: tick.fractionCompleted)
+                    }
+            }
         }
 
         try Task.checkCancellation()
         let verificationPhase = automatic ? "正在校验或修复文件" : "正在校验游戏文件"
         try await phase(taskID, verificationPhase, progress: nil)
+        // A receipt is bound to the manifest digests and file metadata. A
+        // manual check reuses it too; otherwise every check rereads the whole
+        // installation even when nothing changed.
         let result = try await integrityVerifier.verify(gameType: game.type, installPath: access.url.path,
-            expectedVersion: game.version, forceFullScan: !repair && !automatic) { [weak self] progress in
+            expectedVersion: game.version, forceFullScan: false) { [weak self] progress in
             await self?.reportIntegrityProgress(taskID, phase: verificationPhase, fraction: progress)
         }
         try Task.checkCancellation()

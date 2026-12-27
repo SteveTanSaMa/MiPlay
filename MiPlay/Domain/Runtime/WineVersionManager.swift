@@ -115,7 +115,11 @@ public actor WineVersionManager {
     internal let wineVersionDownloader: WineVersionDownloader
     internal let logWriter: LogWriter
     internal let wineRuntimeProvider: WineRuntimeProvider?
-    internal nonisolated static let managedWineTags: Set<String> = [fixedRuntimeTag]
+    /// Every approved entry that shares the managed `WineVersions` layout.
+    internal nonisolated static let managedWineTags: Set<String> = Set(
+        WineRuntimeDescriptor.approvedTags.filter {
+            WineRuntimeDescriptor.approved(tag: $0)?.variant.isSelectable == true
+        })
     internal var activeDownloadTasks: [UUID: Task<Void, Never>] = [:]
     internal var activeDownloadTags: [UUID: String] = [:]
 
@@ -142,14 +146,21 @@ public actor WineVersionManager {
         do {
             let appData = try await persistenceStore.readAppData()
             selectedSourceID = BuiltInWineVersions.officialSource.sourceID
-            runtimeRecord = appData.managedWineRuntime?.identity == Self.fixedRuntimeTag
-                ? appData.managedWineRuntime
-                : nil
+            let persistedVariant = appData.wineRuntimeVariant.isSelectable ? appData.wineRuntimeVariant : .stable
+            selectedVersionTag = persistedVariant.runtimeTag
+            runtimeRecord = appData.managedWineRuntime.flatMap { record in
+                guard Self.managedWineTags.contains(record.identity),
+                      WineRuntimeDescriptor.approved(tag: record.identity)?.variant.isExperimental != true else { return nil }
+                return record
+            }
             prefixRecord = appData.sharedWinePrefix?.identity == Self.sharedPrefixIdentity
                 ? appData.sharedWinePrefix
                 : nil
-            selectedVersionTag = runtimeRecord?.identity
-            installedVersionTags = runtimeRecord == nil ? [] : [Self.fixedRuntimeTag]
+            let support = await fileSystemRepository.appSupportDirectory()
+            installedVersionTags = Set(Self.managedWineTags.filter {
+                guard let descriptor = WineRuntimeDescriptor.approved(tag: $0) else { return false }
+                return Self.isRuntimeInstalled(at: descriptor.sourceRoot(support: support))
+            })
             perGameOverrides = [:]
             await logWriter.info("Wine 运行时管理器已初始化: \(runtimeRecord == nil ? "未安装" : "已安装")，共享 prefix: \(prefixRecord == nil ? "未准备" : "已准备")", module: "WineVersionManager")
             await logWriter.record(.init(
@@ -206,14 +217,28 @@ public actor WineVersionManager {
     /// managed directory. This avoids an unnecessary catalog/API dependency
     /// when a previous download completed but the app was interrupted before
     /// prefix preparation or AppData commit.
-    public func setupExistingManagedRuntimeIfPresent() async throws -> Bool {
-        try await validateSetupRecoveryState()
+    public func setupExistingManagedRuntimeIfPresent(tagName: String = WineVersionManager.fixedRuntimeTag) async throws -> Bool {
+        let retries = try await validateSetupRecoveryState(retrying: tagName)
         guard let wineRuntimeProvider else {
             throw VersionManagerError.recoveryRequired(L10n.text("缺少固定 Wine runtime provider"))
         }
+        guard let descriptor = WineRuntimeDescriptor.approved(tag: tagName),
+              descriptor.variant.isSelectable else {
+            throw VersionManagerError.versionNotFound(tagName)
+        }
+        if descriptor.variant.isExperimental {
+            let support = await fileSystemRepository.appSupportDirectory()
+            let rootURL = descriptor.sourceRoot(support: support).resolvingSymlinksInPath().standardizedFileURL
+            guard Self.isRuntimeInstalled(at: rootURL) else { return false }
+            _ = try await wineRuntimeProvider.load(runtime: ManagedWineRuntime(tagName: tagName, rootURL: rootURL))
+            installedVersionTags.insert(tagName)
+            cachedVersions = nil
+            cacheTimestamp = nil
+            return true
+        }
         let versionsDir = await wineVersionsDirectory()
         let rootURL = versionsDir
-            .appendingPathComponent(Self.fixedRuntimeTag, isDirectory: true)
+            .appendingPathComponent(tagName, isDirectory: true)
             .resolvingSymlinksInPath()
             .standardizedFileURL
         let canonicalVersionsDir = versionsDir.resolvingSymlinksInPath().standardizedFileURL
@@ -228,13 +253,13 @@ public actor WineVersionManager {
             throw VersionManagerError.recoveryRequired(L10n.text("MiPlay 托管的 Wine 目录存在，但 binary 不完整"))
         }
 
-        let runtime = ManagedWineRuntime(tagName: Self.fixedRuntimeTag, rootURL: rootURL)
+        let runtime = ManagedWineRuntime(tagName: tagName, rootURL: rootURL)
         _ = try await wineRuntimeProvider.load(runtime: runtime)
         // A committed migration seed needs no Wine session on ordinary app
         // startup. Settings are applied to the private prefix at game launch.
         // Incomplete records or a graphics recovery journal retain the full
         // lease / stopped-process / recovery / preparation path below.
-        if await hasCommittedManagedPair(runtime: runtime) {
+        if retries.isEmpty, await hasCommittedManagedPair(runtime: runtime) {
             await logWriter.record(.init(
                 level: .info,
                 module: "WineVersionManager",
@@ -246,8 +271,9 @@ public actor WineVersionManager {
             ))
             return true
         }
-        try await markVersionInstalled(tagName: Self.fixedRuntimeTag)
+        try await markVersionInstalled(tagName: tagName)
         try await prepareAndCommitSharedPrefix(runtime: runtime)
+        for id in retries { try await persistenceStore.resolveRecoveryRecord(id: id) }
         return true
     }
 }

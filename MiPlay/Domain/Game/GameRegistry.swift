@@ -13,6 +13,7 @@ import Foundation
 
 /// Actor owning the built-in Game aggregates and their committed facts.
 public actor GameRegistry {
+    internal var clientLocationChanges: Set<String> = []
     /// Versions before catalog tracking shipped with exactly these games.
     /// Keep this baseline fixed when adding future games so users upgrading
     /// across multiple releases still receive newly introduced entries.
@@ -93,7 +94,9 @@ public actor GameRegistry {
 
     // MARK: - Initialization and recovery
 
-    public func initialize() async {
+    /// The library startup may identify older attached clients under their
+    /// existing bookmarks before scheduling the first regional checks.
+    public func initialize(detectLegacyClientRegions: Bool = false) async {
         do {
             let loaded = try await persistenceStore.loadAppData()
             guard let data = loaded.data else {
@@ -145,6 +148,26 @@ public actor GameRegistry {
                         if game.location?.resolutionState == .migrationRequired {
                             needsMigrationWrite = true
                             migrated.state = .notInstalled
+                            migrated.clientRegion = .unknown
+                        } else if detectLegacyClientRegions, game.clientRegion == .unknown,
+                                  [.installed, .updateAvailable, .launchFailed].contains(game.state),
+                                  let location = game.location, location.gameID == game.id, location.resolutionState == .resolvable,
+                                  let access = try? fileSystemRepository.acquireSecurityScopedAccess(location) {
+                            defer { access.stop() }
+                            let region = GameClientRegion.resolve(game.type, at: access.url)
+                            if region != .unknown {
+                                migrated.clientRegion = region
+                                if access.resolvedLocation.requiresPersistenceUpdate(from: location) {
+                                    migrated.location = access.resolvedLocation
+                                }
+                                needsMigrationWrite = true
+                                if region != .cn {
+                                    migrated.lastMetadata = nil
+                                    migrated.metadataFailure = nil
+                                    migrated.lastIntegrity = nil
+                                    if migrated.state == .updateAvailable { migrated.state = .installed }
+                                }
+                            }
                         }
                         return migrated
                     }
@@ -225,7 +248,8 @@ public actor GameRegistry {
     // MARK: - Persistence and events
 
     internal func persistLibrary(knownBuiltInGameTypes: [String]? = nil,
-                                 resolvingBookmarkRecoveryFor gameID: String? = nil) async throws {
+                                 resolvingBookmarkRecoveryFor gameID: String? = nil,
+                                 resolvingMetadataRecovery: Bool = false) async throws {
         do {
             let gamesSnapshot = games
             try await persistenceStore.updateAppData { appData in
@@ -237,7 +261,8 @@ public actor GameRegistry {
                     let resolvedAt = Date()
                     for index in appData.recoveryRecords.indices {
                         let record = appData.recoveryRecords[index]
-                        if record.kind == "bookmarkRefresh", record.gameID == gameID, record.resolvedAt == nil {
+                        let resolvesKind = record.kind == "bookmarkRefresh" || (resolvingMetadataRecovery && record.kind == "metadata")
+                        if resolvesKind, record.gameID == gameID, record.resolvedAt == nil {
                             appData.recoveryRecords[index].resolvedAt = resolvedAt
                         }
                     }

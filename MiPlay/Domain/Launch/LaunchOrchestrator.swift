@@ -9,6 +9,7 @@ public actor LaunchOrchestrator {
         case gameFiles(String)
         case wineEnvironmentError(String)
         case graphicsComponents(String)
+        case networkPreparation(String)
         case processLaunchFailed(String)
         case processTimeout(String)
         case processExited(exitCode: Int32, signal: Int32? = nil, output: String)
@@ -25,6 +26,7 @@ public actor LaunchOrchestrator {
             case .gameFiles: return .gameFiles
             case .wineEnvironmentError: return .wineEnvironment
             case .graphicsComponents: return .graphicsComponents
+            case .networkPreparation: return .networkPreparation
             case .recoveryRequired: return .cleanup
             case .processLaunchFailed, .processTimeout, .processExited, .gameAlreadyRunning, .permissionDenied, .persistenceFailed:
                 return .process
@@ -35,7 +37,7 @@ public actor LaunchOrchestrator {
         public var errorDescription: String? {
             switch self {
             case .validationFailed(let errors): return L10n.text("启动校验失败: %@", String(describing: errors.map { $0.localizedDescription }.joined(separator: "; ")))
-            case .gameFiles(let detail), .graphicsComponents(let detail): return detail
+            case .gameFiles(let detail), .graphicsComponents(let detail), .networkPreparation(let detail): return detail
             case .wineEnvironmentError(let detail): return L10n.text("Wine 环境错误: %@", detail)
             case .processLaunchFailed(let detail), .permissionDenied(let detail): return L10n.text("进程启动失败: %@", detail)
             case .processTimeout(let detail): return L10n.text("进程确认超时: %@", String(describing: detail))

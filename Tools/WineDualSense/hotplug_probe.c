@@ -1,6 +1,17 @@
 /* Isolated WASAPI hotplug probe. Use an empty private MIPLAY_DUALSENSE_DIR.
  * The host binds pad-01234567-0ce6-0ce6.sock after probe_ready, then unbinds it
  * while the stream is active and rebinds it after endpoint_notpresent.
+ * To test a cached endpoint in a new process, first run the normal probe in
+ * the same private prefix and save the ID from endpoint_added. Remove the
+ * socket and any old marker, then run:
+ *   hotplug.exe --cached-lookup "<endpoint ID>" "Z:\path\to\ready-marker"
+ * After cached_lookup_ready, bind the same socket and create the marker file.
+ * The probe checks whether GetDevice sees ACTIVE before any enumeration or
+ * subscription, then compares the same endpoint after enumeration.
+ * To check GetState on one retained endpoint across three changes, start with
+ * the same saved ID, no socket and no markers:
+ *   hotplug.exe --held-state "<endpoint ID>" "<attach>" "<detach>" "<reattach>"
+ * At each held_wait line, bind/unbind/rebind the socket and create that marker.
  * x86_64-w64-mingw32-gcc -O2 hotplug_probe.c -o hotplug_probe.exe -lole32 -luuid
  */
 #define COBJMACROS
@@ -32,6 +43,7 @@ struct device_event
 {
     enum event_type type;
     DWORD value;
+    HRESULT active_properties;
     WCHAR id[ID_CAPACITY];
 };
 
@@ -41,6 +53,7 @@ struct notifications
     LONG refs;
     SRWLOCK lock;
     HANDLE wake;
+    IMMDeviceEnumerator *enumerator;
     unsigned int read_index, count;
     BOOL overflow;
     struct device_event events[EVENT_CAPACITY];
@@ -56,10 +69,15 @@ struct render_stream
     BOOL floating_point, started;
 };
 
+static HRESULT check_active_collection(IMMDeviceEnumerator *enumerator, LPCWSTR id);
+
 static HRESULT notify_record(IMMNotificationClient *iface, enum event_type type, LPCWSTR id, DWORD value)
 {
     struct notifications *client = (struct notifications *)iface;
     size_t length = id ? wcslen(id) : 0;
+    HRESULT active_properties = S_OK;
+    if (id && (type == DEVICE_ADDED || (type == DEVICE_STATE_CHANGED && value == DEVICE_STATE_ACTIVE)))
+        active_properties = check_active_collection(client->enumerator, id);
     AcquireSRWLockExclusive(&client->lock);
     if (client->count == EVENT_CAPACITY || length >= ID_CAPACITY)
         client->overflow = TRUE;
@@ -68,6 +86,7 @@ static HRESULT notify_record(IMMNotificationClient *iface, enum event_type type,
         struct device_event *event = &client->events[(client->read_index + client->count) % EVENT_CAPACITY];
         event->type = type;
         event->value = value;
+        event->active_properties = active_properties;
         if (id) memcpy(event->id, id, (length + 1) * sizeof(WCHAR));
         else event->id[0] = 0;
         ++client->count;
@@ -88,6 +107,7 @@ static ULONG WINAPI notify_release(IMMNotificationClient *iface)
     ULONG refs = InterlockedDecrement(&client->refs);
     if (!refs)
     {
+        IMMDeviceEnumerator_Release(client->enumerator);
         CloseHandle(client->wake);
         HeapFree(GetProcessHeap(), 0, client);
     }
@@ -220,6 +240,35 @@ static HRESULT ensure_probe_absent(IMMDeviceEnumerator *enumerator)
     return hr;
 }
 
+/* Inspect the first active collection during the notification itself. */
+static HRESULT check_active_collection(IMMDeviceEnumerator *enumerator, LPCWSTR id)
+{
+    IMMDeviceCollection *devices;
+    UINT count;
+    HRESULT hr = IMMDeviceEnumerator_EnumAudioEndpoints(enumerator, eRender, DEVICE_STATE_ACTIVE, &devices);
+    if (FAILED(hr)) return hr;
+    if (SUCCEEDED(hr = IMMDeviceCollection_GetCount(devices, &count)))
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        for (UINT i = 0; i < count; ++i)
+        {
+            IMMDevice *device;
+            WCHAR *item_id = NULL;
+            BOOL match;
+            if (FAILED(hr = IMMDeviceCollection_Item(devices, i, &device))) break;
+            hr = IMMDevice_GetId(device, &item_id);
+            match = SUCCEEDED(hr) && !wcscmp(item_id, id);
+            CoTaskMemFree(item_id);
+            if (match) hr = check_active_properties(device);
+            IMMDevice_Release(device);
+            if (FAILED(hr) || match) break;
+            hr = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        }
+    }
+    IMMDeviceCollection_Release(devices);
+    return hr;
+}
+
 static HRESULT default_id(IMMDeviceEnumerator *enumerator, ERole role, WCHAR **id)
 {
     IMMDevice *device;
@@ -299,8 +348,7 @@ static HRESULT start_stream(IMMDevice *device, struct render_stream *stream)
     return S_OK;
 }
 
-/* Drain callbacks without asking MMDevice to rescan. The only endpoint lookup
- * in the initial wait happens after an OnDeviceAdded notification. */
+/* The waiting thread never polls for devices before receiving a notification. */
 static HRESULT wait_for_transition(struct notifications *notifications, IMMDeviceEnumerator *enumerator,
                                    WCHAR **defaults, struct render_stream *stream, IMMDevice **device,
                                    const WCHAR *id, DWORD expected_state, DWORD timeout)
@@ -325,7 +373,7 @@ static HRESULT wait_for_transition(struct notifications *notifications, IMMDevic
                     if (has_probe_container(candidate))
                     {
                         *device = candidate;
-                        return S_OK;
+                        return event.active_properties;
                     }
                     IMMDevice_Release(candidate);
                 }
@@ -333,7 +381,8 @@ static HRESULT wait_for_transition(struct notifications *notifications, IMMDevic
             if (id && !wcscmp(id, event.id))
             {
                 if (event.type == DEVICE_REMOVED) return E_UNEXPECTED;
-                if (event.type == DEVICE_STATE_CHANGED && event.value == expected_state) return S_OK;
+                if (event.type == DEVICE_STATE_CHANGED && event.value == expected_state)
+                    return event.active_properties;
             }
         }
 
@@ -351,7 +400,91 @@ static HRESULT wait_for_transition(struct notifications *notifications, IMMDevic
     }
 }
 
-int main(void)
+static HRESULT cached_endpoint_state(IMMDeviceEnumerator *enumerator, const WCHAR *id,
+                                     const char *stage, DWORD *state)
+{
+    IMMDevice *device = NULL;
+    HRESULT hr = IMMDeviceEnumerator_GetDevice(enumerator, id, &device);
+
+    *state = 0;
+    if (SUCCEEDED(hr)) hr = IMMDevice_GetState(device, state);
+    if (device) IMMDevice_Release(device);
+    printf("cached_lookup stage=%s state=0x%08lx hresult=%08lx\n",
+           stage, (unsigned long)*state, (unsigned long)hr);
+    return hr;
+}
+
+static HRESULT wait_for_marker(const char *marker)
+{
+    ULONGLONG deadline = GetTickCount64() + PHASE_TIMEOUT_MS;
+    while (GetFileAttributesA(marker) == INVALID_FILE_ATTRIBUTES)
+    {
+        if (GetTickCount64() >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        Sleep(10);
+    }
+    return S_OK;
+}
+
+static HRESULT check_held_state(IMMDeviceEnumerator *enumerator, const char *endpoint_id, char **markers)
+{
+    static const char *phases[] = {"attach", "detach", "reattach"};
+    static const DWORD expected[] = {DEVICE_STATE_ACTIVE, DEVICE_STATE_NOTPRESENT, DEVICE_STATE_ACTIVE};
+    WCHAR id[ID_CAPACITY];
+    IMMDevice *device;
+    DWORD state = 0;
+    HRESULT hr;
+
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, endpoint_id, -1, id, ARRAYSIZE(id)))
+        return E_INVALIDARG;
+    for (UINT i = 0; i < ARRAYSIZE(phases); ++i)
+        if (GetFileAttributesA(markers[i]) != INVALID_FILE_ATTRIBUTES) return E_INVALIDARG;
+    if (FAILED(hr = IMMDeviceEnumerator_GetDevice(enumerator, id, &device))) return hr;
+    hr = IMMDevice_GetState(device, &state);
+    if (SUCCEEDED(hr) && state != DEVICE_STATE_NOTPRESENT) hr = E_UNEXPECTED;
+    for (UINT i = 0; i < ARRAYSIZE(phases) && SUCCEEDED(hr); ++i)
+    {
+        printf("held_wait phase=%s\n", phases[i]);
+        if (FAILED(hr = wait_for_marker(markers[i]))) break;
+        hr = IMMDevice_GetState(device, &state);
+        printf("held_state phase=%s state=0x%08lx hresult=%08lx\n",
+               phases[i], (unsigned long)state, (unsigned long)hr);
+        if (SUCCEEDED(hr) && state != expected[i]) hr = E_UNEXPECTED;
+        if (SUCCEEDED(hr) && state == DEVICE_STATE_ACTIVE) hr = check_active_properties(device);
+    }
+    IMMDevice_Release(device);
+    if (SUCCEEDED(hr)) puts("held_state_success");
+    return hr;
+}
+
+static HRESULT check_cached_lookup(IMMDeviceEnumerator *enumerator, const char *endpoint_id,
+                                   const char *marker)
+{
+    IMMDeviceCollection *devices;
+    WCHAR id[ID_CAPACITY];
+    DWORD disconnected, direct, enumerated;
+    HRESULT hr, direct_hr;
+
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, endpoint_id, -1, id, ARRAYSIZE(id)) ||
+        GetFileAttributesA(marker) != INVALID_FILE_ATTRIBUTES) return E_INVALIDARG;
+    if (FAILED(hr = cached_endpoint_state(enumerator, id, "before_socket", &disconnected))) return hr;
+    if (disconnected != DEVICE_STATE_NOTPRESENT) return E_UNEXPECTED;
+
+    puts("cached_lookup_ready");
+    if (FAILED(hr = wait_for_marker(marker))) return hr;
+
+    direct_hr = cached_endpoint_state(enumerator, id, "after_socket_before_enum", &direct);
+    if (FAILED(hr = IMMDeviceEnumerator_EnumAudioEndpoints(enumerator, eRender, DEVICE_STATE_ACTIVE, &devices)))
+        return hr;
+    IMMDeviceCollection_Release(devices);
+    if (FAILED(hr = cached_endpoint_state(enumerator, id, "after_enum", &enumerated))) return hr;
+    if (FAILED(direct_hr)) return direct_hr;
+    if (direct != DEVICE_STATE_ACTIVE || enumerated != DEVICE_STATE_ACTIVE) return E_UNEXPECTED;
+
+    puts("cached_lookup_success");
+    return S_OK;
+}
+
+int main(int argc, char **argv)
 {
     IMMDeviceEnumerator *enumerator = NULL;
     IMMDevice *device = NULL;
@@ -359,12 +492,20 @@ int main(void)
     struct render_stream stream = {0};
     WCHAR *defaults[ARRAYSIZE(roles)] = {0}, *id = NULL, *after_id = NULL;
     BOOL registered = FALSE, initialized = FALSE;
+    BOOL cached_lookup = argc == 4 && !strcmp(argv[1], "--cached-lookup");
+    BOOL held_state = argc == 6 && !strcmp(argv[1], "--held-state");
     DWORD state;
     HRESULT hr;
     const char *phase = "startup";
     int status = 1;
 
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc != 1 && !cached_lookup && !held_state)
+    {
+        fputs("usage: hotplug.exe [--cached-lookup <endpoint ID> <ready marker> | "
+              "--held-state <endpoint ID> <attach> <detach> <reattach>]\n", stderr);
+        return 2;
+    }
     if (GetEnvironmentVariableA("MIPLAY_DUALSENSE_DIR", NULL, 0) <= 1)
     {
         puts("probe_failure phase=missing_synthetic_bridge_directory");
@@ -373,8 +514,22 @@ int main(void)
     if (FAILED(hr = CoInitializeEx(NULL, COINIT_MULTITHREADED))) goto done;
     initialized = TRUE;
     if (FAILED(hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER,
-                                     &IID_IMMDeviceEnumerator, (void **)&enumerator)) ||
-        FAILED(hr = ensure_probe_absent(enumerator))) goto done;
+                                     &IID_IMMDeviceEnumerator, (void **)&enumerator))) goto done;
+    if (cached_lookup)
+    {
+        phase = "cached_lookup";
+        hr = check_cached_lookup(enumerator, argv[2], argv[3]);
+        if (SUCCEEDED(hr)) status = 0;
+        goto done;
+    }
+    if (held_state)
+    {
+        phase = "held_state";
+        hr = check_held_state(enumerator, argv[2], &argv[3]);
+        if (SUCCEEDED(hr)) status = 0;
+        goto done;
+    }
+    if (FAILED(hr = ensure_probe_absent(enumerator))) goto done;
     for (unsigned int i = 0; i < ARRAYSIZE(roles); ++i)
         if (FAILED(hr = default_id(enumerator, roles[i], &defaults[i]))) goto done;
 
@@ -383,6 +538,8 @@ int main(void)
     { hr = E_OUTOFMEMORY; goto done; }
     notifications->iface.lpVtbl = &notification_vtable;
     notifications->refs = 1;
+    notifications->enumerator = enumerator;
+    IMMDeviceEnumerator_AddRef(enumerator);
     InitializeSRWLock(&notifications->lock);
     if (!(notifications->wake = CreateEventW(NULL, FALSE, FALSE, NULL)))
     { hr = HRESULT_FROM_WIN32(GetLastError()); goto done; }

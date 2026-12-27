@@ -91,3 +91,7 @@ winecompat_verify_macho_imports() {
     diff -u <(otool -L "$1" | awk 'NR > 1 {print $1}' | sort) \
         <(otool -L "$2" | awk 'NR > 1 {print $1}' | sort)
 }
+
+winecompat_audio_follow_patch() {
+    printf '%s\n' "$winecompat_tools/../WineAudio/wineforge-follow-default-output.patch"
+}

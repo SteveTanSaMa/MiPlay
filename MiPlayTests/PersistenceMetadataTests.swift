@@ -21,8 +21,13 @@ private enum SophonUpdateFixture {
         for shift in stride(from: 0, to: 24, by: 8) { frame.append(UInt8((header >> shift) & 255)) }
         return frame + data
     }
-    nonisolated static func make(old: Data, new: Data, corruptPatch: Bool, rawNewFile: Bool = false) throws -> (responses: [String: Data], patch: Data) {
-        let patch = rawNewFile ? new : Data(base64Encoded: "SERJRkYxMyYAkACQAAIIAAIAAAAFAAAAhTwFBYo/L39BQkNERQ==")!
+    nonisolated static func make(old: Data, new: Data, corruptPatch: Bool, rawNewFile: Bool = false,
+                                 zstdPatch: Bool = false) throws -> (responses: [String: Data], patch: Data) {
+        // The Zstd fixture wraps the same HDIFF13 literal stream in a Zstd frame.
+        let encodedPatch = zstdPatch
+            ? "SERJRkYxMyZ6c3RkAJAAkAACCAACAAAABRIAAIU8BQWKPy9/KLUv/QRYKQAAQUJDREUJ9s7H"
+            : "SERJRkYxMyYAkACQAAIIAAIAAAAFAAAAhTwFBYo/L39BQkNERQ=="
+        let patch = rawNewFile ? new : Data(base64Encoded: encodedPatch)!
         var servedPatch = patch
         if corruptPatch { servedPatch[servedPatch.count - 1] ^= 1 }
         let oldHash = SophonMetadataClient.md5(old), newHash = SophonMetadataClient.md5(new)
@@ -55,7 +60,10 @@ private enum SophonUpdateFixture {
             var result: [String: Any] = ["category_id": id, "matching_field": field,
                 "manifest": ["id": name, "checksum": SophonMetadataClient.md5(data), "uncompressed_size": String(data.count), "compressed_size": String(zstd(data).count)],
                 "manifest_download": ["encryption": 0, "compression": 1, "url_prefix": prefix, "url_suffix": ""]]
-            result[patch ? "diff_download" : "chunk_download"] = ["encryption": 0, "compression": patch ? 0 : 1, "url_prefix": prefix, "url_suffix": ""]
+            result[patch ? "diff_download" : "chunk_download"] = ["encryption": 0, "compression": patch && !zstdPatch ? 0 : 1, "url_prefix": prefix, "url_suffix": ""]
+            if patch, zstdPatch, field == "game" {
+                result["stats"] = ["1.0.0": ["compressed_size": String(servedPatch.count), "uncompressed_size": String(servedPatch.count)]]
+            }
             return result
         }
         let fullInfo = [info("game-id", "game", "full", full, patch: false), info("audio-id", "zh-cn", "audio-full", empty, patch: false)]
@@ -456,12 +464,13 @@ private actor LSFGPersistenceTestGate {
     }
 
     func testDirectX12DefaultsForLegacyJSONAndRoundTripsIndependentlyPerGame() throws {
-        let legacy = Data(#"{"perGameSettings":{"GenshinImpact":{"gameID":"GenshinImpact","graphicsBackend":"gptk","metadataDisplayEnabled":false,"lastFailure":"existing"},"ZenlessZoneZero":{"gameID":"ZenlessZoneZero"}}}"#.utf8)
+        let legacy = Data(#"{"perGameSettings":{"GenshinImpact":{"gameID":"GenshinImpact","graphicsBackend":"gptk","metadataDisplayEnabled":false,"lastFailure":"existing","lsfg":{"enabled":true,"multiplier":3}},"ZenlessZoneZero":{"gameID":"ZenlessZoneZero"}}}"#.utf8)
         var data = try JSONDecoder().decode(AppData.self, from: legacy)
         let genshin = GameType.genshinImpact.rawValue, zzz = GameType.zenlessZoneZero.rawValue
         XCTAssertFalse(try XCTUnwrap(data.perGameSettings[genshin]).useDirectX12)
         XCTAssertFalse(try XCTUnwrap(data.perGameSettings[zzz]).useDirectX12)
         XCTAssertFalse(PerGameSettings(gameID: "new-game").useDirectX12)
+        XCTAssertTrue(PerGameSettings(gameID: "new-game").compatibilityDLLReplacementEnabled)
 
         data.perGameSettings[zzz]?.useDirectX12 = true
         let encoded = try JSONEncoder().encode(data)
@@ -470,6 +479,7 @@ private actor LSFGPersistenceTestGate {
         XCTAssertFalse(try XCTUnwrap(restored.perGameSettings[genshin]).useDirectX12)
         XCTAssertTrue(try XCTUnwrap(restored.perGameSettings[zzz]).useDirectX12)
         XCTAssertEqual(restored.perGameSettings[genshin]?.graphicsBackend, .gptk)
+        XCTAssertEqual(restored.perGameSettings[genshin]?.lsfg, LSFGSettings(enabled: true, multiplier: 3))
         XCTAssertEqual(restored.perGameSettings[genshin]?.metadataDisplayEnabled, false)
         XCTAssertEqual(restored.perGameSettings[genshin]?.lastFailure, "existing")
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
@@ -486,7 +496,7 @@ private actor LSFGPersistenceTestGate {
             "perGameSettings": {
                 "GenshinImpact": {
                     "gameID": "GenshinImpact", "nativeDualSenseHaptics": true, "graphicsBackend": "gptk",
-                    "metadataDisplayEnabled": false
+                    "metadataDisplayEnabled": false, "lsfg": {"enabled": true, "multiplier": 3}
                 },
                 "ZenlessZoneZero": {"gameID": "ZenlessZoneZero", "nativeDualSenseHaptics": false, "lastFailure": "existing"},
                 "HonkaiStarRail": {"gameID": "HonkaiStarRail"}
@@ -503,6 +513,7 @@ private actor LSFGPersistenceTestGate {
             let genshin = try XCTUnwrap(decoded.perGameSettings[GameType.genshinImpact.rawValue])
             XCTAssertEqual(genshin.graphicsBackend, .gptk)
             XCTAssertFalse(genshin.metadataDisplayEnabled)
+            XCTAssertEqual(genshin.lsfg, LSFGSettings(enabled: true, multiplier: 3))
             XCTAssertEqual(decoded.perGameSettings[GameType.zenlessZoneZero.rawValue]?.lastFailure, "existing")
             XCTAssertTrue(decoded.gameEnvironmentSettings.metalHUD)
 
@@ -592,6 +603,31 @@ private actor LSFGPersistenceTestGate {
         XCTAssertEqual(model.graphicsComponentsByBackend[.gptk], [context.component])
         XCTAssertFalse(model.isManagingGraphicsComponents)
         XCTAssertNil(model.errorMessage)
+    }
+
+    func testFirstSettingsLoadReadsSavedGameEnvironmentBeforeOtherChecks() async throws {
+        let context = try await makeSettingsCancellationFixture()
+        defer { try? FileManager.default.removeItem(at: context.root) }
+        let model = context.model
+        let saved = GameEnvironmentSettings(
+            metalHUD: true, retinaMode: false, leftCommandIsCtrl: true, dlssCompatibility: true
+        )
+        try await context.fixture.persistence.updateAppData { $0.gameEnvironmentSettings = saved }
+        XCTAssertFalse(model.hasLoadedGameEnvironmentSettings)
+
+        // Interrupt the first unrelated check so a load that puts the
+        // saved switches at the end cannot accidentally pass.
+        let beganSystemChecks = expectation(description: "Settings started its system checks")
+        withObservationTracking {
+            _ = model.systemVersion
+        } onChange: {
+            withUnsafeCurrentTask { $0?.cancel() }
+            beganSystemChecks.fulfill()
+        }
+        await model.loadSettings()
+        await fulfillment(of: [beganSystemChecks], timeout: 3)
+        XCTAssertTrue(model.hasLoadedGameEnvironmentSettings)
+        XCTAssertEqual(model.gameEnvironmentSettings, saved)
     }
 
     func testSettingsReopenAfterCancellationWaitsForSaveAndLoadsComponentsAndLSFG() async throws {
@@ -821,10 +857,12 @@ private actor LSFGPersistenceTestGate {
         let fixture = context.fixture, model = context.model
         let gameID = GameType.zenlessZoneZero.rawValue
         let otherGameID = GameType.genshinImpact.rawValue
+        let existingLSFG = LSFGSettings(enabled: true, multiplier: 3, flowScale: 0.5)
         var initialData = try await fixture.persistence.readAppData()
         initialData.perGameSettings[gameID] = PerGameSettings(
             gameID: gameID, metadataDisplayEnabled: false,
-            compatibilityCapabilityStatus: ["compatibility": "verified"], lastFailure: "keep diagnostic"
+            compatibilityCapabilityStatus: ["compatibility": "verified"], lastFailure: "keep diagnostic",
+            lsfg: existingLSFG
         )
         initialData.perGameSettings[otherGameID] = PerGameSettings(gameID: otherGameID, graphicsBackend: .gptk)
         try await fixture.persistence.writeAppData(initialData)
@@ -869,6 +907,7 @@ private actor LSFGPersistenceTestGate {
         let settings = try XCTUnwrap(saved.perGameSettings[gameID])
         XCTAssertEqual(settings.graphicsBackend, snapshot.backend)
         XCTAssertEqual(settings.useDirectX12, snapshot.useDirectX12)
+        XCTAssertEqual(settings.lsfg, existingLSFG)
         XCTAssertFalse(settings.metadataDisplayEnabled)
         XCTAssertEqual(settings.compatibilityCapabilityStatus, ["compatibility": "verified"])
         XCTAssertEqual(settings.lastFailure, "keep diagnostic")
@@ -1060,7 +1099,7 @@ private actor LSFGPersistenceTestGate {
 
         let genshin = GameType.genshinImpact.rawValue, zzz = GameType.zenlessZoneZero.rawValue
         let stored = [zzz, "future-or-retired-game", zzz, genshin]
-        XCTAssertEqual(GameRailOrder.normalized(stored), [.zenlessZoneZero, .genshinImpact, .honkaiStarRail])
+        XCTAssertEqual(GameRailOrder.normalized(stored), [.zenlessZoneZero, .genshinImpact, .honkaiStarRail, .petitPlanet])
         XCTAssertEqual(GameRailOrder.normalized(stored, catalog: [.genshinImpact, .honkaiStarRail]),
                        [.genshinImpact, .honkaiStarRail])
         let encoded = try JSONEncoder().encode(AppData(gameRailOrder: stored))
@@ -1082,7 +1121,7 @@ private actor LSFGPersistenceTestGate {
         GameRailOrderPersistence.enqueue(store: fixture.persistence) { await gate.wait() }
         model.setGameRailOrder([.zenlessZoneZero, .genshinImpact, .honkaiStarRail])
         model.setGameRailOrder([.honkaiStarRail, .zenlessZoneZero, .genshinImpact])
-        let final: [GameType] = [.zenlessZoneZero, .honkaiStarRail, .genshinImpact]
+        let final: [GameType] = [.zenlessZoneZero, .honkaiStarRail, .genshinImpact, .petitPlanet]
         model.setGameRailOrder(final)
         // Another preferences writer commits while the queued drags wait.
         try await fixture.persistence.updateAppData { $0.backgroundModes[game.id] = "Static" }
@@ -1106,6 +1145,29 @@ private actor LSFGPersistenceTestGate {
         XCTAssertNil(model.errorMessage)
     }
 
+    func testPartialLibraryRestoresCatalogSelectionToLegacyGameRecord() async throws {
+        let installed = Game(id: "legacy-star-rail", type: .honkaiStarRail, location: nil,
+                             state: .installed, version: "1.0", lastLaunchDate: nil, solutionApplications: [])
+        let fixture = try await makeScheduler(games: [installed])
+        try await fixture.persistence.updateAppData {
+            $0.lastSelectedGame = GameType.honkaiStarRail.rawValue
+            $0.gameRailOrder = [GameType.petitPlanet.rawValue, GameType.honkaiStarRail.rawValue]
+        }
+        let model = gameRailLibraryModel(fixture)
+        try await model.loadLibraryPreferences()
+        await model.refreshGames()
+        XCTAssertEqual(model.games.map(\.id), [installed.id])
+        XCTAssertEqual(model.gameRailOrder, [.petitPlanet, .honkaiStarRail, .genshinImpact, .zenlessZoneZero])
+        XCTAssertEqual(model.selectedGameId, installed.id)
+        XCTAssertEqual(model.selectedGame?.id, installed.id)
+
+        model.selectGame(id: GameType.petitPlanet.rawValue)
+        await model.refreshGames()
+        XCTAssertNil(model.selectedGame)
+        XCTAssertEqual(model.selectedGameId, GameType.petitPlanet.rawValue)
+        XCTAssertEqual(model.gameRailOrder.count, GameType.allCases.count)
+    }
+
     func testGameRailOrderFailureRollsBackOnlyLatestEditToCommittedOrder() async throws {
         let fixture = try await makeScheduler()
         let model = gameRailLibraryModel(fixture)
@@ -1114,7 +1176,7 @@ private actor LSFGPersistenceTestGate {
         await fixture.persistence.injectWriteFailure("rail fixture failure")
         model.setGameRailOrder([.zenlessZoneZero, .genshinImpact, .honkaiStarRail])
         GameRailOrderPersistence.enqueue(store: fixture.persistence) { await fixture.persistence.clearWriteFailure() }
-        let committed: [GameType] = [.honkaiStarRail, .zenlessZoneZero, .genshinImpact]
+        let committed: [GameType] = [.honkaiStarRail, .zenlessZoneZero, .genshinImpact, .petitPlanet]
         model.setGameRailOrder(committed)
         await gate.release()
         await model.waitForGameRailOrderSave()
@@ -1170,7 +1232,7 @@ private actor LSFGPersistenceTestGate {
         let fixture = try await makeScheduler(store: store)
         let snapshot = await fixture.registry.currentSnapshot()
         XCTAssertEqual(snapshot.state, .loaded)
-        XCTAssertEqual(snapshot.games.map(\.id), [existing.id], "Missing legacy games may have been removed intentionally")
+        XCTAssertEqual(snapshot.games.map(\.id), [existing.id, GameType.petitPlanet.rawValue], "Add the new title while respecting removed legacy games")
         let migrated = try await store.readAppData()
         XCTAssertEqual(migrated.knownBuiltInGameTypes, GameType.allCases.map(\.rawValue))
         XCTAssertEqual(migrated.games.first?.location, location)
@@ -1195,22 +1257,22 @@ private actor LSFGPersistenceTestGate {
         let store = PersistenceStore(baseURL: base)
         let existing = Game(id: "legacy-id", type: .genshinImpact, location: nil,
                             state: .launchFailed, version: "1.0", lastLaunchDate: nil, solutionApplications: [])
-        // ZZZ was already known and deliberately removed; Star Rail represents
-        // a game introduced after this snapshot. Unknown prior values survive.
-        let known = [GameType.genshinImpact.rawValue, GameType.zenlessZoneZero.rawValue, "future-unknown"]
+        // Removed legacy games stay absent when Petit Planet joins the catalog.
+        let known = [GameType.genshinImpact.rawValue, GameType.honkaiStarRail.rawValue,
+                     GameType.zenlessZoneZero.rawValue, "future-unknown"]
         try await store.writeAppData(AppData(games: [existing], knownBuiltInGameTypes: known))
         let fixture = try await makeScheduler(store: store)
         let snapshot = await fixture.registry.currentSnapshot()
         XCTAssertEqual(snapshot.state, .loaded)
-        XCTAssertEqual(snapshot.games.map(\.id), [existing.id, GameType.honkaiStarRail.rawValue])
+        XCTAssertEqual(snapshot.games.map(\.id), [existing.id, GameType.petitPlanet.rawValue])
         XCTAssertEqual(snapshot.games.last?.state, .notInstalled)
         XCTAssertNil(snapshot.games.last?.location)
         let first = try await store.readAppData()
-        XCTAssertEqual(first.knownBuiltInGameTypes, known + [GameType.honkaiStarRail.rawValue])
+        XCTAssertEqual(first.knownBuiltInGameTypes, known + [GameType.petitPlanet.rawValue])
         XCTAssertEqual(first.games.first?.state, .launchFailed)
         XCTAssertEqual(first.games.first?.version, "1.0")
 
-        try await fixture.registry.removeGame(id: GameType.honkaiStarRail.rawValue)
+        try await fixture.registry.removeGame(id: GameType.petitPlanet.rawValue)
         await fixture.registry.initialize()
         let afterRemoval = await fixture.registry.currentSnapshot()
         XCTAssertEqual(afterRemoval.state, .loaded)
@@ -1239,6 +1301,18 @@ private actor LSFGPersistenceTestGate {
         await oldEmpty.registry.initialize()
         let cleared = await oldEmpty.registry.currentSnapshot()
         XCTAssertTrue(cleared.games.isEmpty, "A tracked empty library reflects user removal")
+
+        try await store.updateAppData {
+            $0.gameRailOrder = [GameType.zenlessZoneZero.rawValue]
+            $0.lastSelectedGame = GameType.petitPlanet.rawValue
+        }
+        let home = gameRailLibraryModel(oldEmpty)
+        try await home.loadLibraryPreferences()
+        await home.refreshGames()
+        XCTAssertEqual(home.gameRailOrder, [.zenlessZoneZero, .genshinImpact, .honkaiStarRail, .petitPlanet])
+        XCTAssertEqual(home.selectedGameId, GameType.petitPlanet.rawValue)
+        XCTAssertNil(home.selectedGame)
+        XCTAssertTrue(home.games.isEmpty)
     }
 
     func testCatalogMigrationRejectsIDCollisionAndPreservesOriginalData() async throws {
@@ -1692,8 +1766,111 @@ private actor LSFGPersistenceTestGate {
         XCTAssertFalse(SophonUpdateFixtureProtocol.requests().contains("chunk"))
     }
 
+    func testReleasedUpdateWithLimitedSpaceDownloadsOneFileAtATimeAfterExit() async throws {
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ["YuanShen.exe", "A.bin", "B.bin"]
+        let old = Data(repeating: 0x41, count: 2 * 1024)
+        let new = Data(repeating: 0x42, count: old.count)
+        for path in paths { try old.write(to: root.appendingPathComponent(path)) }
+        let config = root.appendingPathComponent("config.ini")
+        let original = Data("[General]\ngame_version=1.0.0\nchannel=1\nsub_channel=1\ncps=mihoyo\n".utf8)
+        try original.write(to: config)
+        let server = try SophonUpdateFixture.graph(old: old, new: new, originalByTarget:
+            Dictionary(uniqueKeysWithValues: paths.map { ($0, "missing-source.bin") }))
+        SophonUpdateFixtureProtocol.configure(server.responses, patch: server.patch)
+        SophonUpdateFixtureProtocol.promoteMain()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SophonUpdateFixtureProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let id = GameType.genshinImpact.rawValue
+        let token = Data([0x42])
+        let location = GameLocation(gameID: id, bookmarkData: token, lastKnownPath: root.path,
+                                    scope: .readWrite, resolutionState: .resolvable)
+        let game = Game(id: id, type: .genshinImpact, location: location, state: .installed,
+                        version: "1.0.0", lastLaunchDate: nil, solutionApplications: [])
+        let resolver = BookmarkResolver(resolve: { _ in .init(url: root, isStale: false) },
+                                        refresh: { _, _ in token }, startAccessing: { _ in true }, stopAccessing: { _ in })
+        // 5 KiB above the reserve can stage one 2 KiB replacement even if
+        // staging needs a copy, but cannot hold all three replacements at once.
+        let freeBytes = SophonInstaller.preDownloadSpaceReserve + 5 * 1024
+        let fixture = try await makeScheduler(games: [game], bookmarkResolver: resolver, sophonSession: session,
+                                              sophonAvailableBytes: { _ in freeBytes })
+        await fixture.scheduler.initialize()
+        try await fixture.registry.transitionGame(id: id, to: .launching)
+        try await fixture.registry.transitionGame(id: id, to: .running)
+        var playing = try GameInstallationLease.acquireIfAvailable(at: root, access: .play)
+        XCTAssertNotNil(playing)
+
+        let update = try await fixture.scheduler.enqueue(type: .gameUpdate, gameId: id)
+        let deadline = ContinuousClock.now + .seconds(8)
+        while true {
+            let task = try await fixture.scheduler.taskSnapshot(id: update)
+            if task.phaseDescription == ScheduledTask.sophonLowSpaceWaitingForGameExitPhaseDescription { break }
+            guard task.state == .pending || task.state == .running, ContinuousClock.now < deadline else {
+                try? await fixture.scheduler.cancel(taskId: update)
+                return XCTFail("Limited-space update never reached the exit gate: " + (task.error ?? task.phaseDescription))
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let waitingRequests = SophonUpdateFixtureProtocol.requests()
+        XCTAssertTrue(waitingRequests.contains("getBuild"))
+        XCTAssertFalse(waitingRequests.contains("chunk"))
+        XCTAssertFalse(waitingRequests.contains("patch-object"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(SophonInstaller.transactionDirectoryName).path))
+        for path in paths { XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(path)), old) }
+        XCTAssertEqual(try Data(contentsOf: config), original)
+
+        try await fixture.registry.commitProcessExit(gameID: id, processID: UUID(), statusCode: 0, terminatedBySignal: false)
+        XCTAssertNotNil(playing)
+        playing = nil
+        let completed = try await waitForTask(update, scheduler: fixture.scheduler, timeout: 10)
+        XCTAssertEqual(completed.state, .completed, completed.error ?? "")
+        XCTAssertEqual(completed.outcome, "gameUpdated")
+        XCTAssertEqual(SophonUpdateFixtureProtocol.requests().filter { $0 == "chunk" }.count, paths.count)
+        for path in paths { XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(path)), new) }
+        let installed = await fixture.registry.getGame(by: id)
+        XCTAssertEqual(installed?.version, "2.0.0")
+    }
+
+    func testCompressedPatchMetadataAllowsRangesAndKeepsWholeArchiveFallback() async throws {
+        let fixture = try SophonUpdateFixture.make(old: Data([1]), new: Data([2]), corruptPatch: false, zstdPatch: true)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SophonUpdateFixtureProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        SophonUpdateFixtureProtocol.configure(fixture.responses, patch: fixture.patch)
+        let metadata = SophonMetadataClient(session: session)
+        let predownload = try await metadata.fetchPreDownloadBuild(for: .genshinImpact)
+        let build = try XCTUnwrap(predownload)
+        let client = SophonPatchClient(session: session)
+        let addressable = try await client.fetch(build: build, from: "1.0.0", allowCompressedFallback: true)
+        XCTAssertEqual(addressable.map(\.id), ["game"])
+        XCTAssertEqual(addressable.first?.files.count, 1)
+
+        var responses = fixture.responses
+        let descriptor = try XCTUnwrap(responses["getPatchBuild"])
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: descriptor) as? [String: Any])
+        var data = try XCTUnwrap(json["data"] as? [String: Any])
+        var entries = try XCTUnwrap(data["manifests"] as? [[String: Any]])
+        entries[0]["stats"] = ["1.0.0": ["compressed_size": "35", "uncompressed_size": "54"]]
+        data["manifests"] = entries
+        json["data"] = data
+        responses["getPatchBuild"] = try JSONSerialization.data(withJSONObject: json)
+        SophonUpdateFixtureProtocol.configure(responses, patch: fixture.patch)
+        let fallback = try await client.fetch(build: build, from: "1.0.0", allowCompressedFallback: true)
+        XCTAssertTrue(fallback.isEmpty)
+        XCTAssertFalse(SophonUpdateFixtureProtocol.requests().contains("diff"))
+        do {
+            _ = try await client.fetch(build: build, from: "1.0.0")
+            XCTFail("Predownload must not complete with a non-addressable patch")
+        } catch SophonProtocolError.unsupported { }
+    }
+
     func testSophonPatchPredownloadReusesCacheAndUpdateFallsBackWhenNeeded() async throws {
-        for scenario in ["reuse", "bad-source", "bad-patch", "raw", "raw-corrupt"] {
+        for scenario in ["reuse", "zstd-reuse", "bad-source", "bad-patch", "raw", "raw-corrupt"] {
             let base = try makeTemporaryDirectory().resolvingSymlinksInPath()
             defer { try? FileManager.default.removeItem(at: base) }
             let game = base.appendingPathComponent("game", isDirectory: true)
@@ -1711,7 +1888,8 @@ private actor LSFGPersistenceTestGate {
             try Data(config.utf8).write(to: configURL)
             let fixture = try SophonUpdateFixture.make(old: old, new: expected,
                                                         corruptPatch: scenario == "bad-patch" || scenario == "raw-corrupt",
-                                                        rawNewFile: scenario == "raw" || scenario == "raw-corrupt")
+                                                        rawNewFile: scenario == "raw" || scenario == "raw-corrupt",
+                                                        zstdPatch: scenario == "zstd-reuse")
             SophonUpdateFixtureProtocol.configure(fixture.responses, patch: fixture.patch)
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [SophonUpdateFixtureProtocol.self]
@@ -2080,6 +2258,31 @@ private actor LSFGPersistenceTestGate {
         defer { try? FileManager.default.removeItem(at: base) }
         let fixture = try makeIntegrityCacheFixture(at: base)
         try await exerciseIntegrityCache(fixture, exFAT: true)
+    }
+
+    func testSeededReceiptLetsNextIntegrityCheckReuseMetadata() async throws {
+        let base = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: base) }
+        guard try integrityCacheFileSystem(at: base) == "apfs" else { throw XCTSkip("Requires an APFS fixture volume") }
+        let fixture = try makeIntegrityCacheFixture(at: base)
+        var proven: [String: InstalledPackageIntegrityVerifier.Stamp] = [:]
+        for path in fixture.contents.keys {
+            proven[path.lowercased()] = InstalledPackageIntegrityVerifier.fileStamp(
+                at: fixture.game.appendingPathComponent(path).path)
+        }
+        let seeded = InstalledPackageIntegrityVerifier.seedReceipt(
+            gameType: .genshinImpact, root: fixture.game, expectedVersion: "1.0.0",
+            verified: proven, cacheDirectory: fixture.cache)
+        XCTAssertTrue(seeded)
+        let reused = try await verifyIntegrityCacheFixture(fixture)
+        XCTAssertTrue(reused.passed)
+        XCTAssertEqual(reused.cachedFiles, 3)
+        XCTAssertEqual(reused.hashedFiles, 0)
+        XCTAssertEqual(reused.hashedBytes, 0)
+        XCTAssertFalse(InstalledPackageIntegrityVerifier.seedReceipt(
+            gameType: .genshinImpact, root: fixture.game, expectedVersion: "1.0.0",
+            verified: ["asset-a.bin": proven["asset-a.bin"]!], cacheDirectory: fixture.cache),
+            "An incomplete target set must not publish a completed receipt")
     }
 
     func testExFATIntegrityCacheRequiresSuccessfulInitialVerification() async throws {
@@ -2661,6 +2864,52 @@ private actor LSFGPersistenceTestGate {
         XCTAssertEqual(result.latestVersion, "7.0.0")
         XCTAssertTrue(result.updateAvailable)
         XCTAssertEqual(result.localEvidence.channel, "1")
+    }
+
+    func testVersionCheckerUsesGlobalBranchAndRejectsChangedClientRegion() async throws {
+        let directory = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data("\u{feff}[general]\nGame_Version=7.1.0\nchannel=1\nsub_channel=1\ngame_biz=hk4e_global\n".utf8)
+            .write(to: directory.appendingPathComponent("config.ini"))
+        let repository = GameFileSystemRepository(appSupportDirectory: directory, bookmarkResolver: BookmarkResolver(
+            resolve: { _ in .init(url: directory, isStale: false) }, refresh: { _, _ in Data([1]) },
+            startAccessing: { _ in true }, stopAccessing: { _ in }
+        ))
+        let globalResponse = Data("""
+            {"retcode":0,"data":{"game_branches":[
+              {"game":{"id":"1Z8W5NHUQb","biz":"hk4e_cn"},"main":{"tag":"9.0.0"}},
+              {"game":{"id":"gopR6Cufr3","biz":"hk4e_global"},"main":{"branch":"main","tag":"7.2.0"}}
+            ]}}
+            """.utf8)
+        MockURLProtocol.configure { request in
+            if request.url == VersionChecker.defaultGlobalRemoteManifestURL {
+                return .init(data: globalResponse, statusCode: 200)
+            }
+            return .init(data: Data(), statusCode: 404)
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let checker = VersionChecker(
+            fileSystemRepository: repository,
+            networkProvider: NetworkDownloadProvider(session: URLSession(configuration: configuration)),
+            logWriter: LogWriter(fileSystemRepository: repository),
+            remoteManifestURL: VersionChecker.defaultRemoteManifestURL
+        )
+        let location = GameLocation(gameID: GameType.genshinImpact.rawValue, bookmarkData: Data([1]),
+                                    lastKnownPath: directory.path, resolutionState: .resolvable)
+        var game = Game(id: location.gameID, type: .genshinImpact, location: location, clientRegion: .global,
+                        state: .installed, version: nil, lastLaunchDate: nil, solutionApplications: [])
+
+        let global = try await checker.checkVersion(for: game)
+        XCTAssertEqual(global.outcome, .updateAvailable)
+        XCTAssertEqual(global.latestVersion, "7.2.0")
+        XCTAssertEqual(global.detectedRegion, .global)
+        XCTAssertEqual(global.checkedLocation?.bookmarkData, location.bookmarkData)
+
+        game.clientRegion = .cn
+        let mismatch = try await checker.checkVersion(for: game)
+        XCTAssertEqual(mismatch.outcome, .versionEvidenceConflict)
+        XCTAssertNil(mismatch.latestVersion)
     }
 
     func testCommittedVersionCheckUpdatesAndClearsBusinessUpdateState() async throws {

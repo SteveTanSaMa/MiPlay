@@ -3,6 +3,24 @@ import Foundation
 /// A choice for one launch task. The compatibility configuration does not
 /// change the user's stored game, Wine, or graphics preferences.
 nonisolated public enum GameLaunchConfiguration: String, Sendable {
+    static let zzzLowLatencyKey = "MiPlay.cxPreview.zzz.lowLatencyPresentation"
+
+    static let zzzSROnlyKey = "MiPlay.cxPreview.zzz.srOnly"
+    static let zzzFramePriorityKey = "MiPlay.cxPreview.zzz.frameGenerationPriority"
+
+    /// MiPlay cannot observe the game's DLSS-G setting before its first drawable.
+    /// Preserve the renderer's pool when interpolation is possible. Never force
+    /// VSync, a frame cap, or a second presentation timer on top of Streamline.
+    struct Presentation: Sendable {
+        let preferFrameGeneration: Bool
+        let doubleBuffer: Bool
+
+        init(srOnly: Bool, lowLatency: Bool, priority: Bool) {
+            preferFrameGeneration = !srOnly && priority
+            doubleBuffer = lowLatency && !preferFrameGeneration
+        }
+    }
+
     case standard
     case compatibility
 
@@ -25,7 +43,11 @@ nonisolated public enum GameLaunchConfiguration: String, Sendable {
         case .standard:
             return try await manager.graphicsLaunchSettings(for: gameID)
         case .compatibility:
-            return GraphicsLaunchSettings(backend: .dxmt, useDirectX12: false, runtimeVariant: .stable)
+            let saved = try await manager.graphicsLaunchSettings(for: gameID)
+            return GraphicsLaunchSettings(
+                backend: .dxmt, useDirectX12: false, runtimeVariant: .stable,
+                compatibilityDLLReplacementEnabled: saved.compatibilityDLLReplacementEnabled
+            )
         }
     }
 
@@ -37,6 +59,6 @@ nonisolated public enum GameLaunchConfiguration: String, Sendable {
     }
 
     func allowsLSFG(runtimeTag: String, backend: GraphicsBackend) -> Bool {
-        self == .standard && runtimeTag == WineRuntimeVariant.stable.runtimeTag && backend == .dxmt
+        self == .standard && WineCompatibilityCatalog.supportsLSFG(runtimeTag: runtimeTag, backend: backend)
     }
 }

@@ -24,9 +24,11 @@ nonisolated struct GameNews: Codable, Sendable, Equatable {
         let id: String
         let category: GameNewsCategory
         let title: String
-        /// HoYoPlay supplies MM/dd without a year. Keep the displayed date unchanged.
+        /// The short date shown in the launcher.
         let date: String
         let link: URL
+        /// Community posts include an exact date. HoYoPlay supplies only MM/dd.
+        var publishedAt: Date? = nil
     }
     let game: GameType
     let banners: [Banner]
@@ -47,6 +49,9 @@ nonisolated struct GameNews: Codable, Sendable, Equatable {
         }
         return posts.enumerated().filter { $0.element.category == category }
             .sorted {
+                if $0.element.publishedAt != $1.element.publishedAt {
+                    return ($0.element.publishedAt ?? .distantPast) > ($1.element.publishedAt ?? .distantPast)
+                }
                 let left = order($0.element.date), right = order($1.element.date)
                 return left == right ? $0.offset < $1.offset : left > right
             }.map(\.element)

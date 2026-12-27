@@ -46,8 +46,28 @@ static bool wineforge_runtime_key(const char *key) {
            strcmp(key, "WINEUSYNC") == 0;
 }
 
+static int proxy_runtime_key(const char *key) {
+    return strcmp(key, "HTTP_PROXY") == 0 || strcmp(key, "HTTPS_PROXY") == 0 ||
+           strcmp(key, "ALL_PROXY") == 0 || strcmp(key, "NO_PROXY") == 0 ||
+           strcmp(key, "http_proxy") == 0 || strcmp(key, "https_proxy") == 0 ||
+           strcmp(key, "all_proxy") == 0 || strcmp(key, "no_proxy") == 0 ||
+           strcmp(key, "SOCKS_PROXY") == 0 || strcmp(key, "SOCKS5_PROXY") == 0 ||
+           strcmp(key, "socks_proxy") == 0 || strcmp(key, "socks5_proxy") == 0;
+}
+
+/* These are loader-private state or selectors from unrelated launchers.
+ * They are never part of the explicit LaunchServices variable list. In
+ * particular, WINELOADERNOEXEC would skip MetalSharp's signed 4K re-exec. */
+static bool inherited_loader_key(const char *key) {
+    return !strcmp(key, "WINELOADERNOEXEC") || !strcmp(key, "WINE_4K_PAGES") ||
+           !strcmp(key, "WINE_LINUXHOST") || !strcmp(key, "CX_ALT_LOADER_SOCKET") ||
+           !strcmp(key, "CX_X86_EMULATOR") || !strcmp(key, "CX_GRAPHICS_BACKEND") ||
+           !strcmp(key, "ACTIVE_GRAPHICS_BACKEND");
+}
+
 static int controlled_runtime_key(const char *key) {
     return strncmp(key, "MTL_", 4) == 0 || strncmp(key, "METAL_", 6) == 0 ||
+           proxy_runtime_key(key) ||
            strncmp(key, "DYLD_", 5) == 0 || strncmp(key, "LSFGM_", 6) == 0 ||
            strncmp(key, "MIPLAY_LSFG_", 12) == 0 || strcmp(key, "DISABLE_LSFGM") == 0 ||
            strncmp(key, "DXMT_", 5) == 0 || wineforge_runtime_key(key) || vulkan_runtime_key(key) || strcmp(key, "MallocSpaceEfficient") == 0 ||
@@ -106,7 +126,8 @@ static int sanitize_launch_services_environment(void) {
         if (!equal) { ++index; continue; }
         char *key = strndup(entry, (size_t)(equal - entry));
         if (!key) { free(allowed); return -1; }
-        int remove = controlled_runtime_key(key) && !allowed_runtime_key(key, allowed, end);
+        int remove = inherited_loader_key(key) ||
+                     (controlled_runtime_key(key) && !allowed_runtime_key(key, allowed, end));
         int result = remove ? unsetenv(key) : 0;
         free(key);
         if (result != 0) { free(allowed); return -1; }
@@ -249,6 +270,11 @@ static bool resolve_supervised_loader(const char *server, const char *entry, str
                           (int)(separator - server), server);
     if (length > 0 && (size_t)length < sizeof(path) && stat(path, loader) == 0 && S_ISREG(loader->st_mode))
         return true;
+    /* MetalSharp's bin/wine shell wrapper execs wine-launcher and the native loader. */
+    length = snprintf(path, sizeof(path), "%.*s/../lib/wine/aarch64-unix/wine",
+                      (int)(separator - server), server);
+    if (length > 0 && (size_t)length < sizeof(path) && stat(path, loader) == 0 && S_ISREG(loader->st_mode))
+        return true;
     /* This distribution exposes bin/wine as an alias to the ARM64 app loader.
      * Require both paths to resolve to the same executable before supervision. */
     struct stat entry_file;
@@ -267,7 +293,8 @@ static void clear_renderer_environment_for_waiter(void) {
         if (!key) _exit(70);
         bool remove = strncmp(key, "DYLD_", 5) == 0 || strncmp(key, "LSFGM_", 6) == 0 ||
                       strncmp(key, "MIPLAY_LSFG_", 12) == 0 || vulkan_runtime_key(key) ||
-                      wineforge_runtime_key(key) || strncmp(key, "D3DM", 4) == 0 ||
+                      wineforge_runtime_key(key) || inherited_loader_key(key) ||
+                      strcmp(key, "METALSHARP_CROSSARCHITECTURE") == 0 || strncmp(key, "D3DM", 4) == 0 ||
                       strcmp(key, "CX_ACTIVE_GRAPHICS_BACKEND") == 0 ||
                       strcmp(key, "CX_APPLEGPTK_LIBD3DSHARED_PATH") == 0 ||
                       strcmp(key, "MallocSpaceEfficient") == 0;

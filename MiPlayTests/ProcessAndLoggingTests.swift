@@ -332,6 +332,28 @@ import Darwin
         XCTAssertEqual(mode?.intValue, 0o600)
     }
 
+    func testLockDiagnosticsKeepExitFactsAndSeparateWineFromCrossArch() {
+        let cross = "CrossArchitecture error: ulock_wait failure: 105"
+        let window = "0070:err:system:user_check_not_lock BUG: holding USER lock"
+        let assertion = "Assertion failed: (0), function user_check_not_lock, file sysparams.c, line 351."
+        func summary(_ text: String, code: Int32 = 5, signal: Bool = false) -> String {
+            GameExitDiagnostic.summary(statusCode: code, terminatedBySignal: signal, output: text)
+        }
+        XCTAssertTrue(summary(cross).contains("CrossArch"))
+        XCTAssertTrue(summary(cross).contains("105"))
+        XCTAssertEqual(summary(cross + "0"), summary(""))
+        XCTAssertEqual(summary(cross + "_ignored"), summary(""))
+        XCTAssertEqual(summary("Fake" + cross), summary(""))
+        XCTAssertEqual(summary("user_check_not_lock\nBUG: holding USER lock"), summary(""))
+        XCTAssertTrue(summary(cross + "\r\n" + window).contains("USER"))
+        XCTAssertTrue(summary(assertion, code: SIGABRT, signal: true).contains("SIGABRT"))
+        XCTAssertTrue(summary(assertion, code: SIGABRT, signal: true).contains("USER"))
+        XCTAssertEqual(summary(cross, code: 0), "")
+        XCTAssertEqual(summary(cross, code: -1), summary("", code: -1))
+        XCTAssertEqual(summary(cross, code: SIGTERM, signal: true), summary("", code: SIGTERM, signal: true))
+        XCTAssertEqual(summary(window, code: SIGKILL, signal: true), summary("", code: SIGKILL, signal: true))
+    }
+
     func testDriverNamesAndOrdinaryExitNumbersDoNotProveAnticheatFailure() {
         for output in ["loaded HoYoKProtect.sys", "WDFLDR.SYS", "err:graphics: failed initialization", "HoYoKProtect.sys\nunrelated operation failed"] {
             let summary = GameExitDiagnostic.summary(statusCode: 5, terminatedBySignal: false, output: output)
@@ -627,20 +649,45 @@ import Darwin
         XCTAssertFalse(scoped.contains("process.failure"))
     }
 
+    func testARMFallbackSurvivesLogSanitization() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logger = LogWriter(fileSystemRepository: GameFileSystemRepository(appSupportDirectory: root))
+        await logger.record(.init(
+            level: .warning, module: "LaunchOrchestrator", eventName: "launch.crossarch",
+            phase: "running", result: "fallback", messageCode: "launch.crossarch_fallback_fex",
+            fields: ["processIdentifier": "123", "arguments": "private-browser-arguments"]
+        ))
+        await logger.record(.init(
+            level: .warning, module: "LaunchOrchestrator", eventName: "launch.arm_runtime",
+            phase: "running", result: "fallback", messageCode: "launch.arm_runtime_fallback",
+            fields: ["processIdentifier": "123", "armTranslator": "fex", "graphicsBackend": "gptk"]
+        ))
+        _ = try await logger.flush()
+        let exported = try await logger.exportLogs()
+        XCTAssertTrue(exported.contains(#""result":"fallback""#))
+        XCTAssertTrue(exported.contains("launch.crossarch_fallback_fex"))
+        XCTAssertTrue(exported.contains("launch.arm_runtime_fallback"))
+        XCTAssertTrue(exported.contains(#""armTranslator":"fex""#))
+        XCTAssertTrue(exported.contains(#""graphicsBackend":"gptk""#))
+        XCTAssertTrue(exported.contains(#""processIdentifier":"123""#))
+        XCTAssertFalse(exported.contains("private-browser-arguments"))
+    }
+
     func testWineForgeRestoreProvenanceSurvivesLogSanitization() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let logger = LogWriter(fileSystemRepository: GameFileSystemRepository(appSupportDirectory: root))
         let tag = WineRuntimeVariant.wine1122X86_64.runtimeTag
         await logger.record(.init(
-            level: .info, module: "WineExperimentalRuntimeManager", eventName: "wine.storage",
+            level: .info, module: "WineRuntimeProvider", eventName: "wine.storage",
             wineTag: tag, phase: "restore", result: "completed", messageCode: "wine.storage.restored",
             fields: ["archiveKind": "cdc"]
         ))
         _ = try await logger.flush()
         let exported = try await logger.exportLogs()
         XCTAssertTrue(exported.contains(#""archiveKind":"cdc""#))
-        XCTAssertTrue(exported.contains(#""module":"WineExperimentalRuntimeManager""#))
+        XCTAssertTrue(exported.contains(#""module":"WineRuntimeProvider""#))
         XCTAssertTrue(exported.contains("\"wineTag\":\"\(tag)\""))
     }
 
@@ -1096,6 +1143,19 @@ import Darwin
         XCTAssertTrue(String(decoding: pointer, as: UTF8.self).contains(seed.id))
     }
 
+    func testBundledGPTKCrossArchitecture() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundled = try XCTUnwrap(LaunchCompatibilityEnvironment.bundledAssetRootURL())
+            .appendingPathComponent("gptk")
+        let store = GraphicsComponentStore(supportDirectory: root)
+        let component = try await store.ensureBundledGPTKAvailable(bundledDirectory: bundled)
+        let bridge = component.directoryURL.appendingPathComponent("wine/aarch64-unix/libcrossarchitecture.so")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bridge.path))
+        let reloaded = try await store.ensureBundledGPTKAvailable(bundledDirectory: bundled)
+        XCTAssertEqual(component, reloaded)
+    }
+
     func testGraphicsStorePreservesGPTKFrameworkAndUnixBridgeLinksAndDocumentation() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1110,6 +1170,46 @@ import Darwin
         XCTAssertEqual(try Data(contentsOf: component.directoryURL.appendingPathComponent("License.rtf")), Data("Test license".utf8))
         let current = try await store.selected(backend: .gptk)
         XCTAssertEqual(current, component)
+    }
+
+    func testGraphicsStoreSeedsBundledGPTKOnlyWhenNoSelectionExists() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundledOuter = root.appendingPathComponent("bundled")
+        let bundled = try writeGPTKComponentFixture(at: bundledOuter)
+        let importedOuter = root.appendingPathComponent("imported")
+        let importedRoot = try writeGPTKComponentFixture(at: importedOuter)
+        let importedInfo = importedRoot.appendingPathComponent(
+            "external/D3DMetal.framework/Versions/A/Resources/Info.plist"
+        )
+        try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleShortVersionString": "4.0b4"],
+            format: .xml, options: 0
+        ).write(to: importedInfo)
+
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let seed = try await store.prepareGPTK(bundledDirectory: bundled)
+        XCTAssertEqual(seed.backend, .gptk)
+        let selectedSeed = try await store.selected(backend: .gptk)
+        XCTAssertEqual(selectedSeed, seed)
+
+        let imported = try await store.importComponent(from: importedOuter, backend: .gptk)
+        XCTAssertNotEqual(imported.id, seed.id)
+        let reseed = try await store.prepareGPTK(bundledDirectory: bundled)
+        XCTAssertEqual(reseed, imported, "A bundled seed must not overwrite the user's GPTK selection")
+    }
+
+    func testGraphicsStoreIgnoresFinderMetadataInInstalledComponent() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("evaluation")
+        _ = try writeGPTKComponentFixture(at: source)
+        let store = GraphicsComponentStore(supportDirectory: root.appendingPathComponent("support"))
+        let component = try await store.importComponent(from: source, backend: .gptk)
+        try Data("finder".utf8).write(to: component.directoryURL.appendingPathComponent(".DS_Store"))
+        try Data("finder".utf8).write(to: component.directoryURL.appendingPathComponent("wine/.DS_Store"))
+        let selected = try await store.selected(backend: .gptk)
+        XCTAssertEqual(selected, component)
     }
 
     func testGraphicsStoreRejectsLinksEscapingImportAndVersionDirectories() async throws {
@@ -1162,5 +1262,81 @@ import Darwin
         held.release()
         let result = try await second.prepareDXMT(bundledDirectory: source)
         XCTAssertEqual(result, seed)
+    }
+}
+
+@MainActor extension MiPlayCoreTests {
+    func testCrossArchStagesSelectedEmulatorAndRestoresPrivateGeneration() async throws {
+        let fm = FileManager.default
+        let support = try XCTUnwrap(fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
+        let source = WineRuntimeDescriptor.wine1122ARM64.sourceRoot(support: support.appendingPathComponent("MiPlay"))
+        try XCTSkipUnless(fm.isExecutableFile(atPath: source.appendingPathComponent("bin/wine").path),
+                          "Requires the pinned ARM64 Wine installation in MiPlay")
+        let root = try makeTemporaryDirectory()
+        defer { try? fm.removeItem(at: root) }
+        let runtime = root.appendingPathComponent("runtime")
+        let prefix = root.appendingPathComponent("prefix")
+        let system = prefix.appendingPathComponent("drive_c/windows/system32")
+        try fm.createDirectory(at: system, withIntermediateDirectories: true)
+        for arch in ["aarch64-unix", "aarch64-windows"] {
+            let path = "lib/wine/" + arch
+            let directory = runtime.appendingPathComponent(path)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let names = arch == "aarch64-unix" ? ["ntdll.so", "winemac.so", "libarm64ecfex.so"] :
+                ["xtajit64.dll", "libarm64ecfex.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "d3d12core.dll", "dxgi.dll"]
+            for name in names {
+                try fm.copyItem(at: source.appendingPathComponent(path + "/" + name), to: directory.appendingPathComponent(name))
+            }
+        }
+        let marker: [String: Any] = ["schema": 1, "tag": "wine-11-22-alpha1", "runtimePath": runtime.resolvingSymlinksInPath().path]
+        try JSONSerialization.data(withJSONObject: marker).write(to: prefix.appendingPathComponent(".miplay-experimental-prefix.json"))
+        let bundled = try XCTUnwrap(LaunchCompatibilityEnvironment.bundledAssetRootURL()).appendingPathComponent("gptk")
+        let component = try await GraphicsComponentStore(supportDirectory: root).ensureBundledGPTKAvailable(bundledDirectory: bundled)
+        let loader = runtime.appendingPathComponent("lib/wine/aarch64-windows/xtajit64.dll")
+        let original = try Data(contentsOf: loader)
+        let installed = system.appendingPathComponent("xtajit64.dll")
+        try original.write(to: installed)
+        let apple = try Data(contentsOf: bundled.appendingPathComponent("wine/aarch64-windows/libcrossarchitecture.dll"))
+        _ = try ExperimentalDXMTDeployment.stage(component: component, runtimeRootURL: runtime, prefixURL: prefix)
+        XCTAssertEqual(try Data(contentsOf: loader), apple)
+        XCTAssertEqual(try Data(contentsOf: installed), apple)
+        let bridge = runtime.appendingPathComponent("lib/wine/aarch64-unix/d3d11.so")
+        XCTAssertTrue(fm.fileExists(atPath: bridge.path))
+        try ExperimentalDXMTDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        XCTAssertEqual(try Data(contentsOf: loader), original)
+        XCTAssertEqual(try Data(contentsOf: installed), original)
+        XCTAssertFalse(fm.fileExists(atPath: bridge.path))
+        try apple.write(to: installed)
+        _ = try ExperimentalDXMTDeployment.stage(component: component, runtimeRootURL: runtime, prefixURL: prefix, useFEX: true)
+        XCTAssertEqual(try Data(contentsOf: installed), original)
+        XCTAssertFalse(fm.fileExists(atPath: runtime.appendingPathComponent("lib/external/CrossArchitecture.framework").path))
+        XCTAssertTrue(fm.fileExists(atPath: bridge.path))
+        try ExperimentalDXMTDeployment.recover(runtimeRootURL: runtime, prefixURL: prefix)
+        XCTAssertEqual(try Data(contentsOf: installed), apple)
+        var overrides = GameCompatibilityOverrides()
+        for enabled in [true, false] {
+            overrides[.fex] = enabled
+            XCTAssertEqual(LaunchCompatibilityEnvironment.profile(for: .genshinImpact, overrides: overrides).useFEX, enabled)
+        }
+    }
+}
+
+@MainActor extension MiPlayCoreTests {
+    func testCrossArchEvidenceRequiresGameNameAndMappedModule() async throws {
+        let executable = try XCTUnwrap(Bundle.main.executableURL).resolvingSymlinksInPath().path
+        let module = try XCTUnwrap(Bundle(for: MiPlayCoreTests.self).executableURL).resolvingSymlinksInPath().path
+        let mapped = await WineMappedFile.processMapping(executable, and: module)
+        XCTAssertEqual(mapped, getpid())
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("unmapped")
+        try Data([1]).write(to: file)
+        let unmapped = await WineMappedFile.processMapping(file.path, and: module)
+        XCTAssertNil(unmapped)
+        let wrongModule = await WineMappedFile.processMapping(executable, and: file.path)
+        XCTAssertNil(wrongModule)
+        let summary = GameExitDiagnostic.summary(statusCode: 5, terminatedBySignal: false,
+            output: "wine: Unhandled page fault on execute access to 000000019DC7ED9C at address 000000019DC7ED9C")
+        XCTAssertTrue(summary.contains("执行访问冲突"))
     }
 }

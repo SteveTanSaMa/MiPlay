@@ -19,6 +19,7 @@ extension SophonInstaller {
     struct IncrementalJournal: Codable {
         let version: Int
         let game: GameType
+        var region: GameClientRegion? = nil
         let destination: String
         let sourceVersion: String
         let targetVersion: String
@@ -32,13 +33,13 @@ extension SophonInstaller {
     }
 
     /// A read-only discriminator. Legacy v1 transactions still use rollback.
-    public func hasResumableUpdate(destination: URL, game: GameType) throws -> Bool {
+    public func hasResumableUpdate(destination: URL, game: GameType, region: GameClientRegion = .cn) throws -> Bool {
         let root = try canonicalDestination(destination)
         try validateRoot(root)
-        return try incrementalJournal(at: root, game: game) != nil
+        return try incrementalJournal(at: root, game: game, region: region) != nil
     }
 
-    func incrementalJournal(at root: URL, game: GameType) throws -> IncrementalJournal? {
+    func incrementalJournal(at root: URL, game: GameType, region: GameClientRegion? = .cn) throws -> IncrementalJournal? {
         let work = root.appendingPathComponent(transactionName, isDirectory: true)
         guard fm.fileExists(atPath: work.path) else { return nil }
         guard try fm.attributesOfItem(atPath: work.path)[.type] as? FileAttributeType == .typeDirectory else {
@@ -57,10 +58,10 @@ extension SophonInstaller {
               let version = header["version"] as? Int else {
             throw SophonProtocolError.corrupt("更新事务记录无法读取")
         }
-        if version == 1 { return nil }
+        if version == 1 || version == 3 { return nil }
         guard version == 2 else { throw SophonProtocolError.corrupt("无法识别更新事务版本") }
         let journal = try JSONDecoder().decode(IncrementalJournal.self, from: bytes)
-        guard journal.game == game,
+        guard journal.game == game, region == nil || (journal.region ?? .cn) == region,
               try canonicalDestination(URL(fileURLWithPath: journal.destination, isDirectory: true)).path == root.path,
               !journal.identity.isEmpty, !journal.sourceVersion.isEmpty, !journal.targetVersion.isEmpty,
               !journal.operations.isEmpty, journal.operations.count <= 200_000,
@@ -71,6 +72,8 @@ extension SophonInstaller {
               !journal.audioLanguages.isEmpty, Set(journal.audioLanguages).isSubset(of: ["zh-cn", "en-us", "ja-jp", "ko-kr"]) else {
             throw SophonProtocolError.corrupt("续装记录与游戏目录不匹配")
         }
+        _ = try SophonGameProfile.gameID(for: game, region: journal.region ?? .cn)
+        guard journal.region != .channel else { throw SophonProtocolError.corrupt("B 服客户端不支持此类型的更新事务") }
         var paths = Set<String>()
         for (index, operation) in journal.operations.enumerated() {
             _ = try safeURL(root: root, path: operation.path)
@@ -119,7 +122,7 @@ extension SophonInstaller {
         try syncIncrementalDirectory(work)
     }
 
-    private func syncIncrementalDirectory(_ url: URL) throws {
+    func syncIncrementalDirectory(_ url: URL) throws {
         let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { Darwin.close(fd) }
@@ -128,7 +131,7 @@ extension SophonInstaller {
         }
     }
 
-    private func incrementalFileMatches(_ url: URL, md5: String, size: UInt64? = nil) throws -> Bool {
+    func incrementalFileMatches(_ url: URL, md5: String, size: UInt64? = nil) throws -> Bool {
         guard fm.fileExists(atPath: url.path) else { return false }
         let info = try fm.attributesOfItem(atPath: url.path)
         guard info[.type] as? FileAttributeType == .typeRegular else {
@@ -210,13 +213,13 @@ extension SophonInstaller {
 
     /// The registry must durably save the version and installed state first.
     @discardableResult
-    public func finalizeCommittedUpdate(destination: URL, game: GameType,
+    public func finalizeCommittedUpdate(destination: URL, game: GameType, region: GameClientRegion = .cn,
                                         holding suppliedLock: SophonDirectoryLock? = nil) throws -> [String] {
         let root = try canonicalDestination(destination)
         try validateRoot(root)
         let lock = try operationLock(at: root, holding: suppliedLock)
         defer { if suppliedLock == nil { lock.release() } }
-        guard let journal = try incrementalJournal(at: root, game: game) else { return [] }
+        guard let journal = try incrementalJournal(at: root, game: game, region: region) else { return [] }
         guard journal.committed, journal.completedCount == journal.operations.count, journal.activeIndex == nil else {
             throw SophonProtocolError.corrupt("分批更新尚未完成，必须继续更新")
         }
@@ -227,18 +230,18 @@ extension SophonInstaller {
         try fm.removeItem(at: root.appendingPathComponent(transactionName))
         incrementalReceiptDigest = nil
         try syncIncrementalDirectory(root)
-        return SophonResumeCache.cleanupCommittedUpdate(destination: root, game: game,
+        return SophonResumeCache.cleanupCommittedUpdate(destination: root, game: game, region: region,
             identity: journal.identity, targetVersion: journal.targetVersion)
     }
 
-    func runIncrementalUpdate(game: GameType, destination: URL, mode: SophonInstallMode,
+    func runIncrementalUpdate(game: GameType, region: GameClientRegion, destination: URL, mode: SophonInstallMode,
                               holding suppliedLock: SophonDirectoryLock?, expectedVersion: String?,
                               progress: @escaping @Sendable (SophonProgress) async -> Void) async throws -> SophonInstallResult {
         let root = try canonicalDestination(destination)
         try validateRoot(root)
         let lock = try operationLock(at: root, holding: suppliedLock)
         defer { if suppliedLock == nil { lock.release() } }
-        var existing = try incrementalJournal(at: root, game: game)
+        var existing = try incrementalJournal(at: root, game: game, region: region)
         if var journal = existing {
             if let completed = try recoverIncrementalUpdate(&journal, root: root) { return completed }
             existing = journal
@@ -246,17 +249,17 @@ extension SophonInstaller {
             guard !hasPendingTransaction(destination: root) else {
                 throw SophonProtocolError.corrupt("发现旧版下载事务，必须先恢复")
             }
-            guard game.definition.contentCapabilities.sophonUpdate else {
+            guard game.contentCapabilities(for: region).sophonUpdate else {
                 throw SophonProtocolError.unsupported("此游戏暂不支持 Sophon 更新")
             }
             let confirmed: Bool
             if case .updateConfirmedMainland = mode { confirmed = true } else { confirmed = false }
-            try verifyMainlandInstallation(game: game, root: root, confirmedMainland: confirmed)
+            try verifyInstallation(game: game, region: region, root: root, confirmedMainland: confirmed)
         }
         try Task.checkCancellation()
         await progress(.init(fractionCompleted: nil, message: "正在获取官方续装清单", bytesCompleted: 0, bytesTotal: nil))
-        let audio = try existing.map { Set($0.audioLanguages) } ?? installedAudioLanguages(game: game, root: root)
-        let build = try await metadata.fetchBuild(for: game, audioLanguages: audio)
+        let audio = try existing.map { Set($0.audioLanguages) } ?? installedAudioLanguages(game: game, region: region, root: root)
+        let build = try await metadata.fetchBuild(for: game, region: region, audioLanguages: audio)
         if let expectedVersion, build.version != expectedVersion {
             throw SophonProtocolError.unsupported("官方更新版本已变化，请重新检查更新")
         }
@@ -268,9 +271,15 @@ extension SophonInstaller {
                 throw SophonProtocolError.unsupported("官方更新清单已变化，已安装进度已保留；请勿删除续装目录")
             }
         }
-        let cache = try SophonResumeCache.open(destination: root, game: game, identity: identity, filePaths: files.map { $0.0.path })
+        let cache = try SophonResumeCache.open(destination: root, game: game, region: region, identity: identity, filePaths: files.map { $0.0.path })
+        // The installed version's manifests and receipt prove files that did
+        // not change between releases. Only genuinely changed files are hashed.
+        let evidence = integrityCacheDirectory.flatMap {
+            InstalledPackageIntegrityVerifier.loadLocalEvidence(gameType: game, root: root, cacheDirectory: $0)
+        }
+        var verifiedStamps: [String: InstalledPackageIntegrityVerifier.Stamp] = [:]
         let patchCategories = build.diffTags.contains(sourceVersion) && sourceVersion != build.version
-            ? try await patchClient.fetch(build: build, from: sourceVersion) : []
+            ? try await patchClient.fetch(build: build, from: sourceVersion, allowCompressedFallback: region == .global) : []
         guard Set(patchCategories.map(\.id)).count == patchCategories.count else {
             throw SophonProtocolError.corrupt("差分资源分类重复")
         }
@@ -287,6 +296,8 @@ extension SophonInstaller {
             journal = try await createIncrementalPlan(game: game, root: root, build: build, files: files,
                 byPath: byPath, sourceVersion: sourceVersion, identity: identity, audio: audio,
                 patchCategories: patchCategories, cache: cache, mode: mode, progress: progress)
+            // Keep the existing installation available if even the version config cannot fit.
+            try checkIncrementalSpace(root: root, required: UInt64(journal.config.count))
             let work = root.appendingPathComponent(transactionName, isDirectory: true)
             try fm.createDirectory(at: work.appendingPathComponent("staged"), withIntermediateDirectories: true)
             try fm.createDirectory(at: work.appendingPathComponent("backup"), withIntermediateDirectories: true)
@@ -303,15 +314,32 @@ extension SophonInstaller {
             let operation = journal.operations[index]
             let fraction = Double(index) / Double(journal.operations.count)
             await progress(.init(fractionCompleted: fraction, message: L10n.text("正在分批安装游戏文件（%@/%@）", String(index), String(journal.operations.count)), bytesCompleted: 0, bytesTotal: nil))
-            try validateIncrementalOriginal(operation, root: root)
+            let originalStamp = try validateIncrementalOriginal(operation, root: root)
             if operation.path.lowercased() == "config.ini" {
                 // A file that was already current during the original scan may
                 // have changed while this update was paused. Do not publish a
                 // new version until the complete official target set matches.
+                let birthTime = evidence?.volume?.isExFAT == true
                 for (fileIndex, entry) in files.enumerated() {
                     try Task.checkCancellation()
                     let file = entry.0
-                    guard try incrementalFileMatches(try safeURL(root: root, path: file.path), md5: file.md5, size: file.size) else {
+                    let target = try safeURL(root: root, path: file.path)
+                    var proven = false
+                    if let known = verifiedStamps[file.path.lowercased()],
+                       let current = InstalledPackageIntegrityVerifier.fileStamp(at: target.path, includeBirthTime: birthTime),
+                       current == known {
+                        proven = true
+                    }
+                    if !proven,
+                       let stamp = evidence?.verifiedStamp(path: file.path, targetSize: file.size,
+                                                           targetMD5: file.md5) {
+                        verifiedStamps[file.path.lowercased()] = stamp
+                        proven = true
+                    }
+                    if !proven {
+                        proven = try incrementalFileMatches(target, md5: file.md5, size: file.size)
+                    }
+                    guard proven else {
                         throw SophonProtocolError.corrupt(L10n.text("更新后文件校验失败，已保留续装记录：%@", file.path))
                     }
                     if fileIndex % 50 == 0 || fileIndex + 1 == files.count {
@@ -320,6 +348,7 @@ extension SophonInstaller {
                     }
                 }
             }
+            var stagedStamp: InstalledPackageIntegrityVerifier.Stamp?
             if !operation.deletion {
                 let staged = try safeURL(root: work.appendingPathComponent("staged"), path: operation.path)
                 if try !incrementalFileMatches(staged, md5: operation.md5, size: operation.size) {
@@ -392,9 +421,17 @@ extension SophonInstaller {
                     try handle.close()
                     try syncIncrementalDirectory(staged.deletingLastPathComponent())
                 }
+                let before = InstalledPackageIntegrityVerifier.fileStamp(
+                    at: staged.path, includeBirthTime: evidence?.volume?.isExFAT == true)
                 guard try incrementalFileMatches(staged, md5: operation.md5, size: operation.size) else {
                     throw SophonProtocolError.corrupt(L10n.text("本批文件校验失败：%@", operation.path))
                 }
+                let after = InstalledPackageIntegrityVerifier.fileStamp(
+                    at: staged.path, includeBirthTime: evidence?.volume?.isExFAT == true)
+                guard let before, before == after else {
+                    throw SophonProtocolError.corrupt(L10n.text("本批文件在校验期间发生变化：%@", operation.path))
+                }
+                stagedStamp = after
             }
             if operation.path.lowercased() == "config.ini" {
                 await progress(.init(fractionCompleted: 0.99, message: ScheduledTask.sophonCommitPhaseDescription, bytesCompleted: 0, bytesTotal: nil))
@@ -404,8 +441,20 @@ extension SophonInstaller {
             try saveIncrementalJournal(journal, root: root)
             // No cancellation point between the old/new rename and its durable
             // completion record. Cancellation is honored before the next file.
-            try commitIncrementalOperation(&journal, root: root)
-            try releaseIncrementalSources(journal, root: root)
+            try commitIncrementalOperation(&journal, root: root,
+                                            originalStamp: originalStamp, stagedStamp: stagedStamp,
+                                            save: false)
+            if !operation.deletion,
+               let target = try? safeURL(root: root, path: operation.path),
+               let stamp = InstalledPackageIntegrityVerifier.fileStamp(at: target.path,
+                                                                      includeBirthTime: evidence?.volume?.isExFAT == true) {
+                // The staged file was MD5-verified immediately before the
+                // rename. The stamp proves it has not changed since then.
+                verifiedStamps[operation.path.lowercased()] = stamp
+            }
+            if journal.completedCount % 8 == 0 || journal.completedCount == journal.operations.count {
+                try releaseIncrementalSources(journal, root: root)
+            }
             if journal.completedCount == journal.operations.count {
                 // Config is now durable. A late Task cancellation must not turn
                 // a completed update into a cancelled result during cleanup.
@@ -413,7 +462,9 @@ extension SophonInstaller {
                 try saveIncrementalJournal(journal, root: root)
                 break
             }
-            try await cleanIncrementalCaches(journal, cache: cache, patchCategories: patchCategories)
+            if journal.completedCount % 8 == 0 {
+                try await cleanIncrementalCaches(journal, cache: cache, patchCategories: patchCategories)
+            }
             if journal.completedCount < journal.operations.count {
                 await progress(.init(fractionCompleted: Double(journal.completedCount) / Double(journal.operations.count),
                     message: L10n.text("已安装 %@/%@ 个文件", String(journal.completedCount), String(journal.operations.count)), bytesCompleted: 0, bytesTotal: nil))
@@ -424,6 +475,13 @@ extension SophonInstaller {
         incrementalReceiptDigest = try incrementalJournalDigest(at: root)
         try? await cleanIncrementalCaches(journal, cache: cache, patchCategories: patchCategories)
         try? cache.cleanup(ownedKeys: Set(files.map { SophonResumeCache.hash($0.0.path) }))
+        if let integrityCacheDirectory, journal.committed {
+            // Publish evidence for the new version so the next launch or
+            // manual check can skip hashing files this update already proved.
+            _ = InstalledPackageIntegrityVerifier.seedReceipt(
+                gameType: game, root: root, expectedVersion: journal.targetVersion,
+                verified: verifiedStamps, cacheDirectory: integrityCacheDirectory)
+        }
         await progress(.init(fractionCompleted: 0.99, message: ScheduledTask.sophonCommitPhaseDescription, bytesCompleted: 0, bytesTotal: nil))
         return SophonInstallResult(version: journal.targetVersion)
     }
@@ -480,10 +538,10 @@ extension SophonInstaller {
             operations.append(.init(path: file.path, size: 0, md5: "", originalMD5: file.md5.lowercased(), category: nil, patch: nil, deletion: true))
         }
         let originalConfig = try Data(contentsOf: safeURL(root: root, path: "config.ini"))
-        let config = try updatedConfig(mode: mode, version: build.version, sourceVersion: sourceVersion, existing: originalConfig)
+        let config = try updatedConfig(mode: mode, game: game, region: build.region, version: build.version, sourceVersion: sourceVersion, existing: originalConfig)
         operations.append(.init(path: "config.ini", size: UInt64(config.count), md5: SophonMetadataClient.md5(config),
                                 originalMD5: SophonMetadataClient.md5(originalConfig), category: nil, patch: nil, deletion: false))
-        return IncrementalJournal(version: 2, game: game, destination: root.path, sourceVersion: sourceVersion,
+        return IncrementalJournal(version: 2, game: game, region: build.region == .cn ? nil : build.region, destination: root.path, sourceVersion: sourceVersion,
             targetVersion: build.version, identity: identity, audioLanguages: audio.sorted(), config: config,
             operations: operations, completedCount: 0, activeIndex: nil, committed: false)
     }
@@ -523,15 +581,23 @@ extension SophonInstaller {
         }
     }
 
-    private func validateIncrementalOriginal(_ operation: IncrementalOperation, root: URL) throws {
+    private func validateIncrementalOriginal(_ operation: IncrementalOperation, root: URL) throws
+        -> InstalledPackageIntegrityVerifier.Stamp? {
         let target = try safeURL(root: root, path: operation.path)
         if let original = operation.originalMD5 {
+            let before = InstalledPackageIntegrityVerifier.fileStamp(at: target.path)
             guard try incrementalFileMatches(target, md5: original) else {
                 throw SophonProtocolError.corrupt(L10n.text("待更新文件在安装期间发生变化：%@", operation.path))
             }
+            let after = InstalledPackageIntegrityVerifier.fileStamp(at: target.path)
+            guard let before, before == after else {
+                throw SophonProtocolError.corrupt(L10n.text("待更新文件在校验期间发生变化：%@", operation.path))
+            }
+            return after
         } else if fm.fileExists(atPath: target.path) {
             throw SophonProtocolError.corrupt("待更新路径被占用：\(operation.path)")
         }
+        return nil
     }
 
     private func incrementalSource(_ path: String, journal: IncrementalJournal, root: URL) throws -> URL {
@@ -541,16 +607,38 @@ extension SophonInstaller {
         return try safeURL(root: root, path: path)
     }
 
-    private func commitIncrementalOperation(_ journal: inout IncrementalJournal, root: URL) throws {
+    private func commitIncrementalOperation(_ journal: inout IncrementalJournal, root: URL,
+                                            originalStamp: InstalledPackageIntegrityVerifier.Stamp? = nil,
+                                            stagedStamp: InstalledPackageIntegrityVerifier.Stamp? = nil,
+                                            save: Bool = true) throws {
         guard let index = journal.activeIndex, index == journal.completedCount else {
             throw SophonProtocolError.corrupt("续装提交状态无效")
         }
-        let operation = journal.operations[index]
+        try publishStagedFile(journal.operations[index], root: root,
+                              originalStamp: originalStamp, stagedStamp: stagedStamp)
+        journal.completedCount += 1
+        journal.activeIndex = nil
+        // In the install loop the next file's write-ahead intent persists this
+        // completion. Recovery is a standalone call and must persist it now.
+        if save { try saveIncrementalJournal(journal, root: root) }
+    }
+
+    /// Publishes one file under a durable caller-owned write-ahead intent.
+    /// Callers that already hashed and stamped the same inodes in this loop
+    /// pass those stamps so the bytes are not read a second time.
+    func publishStagedFile(_ operation: IncrementalOperation, root: URL,
+                           originalStamp: InstalledPackageIntegrityVerifier.Stamp? = nil,
+                           stagedStamp: InstalledPackageIntegrityVerifier.Stamp? = nil) throws {
         let work = root.appendingPathComponent(transactionName, isDirectory: true)
         let target = try safeURL(root: root, path: operation.path)
         let staged = try safeURL(root: work.appendingPathComponent("staged"), path: operation.path)
         let backup = try safeURL(root: work.appendingPathComponent("backup"), path: operation.path)
-        if !operation.deletion {
+        func stampMatches(_ url: URL, _ expected: InstalledPackageIntegrityVerifier.Stamp?) -> Bool {
+            guard let expected,
+                  let current = InstalledPackageIntegrityVerifier.fileStamp(at: url.path) else { return false }
+            return current.matchesContent(expected)
+        }
+        if !operation.deletion, !stampMatches(staged, stagedStamp) {
             guard try incrementalFileMatches(staged, md5: operation.md5, size: operation.size) else {
                 throw SophonProtocolError.corrupt("暂存文件在提交前改变：\(operation.path)")
             }
@@ -558,11 +646,16 @@ extension SophonInstaller {
         try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let original = operation.originalMD5 {
             if fm.fileExists(atPath: backup.path) {
-                guard !fm.fileExists(atPath: target.path), try incrementalFileMatches(backup, md5: original) else {
+                guard !fm.fileExists(atPath: target.path) else {
+                    throw SophonProtocolError.corrupt("当前文件备份与续装状态冲突：\(operation.path)")
+                }
+                if !stampMatches(backup, originalStamp),
+                   try !incrementalFileMatches(backup, md5: original) {
                     throw SophonProtocolError.corrupt("当前文件备份与续装状态冲突：\(operation.path)")
                 }
             } else {
-                guard try incrementalFileMatches(target, md5: original) else {
+                if !stampMatches(target, originalStamp),
+                   try !incrementalFileMatches(target, md5: original) {
                     throw SophonProtocolError.corrupt("提交前发现原文件变化：\(operation.path)")
                 }
                 try fm.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -578,9 +671,6 @@ extension SophonInstaller {
             try syncIncrementalDirectory(target.deletingLastPathComponent())
             try syncIncrementalDirectory(staged.deletingLastPathComponent())
         }
-        journal.completedCount += 1
-        journal.activeIndex = nil
-        try saveIncrementalJournal(journal, root: root)
     }
 
     private func releaseIncrementalSources(_ journal: IncrementalJournal, root: URL) throws {
@@ -589,9 +679,9 @@ extension SophonInstaller {
         for operation in journal.operations.prefix(journal.completedCount) where !needed.contains(operation.path.lowercased()) {
             let backup = try safeURL(root: backupRoot, path: operation.path)
             guard fm.fileExists(atPath: backup.path) else { continue }
-            guard let original = operation.originalMD5, try incrementalFileMatches(backup, md5: original) else {
-                throw SophonProtocolError.corrupt("旧源文件发生变化，已停止释放：\(operation.path)")
-            }
+            // This backup is no longer referenced by any pending patch. Its
+            // current bytes cannot affect the installed result, so releasing
+            // it must not add another full read to every batch.
             try fm.removeItem(at: backup)
             try syncIncrementalDirectory(backup.deletingLastPathComponent())
         }
@@ -603,10 +693,15 @@ extension SophonInstaller {
         let keys = Set(completed.filter { !$0.deletion && $0.category != nil }.map { SophonResumeCache.hash($0.path) })
         try cache.cleanup(ownedKeys: keys, preservingContext: true)
         let pending = journal.operations.dropFirst(journal.completedCount)
+        let pendingObjects = Set(pending.compactMap { operation -> String? in
+            guard let patch = operation.patch, let category = operation.category else { return nil }
+            return category + ":" + patch.objectID
+        })
         var objects: [String: SophonPatchObject] = [:]
         for operation in completed {
-            guard let patch = operation.patch, let category = patchCategories.first(where: { $0.id == operation.category }),
-                  !pending.contains(where: { $0.category == operation.category && $0.patch?.objectID == patch.objectID }) else { continue }
+            guard let patch = operation.patch, let categoryID = operation.category,
+                  let category = patchCategories.first(where: { $0.id == categoryID }),
+                  !pendingObjects.contains(category.id + ":" + patch.objectID) else { continue }
             objects[category.id + ":" + patch.objectID] = SophonPatchObject(file: patch, category: category)
         }
         if !objects.isEmpty {

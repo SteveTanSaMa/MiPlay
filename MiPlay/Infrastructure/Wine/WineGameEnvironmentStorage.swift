@@ -111,13 +111,23 @@ nonisolated enum WineGameEnvironmentStorage {
         let selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: selectionURL))
         guard isGenerationID(selection.generation) else { throw invalid(L10n.text("独立环境版本标识无效")) }
         let generation = roots.generations.appendingPathComponent(selection.generation, isDirectory: true)
-        let stored = try readGeneration(generation, support: roots.support, gameID: gameID, variant: variant)
+        let stored: Stored
+        do {
+            stored = try readGeneration(generation, support: roots.support, gameID: gameID, variant: variant)
+        } catch is DifferentManagedGeneration {
+            return nil
+        }
         return stored.runtimePresent || includeCold ? stored : nil
     }
 
     private static func isGenerationID(_ name: String) -> Bool {
         !name.isEmpty && name.count <= 120 && name.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-") }
     }
+
+    /// A generation published by another managed (non-experimental) tag in the
+    /// shared game directory. Callers treat it as "no environment for this
+    /// variant" instead of an identity error.
+    private struct DifferentManagedGeneration: Error {}
 
     private static func readManifest(_ generation: URL, support: URL) throws -> Manifest {
         try requireDirectory(generation, beneath: support)
@@ -129,8 +139,17 @@ nonisolated enum WineGameEnvironmentStorage {
     private static func readGeneration(_ generation: URL, support: URL, gameID: String,
                                        variant: WineRuntimeVariant) throws -> Stored {
         let manifest = try readManifest(generation, support: support)
-        guard manifest.schema == 1, manifest.gameID == gameID,
-              manifest.tag == variant.runtimeTag else { throw invalid(L10n.text("独立环境身份不匹配")) }
+        guard manifest.schema == 1, manifest.gameID == gameID else { throw invalid(L10n.text("独立环境身份不匹配")) }
+        if manifest.tag != variant.runtimeTag {
+            // Managed versions share one game directory; a generation from a
+            // different managed tag simply is not this variant's environment.
+            if !variant.isExperimental,
+               let other = WineRuntimeDescriptor.approved(tag: manifest.tag),
+               !other.variant.isExperimental {
+                throw DifferentManagedGeneration()
+            }
+            throw invalid(L10n.text("独立环境身份不匹配"))
+        }
         let runtime = generation.appendingPathComponent("runtime", isDirectory: true)
         let prefix = generation.appendingPathComponent("prefix", isDirectory: true)
         try requireDirectory(prefix, beneath: generation)
@@ -170,39 +189,37 @@ nonisolated enum WineGameEnvironmentStorage {
             manifest: manifest, generationURL: generation, runtimePresent: runtimePresent)
     }
 
-    /// Enumerate every generation, including superseded ones, because a crash
-    /// can leave a running process outside the currently selected generation.
-    static func coldStorageGenerations(for runtime: WineRuntimeDescriptor, support: URL) throws -> [Stored] {
-        guard runtime.supportsColdStorage else { throw invalid(L10n.text("独立环境身份不匹配")) }
-        let variant = runtime.variant
-        let support = support.resolvingSymlinksInPath().standardizedFileURL
-        let environments = runtime.experimentRoot(support: support).appendingPathComponent("e", isDirectory: true)
-        guard exists(environments) else { return [] }
-        try requireDirectory(environments, beneath: support)
-        var stored: [Stored] = []
-        for key in try FileManager.default.contentsOfDirectory(atPath: environments.path) {
-            guard key.count == 16, key.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { continue }
-            let keyDir = environments.appendingPathComponent(key, isDirectory: true)
-            try requireDirectory(keyDir, beneath: environments)
-            let generations = keyDir.appendingPathComponent("g", isDirectory: true)
-            guard exists(generations) else { continue }
-            try requireDirectory(generations, beneath: environments)
-            for id in try FileManager.default.contentsOfDirectory(atPath: generations.path) where isGenerationID(id) {
-                let generation = generations.appendingPathComponent(id, isDirectory: true)
-                let manifest = try readManifest(generation, support: support)
-                let expected = try roots(support: support, gameID: manifest.gameID, variant: variant)
-                guard expected.generations.path == generations.path else {
-                    throw invalid(L10n.text("独立环境身份不匹配"))
-                }
-                stored.append(try readGeneration(generation, support: support, gameID: manifest.gameID, variant: variant))
-            }
+    /// Keep one installed seed per tag. The caller holds the game lease, has
+    /// excluded active/recovering sessions and must never mutate the seed.
+    static func reclaimIdleRuntime(support: URL, gameID: String, variant: WineRuntimeVariant,
+                                   expectedGeneration: URL) throws -> Bool {
+        let descriptor = variant.descriptor
+        guard descriptor.supportsColdStorage,
+              let current = try snapshot(support: support, gameID: gameID, variant: variant, includeCold: true),
+              current.generationURL.path == expectedGeneration.path, current.hasRetainedRuntimeBytes else { return false }
+        let source = descriptor.sourceRoot(support: support)
+        try requireDirectory(source, beneath: support)
+        let sourceStamp = try stamp(runtime: source)
+        if current.manifest.sourceStamp != sourceStamp {
+            guard try fingerprint(runtime: source) == current.manifest.sourceFingerprint else { return false }
         }
-        return stored
+        let prefix = current.snapshot.prefix.url
+        guard ![".miplay-cx-dualsense", ".miplay-arm-dualsense", ".miplay-arm-browser"].contains(where: {
+            exists(prefix.appendingPathComponent($0))
+        }) else { return false }
+        if current.runtimePresent {
+            guard try fingerprint(runtime: current.snapshot.runtime.rootURL) == current.manifest.sourceFingerprint
+            else { return false }
+        }
+        try requireSourceStamp(sourceStamp, runtime: source)
+        guard !WineEnvironmentMaintenance.hasLiveProcess(in: current.generationURL) else { return false }
+        try evictRuntime(current, for: descriptor)
+        return true
     }
 
     /// Caller owns the game's exclusive lease and has observed its Wine
     /// session end. Renaming a runtime preserves the prefix and its exact path.
-    static func evictRuntime(_ stored: Stored, for runtimeDescriptor: WineRuntimeDescriptor) throws {
+    private static func evictRuntime(_ stored: Stored, for runtimeDescriptor: WineRuntimeDescriptor) throws {
         guard runtimeDescriptor.supportsColdStorage, stored.manifest.tag == runtimeDescriptor.tag else {
             throw invalid(L10n.text("独立环境身份不匹配"))
         }
@@ -213,8 +230,7 @@ nonisolated enum WineGameEnvironmentStorage {
         let runtime = stored.snapshot.runtime.rootURL
         let prefix = stored.snapshot.prefix.url
         guard !GraphicsRuntimeDeployment.hasPendingRecovery(prefixURL: prefix),
-              !ExperimentalDXMTDeployment.hasPendingRecovery(prefixURL: prefix),
-              try fingerprint(runtime: runtime) == stored.manifest.sourceFingerprint else {
+              !ExperimentalDXMTDeployment.hasPendingRecovery(prefixURL: prefix) else {
             throw invalid(L10n.text("独立 Wine 环境包含未恢复的改动"))
         }
         let marker = stored.generationURL.appendingPathComponent(coldRuntimeMarker)
@@ -229,16 +245,28 @@ nonisolated enum WineGameEnvironmentStorage {
     /// rewriting the prefix. A crash before publication leaves it marked cold.
     static func restoreColdRuntime(for runtime: WineRuntimeDescriptor, support: URL, gameID: String,
                                    source: ManagedWineRuntime, sourceStamp: String) throws -> Stored? {
-        guard runtime.supportsColdStorage, source.tagName == runtime.tag,
+        guard runtime.supportsColdStorage, source.tagName == runtime.tag, source.gameID == nil,
               let stored = try snapshot(support: support, gameID: gameID, variant: runtime.variant, includeCold: true),
               !stored.runtimePresent else { return nil }
         let roots = try roots(support: support, gameID: gameID, variant: runtime.variant)
         let sourceRoot = try managedPath(source.rootURL, support: support)
-        let fingerprint = try fingerprint(runtime: sourceRoot)
+        guard sourceRoot.path == runtime.sourceRoot(support: roots.support).path else {
+            throw invalid(L10n.text("Wine 还原源与已安装版本不一致"))
+        }
+        try requireDirectory(sourceRoot, beneath: roots.support)
+        // An unchanged inode/ctime stamp avoids rehashing gigabytes on every launch.
+        let fingerprint = try stored.manifest.sourceStamp == sourceStamp
+            ? stored.manifest.sourceFingerprint : fingerprint(runtime: sourceRoot)
         let target = stored.snapshot.runtime.rootURL
         let staging = roots.game.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
-        guard fingerprint == stored.manifest.sourceFingerprint,
-              try digest(sourceRoot.appendingPathComponent("bin/wine")) == stored.manifest.wineSHA256 else {
+        if fingerprint != stored.manifest.sourceFingerprint {
+            // A replacement seed cannot be paired with the old cold marker.
+            // Publish a new generation with the existing game's prefix rebased.
+            return try publish(support: support, gameID: gameID, sourceRuntime: source,
+                               fingerprint: fingerprint, sourceStamp: sourceStamp, previous: stored,
+                               sharedPrefix: stored.snapshot.prefix.url)
+        }
+        guard try digest(sourceRoot.appendingPathComponent("bin/wine")) == stored.manifest.wineSHA256 else {
             throw invalid(L10n.text("独立 Wine 环境与还原的运行时不一致"))
         }
         defer { try? FileManager.default.removeItem(at: staging) }
@@ -248,7 +276,9 @@ nonisolated enum WineGameEnvironmentStorage {
         try FileManager.default.moveItem(at: staging, to: target)
         // The snapshot checks runtime presence first. A stale marker after a
         // crash or interruption therefore cannot hide a published runtime.
-        try updateSourceIdentity(stored, sourceRuntime: source, stamp: sourceStamp, fingerprint: fingerprint)
+        if stored.manifest.sourceStamp != sourceStamp {
+            try updateSourceIdentity(stored, sourceRuntime: source, stamp: sourceStamp, fingerprint: fingerprint)
+        }
         try? FileManager.default.removeItem(at: stored.generationURL.appendingPathComponent(coldRuntimeMarker))
         let retired = stored.generationURL.appendingPathComponent(retiredRuntimeName)
         if exists(retired) { try? FileManager.default.removeItem(at: retired) }
@@ -355,10 +385,19 @@ nonisolated enum WineGameEnvironmentStorage {
     static func publish(support: URL, gameID: String, sourceRuntime: ManagedWineRuntime,
                         fingerprint: String, sourceStamp: String, previous: Stored?, sharedPrefix: URL) throws -> Stored {
         guard let variant = WineRuntimeDescriptor.approved(tag: sourceRuntime.tagName)?.variant,
-              previous == nil || previous?.manifest.tag == sourceRuntime.tagName else {
+              previous == nil || previous?.manifest.gameID == gameID else {
             throw invalid(L10n.text("未批准的游戏 Wine 环境身份"))
         }
         let roots = try roots(support: support, gameID: gameID, variant: variant)
+        // WineForge versions share the game namespace. Carry its prefix across
+        // tag changes, but never seed an ARM tree from a different runtime.
+        if let previous, previous.manifest.tag != sourceRuntime.tagName {
+            guard !variant.isExperimental,
+                  WineRuntimeDescriptor.approved(tag: previous.manifest.tag)?.variant.isExperimental == false,
+                  previous.generationURL.deletingLastPathComponent().path == roots.generations.path else {
+                throw invalid(L10n.text("独立环境身份不匹配"))
+            }
+        }
         let selectionURL = roots.game.appendingPathComponent("current.json")
         if exists(selectionURL) { try requireRegular(selectionURL) }
         try FileManager.default.createDirectory(at: roots.generations, withIntermediateDirectories: true)
@@ -384,7 +423,20 @@ nonisolated enum WineGameEnvironmentStorage {
         try copyTree(sourceRuntimeRoot, to: staging.appendingPathComponent("runtime"),
                      finalRoot: newRuntime, sourcePrefix: nil, oldRuntime: sourceRuntimeRoot,
                      newRuntime: newRuntime, support: roots.support)
-        if (!variant.isExperimental || previous != nil), exists(sourcePrefix) {
+        // A stable environment always seeds from the shared prefix. An
+        // experimental environment may clone only its runtime's own pristine
+        // seed: a stable shared prefix must never leak into an experimental
+        // environment, even when a caller accidentally supplies one.
+        let canSeedPrefix: Bool
+        if !variant.isExperimental {
+            canSeedPrefix = true
+        } else {
+            let seed = variant.descriptor.experimentRoot(support: roots.support)
+                .appendingPathComponent("fresh-prefix-seed", isDirectory: true)
+                .standardizedFileURL
+            canSeedPrefix = previous != nil || sourcePrefix.standardizedFileURL == seed
+        }
+        if canSeedPrefix, exists(sourcePrefix) {
             try copyTree(sourcePrefix, to: staging.appendingPathComponent("prefix"),
                          finalRoot: newPrefix, sourcePrefix: sourcePrefix, oldRuntime: oldRuntime,
                          newRuntime: newRuntime, support: roots.support)

@@ -206,6 +206,14 @@ public actor ProcessManager {
     /// 因此我们自己的 `MTL_HUD_*`（性能选项）不受影响。
     /// Process 使用这份完整环境；NSWorkspace 会再次叠加继承环境，必须由
     /// ApplicationLauncher 的允许列表和 GameLauncher 的执行前清理保证边界。
+    /// Proxy variables inherited from a developer shell or Xcode. They are
+    /// never part of a game launch unless a caller explicitly overrides them.
+    public nonisolated static let proxyEnvironmentKeys: [String] = [
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "SOCKS_PROXY", "SOCKS5_PROXY", "socks_proxy", "socks5_proxy",
+    ]
+
     public nonisolated static func childEnvironment(overrides: [String: String]? = nil) -> [String: String] {
         filteredChildEnvironment(base: ProcessInfo.processInfo.environment, overrides: overrides)
     }
@@ -222,6 +230,14 @@ public actor ProcessManager {
         // A previous LaunchServices allowlist must never authorize a new
         // direct launch. Only the current caller may supply this relay.
         environment.removeValue(forKey: ApplicationLauncher.runtimeVariableAllowlistKey)
+        // A proxy inherited from the developer shell/Xcode must not leak into
+        // the game. Wine's WinINET and the game's libcurl honour these keys,
+        // and a stale local proxy (for example 127.0.0.1:7892) otherwise
+        // turns a working network into "connection refused" at the login
+        // screen. Callers can still opt in through explicit overrides.
+        for key in proxyEnvironmentKeys {
+            environment.removeValue(forKey: key)
+        }
         environment.removeValue(forKey: "MIPLAY_GAME_EXECUTABLE")
         environment.removeValue(forKey: "MIPLAY_WAIT_WINESERVER")
         environment.removeValue(forKey: "MIPLAY_DUALSENSE_DIR")

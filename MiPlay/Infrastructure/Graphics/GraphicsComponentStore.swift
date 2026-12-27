@@ -72,6 +72,16 @@ actor GraphicsComponentStore {
         return try importLocked(from: bundledDirectory, backend: .dxmt)
     }
 
+    /// Seeds the shipped GPTK payload only when the user has not selected a
+    /// GPTK version. An explicit import always wins, including a corrupt one
+    /// that must surface instead of silently falling back to the seed.
+    func prepareGPTK(bundledDirectory: URL) throws -> Component {
+        let lock = try acquireMutationLock(backend: .gptk)
+        defer { Darwin.close(lock) }
+        if let current = try selected(backend: .gptk) { return current }
+        return try importLocked(from: bundledDirectory, backend: .gptk)
+    }
+
     /// Keep the app's known-good snapshot available for an explicit rollback,
     /// including when another version was imported before the bundled seed.
     /// This does not read or replace current.json: a broken current selection
@@ -81,6 +91,15 @@ actor GraphicsComponentStore {
         let lock = try acquireMutationLock(backend: .dxmt)
         defer { Darwin.close(lock) }
         return try importLocked(from: bundledDirectory, backend: .dxmt, selectImported: false)
+    }
+
+    /// Keep the bundled GPTK seed available as a rollback choice without
+    /// replacing a user's selected or imported GPTK version.
+    func ensureBundledGPTKAvailable(bundledDirectory: URL) throws -> Component {
+        try Task.checkCancellation()
+        let lock = try acquireMutationLock(backend: .gptk)
+        defer { Darwin.close(lock) }
+        return try importLocked(from: bundledDirectory, backend: .gptk, selectImported: false)
     }
 
     func importComponent(from directory: URL, backend: GraphicsBackend) throws -> Component {
@@ -260,13 +279,17 @@ actor GraphicsComponentStore {
             try copyRegularFile(windows.appendingPathComponent(name), to: destination.appendingPathComponent(name))
         }
         try copyRegularFile(unix.appendingPathComponent("winemetal.so"), to: destination.appendingPathComponent("winemetal.so"))
+        // Safari's quarantine attribute survives copyItem and can make macOS
+        // refuse to dlopen the unsigned native bridge, even after validation.
+        // Clear it only from MiPlay's private snapshot; leave the source intact.
+        try removeQuarantineAttribute(from: destination.appendingPathComponent("winemetal.so"))
         let vendorNames = ["nvapi64.dll", "nvngx.dll"]
         let vendorPresent = vendorNames.filter { exists(windows.appendingPathComponent($0)) }
         guard vendorPresent.isEmpty || vendorPresent.count == vendorNames.count else {
             throw Failure.invalid(L10n.text("DXMT 的 nvapi64.dll 与 nvngx.dll 必须成对提供"))
         }
         for name in vendorPresent { try copyRegularFile(windows.appendingPathComponent(name), to: destination.appendingPathComponent(name)) }
-        for name in ["VERSION", "LICENSE", "LICENSE.txt", "ASSET_MANIFEST.json"] where exists(source.appendingPathComponent(name)) {
+        for name in ["VERSION", "LICENSE", "LICENSE.txt", "COPYING.LIB", "ASSET_MANIFEST.json", "dxmt-v0.81-source.tar.gz"] where exists(source.appendingPathComponent(name)) {
             try copyRegularFile(source.appendingPathComponent(name), to: destination.appendingPathComponent(name))
         }
     }
@@ -284,8 +307,15 @@ actor GraphicsComponentStore {
         let framework = external.appendingPathComponent("D3DMetal.framework", isDirectory: true)
         try requireRealDirectory(framework)
         _ = try inventory(in: framework, frameworkOnly: true)
-        try fileManager.copyItem(at: framework, to: outputExternal.appendingPathComponent("D3DMetal.framework", isDirectory: true))
-        try copyRegularFile(external.appendingPathComponent("libd3dshared.dylib"), to: outputExternal.appendingPathComponent("libd3dshared.dylib"))
+        let outputFramework = outputExternal.appendingPathComponent("D3DMetal.framework", isDirectory: true)
+        try fileManager.copyItem(at: framework, to: outputFramework)
+        let outputBridge = outputExternal.appendingPathComponent("libd3dshared.dylib")
+        try copyRegularFile(external.appendingPathComponent("libd3dshared.dylib"), to: outputBridge)
+        // GPTK DMGs can mark their extracted native libraries as quarantined.
+        // Remove the marker only from MiPlay's private snapshot so macOS can
+        // load the bridge and framework; the imported source remains untouched.
+        try removeQuarantineAttributesRecursively(from: outputFramework)
+        try removeQuarantineAttribute(from: outputBridge)
         for name in ["d3d11.dll", "d3d12.dll", "dxgi.dll"] { try requireRegularFile(windows.appendingPathComponent(name)) }
         let outputUnix = destination.appendingPathComponent("wine/x86_64-unix", isDirectory: true)
         try fileManager.createDirectory(at: outputUnix, withIntermediateDirectories: true)
@@ -298,6 +328,46 @@ actor GraphicsComponentStore {
                 throw Failure.invalid(L10n.text("%@ 必须链接到组件内 libd3dshared.dylib", bridgeName))
             }
             try fileManager.createSymbolicLink(atPath: outputUnix.appendingPathComponent(bridgeName).path, withDestinationPath: target)
+        }
+
+        // Apple GPTK 4.0 beta 4's ARM64 payload is paired with CrossArchitecture.
+        // Keep these files in the immutable component snapshot so the test
+        // runtime can deploy the matching Apple binaries without modifying the
+        // signed DMG or requiring a second graphics package.
+        let armWindows = wine.appendingPathComponent("aarch64-windows", isDirectory: true)
+        let armUnix = wine.appendingPathComponent("aarch64-unix", isDirectory: true)
+        let crossFramework = external.appendingPathComponent("CrossArchitecture.framework", isDirectory: true)
+        let crossDLL = armWindows.appendingPathComponent("libcrossarchitecture.dll")
+        let crossSO = armUnix.appendingPathComponent("libcrossarchitecture.so")
+        let hasARM64Payload = exists(crossFramework) || exists(crossDLL) || exists(crossSO) || exists(armWindows)
+        if hasARM64Payload {
+            for path in [crossDLL, crossSO] { try requireRegularFile(path) }
+            try requireRealDirectory(crossFramework)
+            _ = try inventory(in: crossFramework, frameworkOnly: true)
+            let outputArmFramework = outputExternal.appendingPathComponent("CrossArchitecture.framework", isDirectory: true)
+            try fileManager.copyItem(at: crossFramework, to: outputArmFramework)
+            try removeQuarantineAttributesRecursively(from: outputArmFramework)
+            let outputArmWindows = destination.appendingPathComponent("wine/aarch64-windows", isDirectory: true)
+            let outputArmUnix = destination.appendingPathComponent("wine/aarch64-unix", isDirectory: true)
+            try fileManager.createDirectory(at: outputArmWindows, withIntermediateDirectories: true)
+            try fileManager.createDirectory(at: outputArmUnix, withIntermediateDirectories: true)
+            try copyRegularFile(crossDLL, to: destination.appendingPathComponent("wine/aarch64-windows/libcrossarchitecture.dll"))
+            try copyRegularFile(crossSO, to: destination.appendingPathComponent("wine/aarch64-unix/libcrossarchitecture.so"))
+
+            for name in ["d3d10.dll", "d3d11.dll", "d3d12.dll", "d3d12core.dll", "dxgi.dll", "nvapi64.dll", "nvngx-on-metalfx.dll"] {
+                let input = armWindows.appendingPathComponent(name)
+                guard !exists(input) || ["d3d10.dll", "d3d11.dll", "d3d12.dll", "d3d12core.dll", "dxgi.dll"].contains(name) else {
+                    try copyRegularFile(input, to: outputArmWindows.appendingPathComponent(name))
+                    continue
+                }
+                if exists(input) { try copyRegularFile(input, to: outputArmWindows.appendingPathComponent(name)) }
+            }
+            for name in ["d3d10", "d3d11", "d3d12", "d3d12core", "dxgi"] {
+                try fileManager.createSymbolicLink(
+                    atPath: outputArmUnix.appendingPathComponent(name + ".so").path,
+                    withDestinationPath: "../../external/libd3dshared.dylib"
+                )
+            }
         }
     }
 
@@ -317,6 +387,25 @@ actor GraphicsComponentStore {
         try Task.checkCancellation()
         try requireRegularFile(source)
         try fileManager.copyItem(at: source, to: destination)
+    }
+
+    private func removeQuarantineAttribute(from url: URL) throws {
+        let result = url.path.withCString { removexattr($0, "com.apple.quarantine", 0) }
+        guard result == 0 || errno == ENOATTR else {
+            throw Failure.invalid(L10n.text("无法移除图形桥接库的下载隔离标记"))
+        }
+    }
+
+    private func removeQuarantineAttributesRecursively(from directory: URL) throws {
+        try removeQuarantineAttribute(from: directory)
+        guard let enumerator = fileManager.enumerator(at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey]) else {
+            throw Failure.invalid(L10n.text("无法检查 GPTK 原生框架的下载隔离标记"))
+        }
+        while let url = enumerator.nextObject() as? URL {
+            let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
+            if values.isSymbolicLink == true { continue }
+            try removeQuarantineAttribute(from: url)
+        }
     }
 
     private func validateBinaries(in directory: URL, backend: GraphicsBackend) throws {
@@ -343,6 +432,24 @@ actor GraphicsComponentStore {
                     throw Failure.invalid(L10n.text("GPTK 的 Unix 桥链接缺失或越界"))
                 }
             }
+            let crossFramework = directory.appendingPathComponent("external/CrossArchitecture.framework", isDirectory: true)
+            let crossDLL = directory.appendingPathComponent("wine/aarch64-windows/libcrossarchitecture.dll")
+            let crossSO = directory.appendingPathComponent("wine/aarch64-unix/libcrossarchitecture.so")
+            let hasARM64Payload = exists(crossFramework) || exists(crossDLL) || exists(crossSO)
+            if hasARM64Payload {
+                try requireRealDirectory(crossFramework)
+                // The Windows bridge is x86_64 even in aarch64-windows. Its Unix peer is native ARM64.
+                try requirePE64(crossDLL)
+                try requireMachO64(crossSO, architecture: .arm64)
+                _ = try inventory(in: crossFramework, frameworkOnly: true)
+                let armWindows = directory.appendingPathComponent("wine/aarch64-windows", isDirectory: true)
+                for name in ["d3d10.dll", "d3d11.dll", "d3d12.dll", "d3d12core.dll", "dxgi.dll"] {
+                    try requirePE64(armWindows.appendingPathComponent(name), architecture: .arm64)
+                }
+                for name in ["nvapi64.dll", "nvngx-on-metalfx.dll"] where exists(armWindows.appendingPathComponent(name)) {
+                    try requirePE64(armWindows.appendingPathComponent(name), architecture: .arm64)
+                }
+            }
             let framework = directory.appendingPathComponent("external/D3DMetal.framework", isDirectory: true)
             try requireRealDirectory(framework)
             let binary = framework.appendingPathComponent("D3DMetal").resolvingSymlinksInPath()
@@ -356,11 +463,15 @@ actor GraphicsComponentStore {
         try requireRealDirectory(root)
         var entries: [Entry] = []
         var visited = 0
-        let framework = frameworkOnly ? root : root.appendingPathComponent("external/D3DMetal.framework", isDirectory: true)
-        let canonicalFramework = framework.resolvingSymlinksInPath().standardizedFileURL
+        let frameworks = frameworkOnly ? [root] : ["D3DMetal", "CrossArchitecture"].map {
+            root.appendingPathComponent("external/\($0).framework", isDirectory: true)
+        }
         func visit(_ directory: URL, relative: String) throws {
             for item in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
                 try Task.checkCancellation()
+                // Finder writes this inside user-browsed component directories.
+                // It is not part of the package and must not invalidate the hash.
+                if item.lastPathComponent == ".DS_Store" { continue }
                 visited += 1
                 guard visited <= 20_000, relative.split(separator: "/").count < 64 else { throw Failure.invalid(L10n.text("组件目录数量或层级过多")) }
                 let path = relative.isEmpty ? item.lastPathComponent : relative + "/" + item.lastPathComponent
@@ -373,9 +484,11 @@ actor GraphicsComponentStore {
                 case S_IFLNK:
                     let target = try fileManager.destinationOfSymbolicLink(atPath: item.path)
                     let resolved = item.resolvingSymlinksInPath().standardizedFileURL
-                    let frameworkLink = isContained(item.standardizedFileURL, in: framework.standardizedFileURL)
-                        && isContained(resolved, in: canonicalFramework)
-                    let bridgeLink = !frameworkOnly && path.hasPrefix("wine/x86_64-unix/")
+                    let frameworkLink = frameworks.contains { framework in
+                        isContained(item.standardizedFileURL, in: framework.standardizedFileURL)
+                            && isContained(resolved, in: framework.resolvingSymlinksInPath().standardizedFileURL)
+                    }
+                    let bridgeLink = !frameworkOnly && (path.hasPrefix("wine/x86_64-unix/") || path.hasPrefix("wine/aarch64-unix/"))
                         && item.pathExtension == "so"
                         && resolved == root.appendingPathComponent("external/libd3dshared.dylib").resolvingSymlinksInPath()
                     guard (frameworkLink || bridgeLink), !target.hasPrefix("/"), !target.isEmpty,
@@ -443,7 +556,14 @@ actor GraphicsComponentStore {
         }
     }
 
-    private func requirePE64(_ url: URL) throws {
+    private enum BinaryArchitecture: String {
+        case x86_64, arm64
+
+        var peMachine: UInt64 { self == .arm64 ? 0xaa64 : 0x8664 }
+        var machCPU: UInt64 { self == .arm64 ? 0x0100000c : 0x01000007 }
+    }
+
+    private func requirePE64(_ url: URL, architecture: BinaryArchitecture = .x86_64) throws {
         try requireRegularFile(url)
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
@@ -456,14 +576,14 @@ actor GraphicsComponentStore {
         try handle.seek(toOffset: offset)
         let pe = try handle.read(upToCount: 26) ?? Data()
         guard pe.count == 26, Array(pe.prefix(4)) == [0x50, 0x45, 0, 0],
-              readInteger(pe, at: 4, count: 2, little: true) == 0x8664,
+              readInteger(pe, at: 4, count: 2, little: true) == architecture.peMachine,
               readInteger(pe, at: 20, count: 2, little: true) >= 2,
               readInteger(pe, at: 24, count: 2, little: true) == 0x20b else {
-            throw Failure.invalid(L10n.text("%@ 必须为 x86_64 PE32+ DLL", url.lastPathComponent))
+            throw Failure.invalid(L10n.text("%@ 必须为 %@ PE32+ DLL", url.lastPathComponent, architecture.rawValue))
         }
     }
 
-    private func requireMachO64(_ url: URL) throws {
+    private func requireMachO64(_ url: URL, architecture: BinaryArchitecture = .x86_64) throws {
         try requireRegularFile(url)
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
@@ -472,7 +592,7 @@ actor GraphicsComponentStore {
         let header = try handle.read(upToCount: 32) ?? Data()
         func validThin(_ data: Data) -> Bool {
             data.count >= 32 && Array(data.prefix(4)) == [0xcf, 0xfa, 0xed, 0xfe] &&
-            readInteger(data, at: 4, count: 4, little: true) == 0x01000007 &&
+            readInteger(data, at: 4, count: 4, little: true) == architecture.machCPU &&
             readInteger(data, at: 12, count: 4, little: true) == 6
         }
         if validThin(header) { return }
@@ -480,7 +600,7 @@ actor GraphicsComponentStore {
         let magic = Array(header.prefix(4))
         let little = magic == [0xbe, 0xba, 0xfe, 0xca] || magic == [0xbf, 0xba, 0xfe, 0xca]
         let wide = magic == [0xca, 0xfe, 0xba, 0xbf] || magic == [0xbf, 0xba, 0xfe, 0xca]
-        guard little || magic == [0xca, 0xfe, 0xba, 0xbe] || wide else { throw Failure.invalid(L10n.text("%@ 需要 x86_64 Mach-O 动态库", url.lastPathComponent)) }
+        guard little || magic == [0xca, 0xfe, 0xba, 0xbe] || wide else { throw Failure.invalid(L10n.text("%@ 需要 %@ Mach-O 动态库", url.lastPathComponent, architecture.rawValue)) }
         let count = readInteger(header, at: 4, count: 4, little: little)
         guard count > 0, count <= 64 else { throw Failure.invalid(L10n.text("Mach-O 架构表无效")) }
         let stride = wide ? 32 : 20
@@ -489,14 +609,14 @@ actor GraphicsComponentStore {
         guard table.count == Int(count) * stride else { throw Failure.invalid(L10n.text("Mach-O 架构表不完整")) }
         for index in 0..<Int(count) {
             let start = index * stride
-            guard readInteger(table, at: start, count: 4, little: little) == 0x01000007 else { continue }
+            guard readInteger(table, at: start, count: 4, little: little) == architecture.machCPU else { continue }
             let offset = readInteger(table, at: start + 8, count: wide ? 8 : 4, little: little)
             let sliceSize = readInteger(table, at: start + (wide ? 16 : 12), count: wide ? 8 : 4, little: little)
             guard offset >= UInt64(8 + table.count), offset <= size, sliceSize >= 32, sliceSize <= size - offset else { continue }
             try handle.seek(toOffset: offset)
             if validThin(try handle.read(upToCount: 32) ?? Data()) { return }
         }
-        throw Failure.invalid(L10n.text("%@ 未包含有效 x86_64 动态库", url.lastPathComponent))
+        throw Failure.invalid(L10n.text("%@ 未包含有效 %@ 动态库", url.lastPathComponent, architecture.rawValue))
     }
 
     private func readInteger(_ data: Data, at offset: Int, count: Int, little: Bool) -> UInt64 {

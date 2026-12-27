@@ -34,11 +34,14 @@ nonisolated struct GameLogContext: Sendable, Equatable {
 extension GameClientRegion {
     private nonisolated struct IdentityFields {
         let uapc: String?
+        let gameBiz: String?
+        let version: String?
         let channel: String?
         let subChannel: String?
         let publisher: String?
 
         var officialMainland: Bool { channel == "1" && subChannel == "1" && publisher == "mihoyo" }
+        var globalPublisher: Bool { publisher == "hoyoverse" || publisher == "hoyoverse_pc" }
         var bilibili: Bool { channel == "14" && subChannel == "0" && publisher == "bilibili" }
 
         init?(_ data: Data) {
@@ -46,7 +49,7 @@ extension GameClientRegion {
             if text.hasPrefix("\u{feff}") { text.removeFirst() }
             var inGeneral = false
             var values: [String: String] = [:]
-            let keys: Set<String> = ["uapc", "channel", "sub_channel", "cps"]
+            let keys: Set<String> = ["uapc", "game_biz", "game_version", "channel", "sub_channel", "cps"]
             for rawLine in text.split(whereSeparator: \.isNewline) {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
                 if line.isEmpty || line.hasPrefix(";") || line.hasPrefix("#") { continue }
@@ -63,17 +66,29 @@ extension GameClientRegion {
                 values[key] = key == "uapc" ? value : value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
             }
             uapc = values["uapc"].flatMap { $0.isEmpty ? nil : $0 }
+            gameBiz = values["game_biz"].flatMap { $0.isEmpty ? nil : $0.lowercased() }
+            version = values["game_version"].flatMap {
+                (try? SophonMetadataClient.compareVersions($0, $0)) == .orderedSame ? $0 : nil
+            }
             channel = values["channel"].flatMap { $0.isEmpty ? nil : $0 }
             subChannel = values["sub_channel"].flatMap { $0.isEmpty ? nil : $0 }
             publisher = values["cps"].flatMap { $0.isEmpty ? nil : $0.lowercased() }
         }
 
         func explicitRegion(for gameType: GameType) -> GameClientRegion? {
-            guard let uapc else { return nil }
+            let definition = gameType.definition
+            let declared: GameClientRegion?
+            if let gameBiz {
+                if gameBiz == definition.mainlandBiz { declared = .cn }
+                else if gameBiz == definition.globalBiz { declared = .global }
+                else { return .unknown }
+            } else {
+                declared = nil
+            }
+            guard let uapc else { return declared }
             guard let object = try? JSONSerialization.jsonObject(with: Data(uapc.utf8)) as? [String: Any] else {
                 return .unknown
             }
-            let definition = gameType.definition
             let mainland = object[definition.mainlandBiz] != nil
             let global = definition.globalBiz.map { object[$0] != nil } ?? false
             guard mainland != global else { return .unknown }
@@ -81,7 +96,8 @@ extension GameClientRegion {
                 [$0.definition.mainlandBiz, $0.definition.globalBiz].compactMap { $0 }
             }
             guard otherGameKeys.allSatisfy({ object[$0] == nil }) else { return .unknown }
-            return mainland ? .cn : .global
+            let embedded: GameClientRegion = mainland ? .cn : .global
+            return declared == nil || declared == embedded ? embedded : .unknown
         }
     }
 
@@ -89,60 +105,84 @@ extension GameClientRegion {
         case missing, invalid, data(Data)
     }
 
-    private nonisolated struct MainlandInstall: Decodable {
+    private nonisolated struct InstallMarker: Decodable {
         let game: GameType
-        let region: String
+        let region: GameClientRegion
     }
 
-    /// Best-effort local evidence for log labeling. A caller must already hold
-    /// scope for the registered game directory.
+    /// A caller must already hold authorization for the installation directory.
     nonisolated static func resolve(_ gameType: GameType, at root: URL) -> Self {
+        inspect(gameType, at: root).region
+    }
+
+    nonisolated struct InstallationEvidence {
+        let region: GameClientRegion
+        let allowsMainlandConfirmation: Bool
+        let installedVersion: String?
+
+        init(_ region: GameClientRegion, allowsMainlandConfirmation: Bool = false, installedVersion: String? = nil) {
+            self.region = region
+            self.allowsMainlandConfirmation = allowsMainlandConfirmation
+            self.installedVersion = installedVersion
+        }
+    }
+
+    nonisolated static func inspect(_ gameType: GameType, at root: URL) -> InstallationEvidence {
+        let unknown = InstallationEvidence(.unknown)
         let directory = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        guard directory >= 0 else { return .unknown }
+        guard directory >= 0 else { return unknown }
         defer { close(directory) }
 
         let fields: IdentityFields?
         switch read(gameType.versionFileRelativePath, in: directory, limit: 1_048_576) {
         case .missing: fields = nil
         case .data(let data):
-            guard let identity = IdentityFields(data) else { return .unknown }
+            guard let identity = IdentityFields(data) else { return unknown }
             fields = identity
-        case .invalid: return .unknown
+        case .invalid: return unknown
         }
 
         // Only Genshin has different executable names for these regions.
         let mainlandExecutable = gameType == .genshinImpact && containsExecutable(gameType.definition.mainlandExecutableName, in: directory)
         let globalExecutable = gameType == .genshinImpact && containsExecutable("GenshinImpact.exe", in: directory)
-        guard !(mainlandExecutable && globalExecutable) else { return .unknown }
-        let marker: Bool
+        guard !(mainlandExecutable && globalExecutable) else { return unknown }
+        let marker: GameClientRegion?
         switch read(".miplay-sophon-install.json", in: directory, limit: 4_096) {
-        case .missing: marker = false
+        case .missing: marker = nil
         case .data(let data):
-            guard let installation = try? JSONDecoder().decode(MainlandInstall.self, from: data),
-                  installation.game == gameType, installation.region == "cn" else { return .unknown }
-            marker = true
-        case .invalid: return .unknown
+            guard let installation = try? JSONDecoder().decode(InstallMarker.self, from: data),
+                  installation.game == gameType, installation.region != .unknown else { return unknown }
+            marker = installation.region
+        case .invalid: return unknown
         }
 
         let explicit = fields?.explicitRegion(for: gameType)
-        guard explicit != .unknown else { return .unknown }
+        guard explicit != .unknown else { return unknown }
         if fields?.bilibili == true {
-            return explicit == .global || globalExecutable || marker ? .unknown : .channel
+            guard explicit != .global, !globalExecutable, marker == nil || marker == .channel,
+                  gameType.bilibiliLauncherID != nil else { return unknown }
+            return InstallationEvidence(.channel, installedVersion: fields?.version)
         }
-        if let publisher = fields?.publisher, publisher != "mihoyo", publisher != "hoyoverse" { return .unknown }
+        guard marker != .channel, explicit == nil || marker == nil || explicit == marker else { return unknown }
+        if let publisher = fields?.publisher, fields?.globalPublisher != true, !["mihoyo", "gw_pc"].contains(publisher) {
+            return unknown
+        }
 
-        if explicit == .global || globalExecutable {
-            guard !mainlandExecutable, !marker, explicit != .cn, fields?.channel != "14" else { return .unknown }
-            return .global
+        if explicit == .global || globalExecutable || marker == .global || fields?.globalPublisher == true {
+            guard !mainlandExecutable, marker != .cn, explicit != .cn,
+                  fields?.channel.map({ $0 == "1" }) ?? true else { return unknown }
+            return InstallationEvidence(.global, installedVersion: fields?.version)
         }
-        if explicit == .cn {
+        if explicit == .cn || marker == .cn || (mainlandExecutable && fields?.officialMainland == true) {
             guard fields?.channel.map({ $0 == "1" }) ?? true,
                   fields?.subChannel.map({ $0 == "1" }) ?? true,
-                  fields?.publisher.map({ $0 == "mihoyo" }) ?? true else { return .unknown }
-            return .cn
+                  fields?.publisher.map({ ["mihoyo", "gw_pc"].contains($0) }) ?? true else { return unknown }
+            return InstallationEvidence(.cn, installedVersion: fields?.version)
         }
-        if fields?.officialMainland == true, mainlandExecutable || marker { return .cn }
-        return .unknown
+        if fields?.officialMainland == true {
+            return InstallationEvidence(.unknown, allowsMainlandConfirmation: true, installedVersion: fields?.version)
+        }
+        return unknown
     }
 
     private nonisolated static func read(_ name: String, in directory: Int32, limit: Int) -> LocalFile {

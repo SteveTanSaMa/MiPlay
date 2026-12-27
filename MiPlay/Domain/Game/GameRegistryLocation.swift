@@ -30,15 +30,28 @@ extension GameRegistry {
 
     /// Commits a user-selected URL only after bookmark creation and scoped validation.
     @discardableResult
-    public func locateGame(type gameType: GameType, selectedURL: URL, installedVersion: String? = nil) async throws -> Game {
+    public func locateGame(type gameType: GameType, selectedURL: URL, installedVersion: String? = nil,
+                           clientRegion: GameClientRegion? = nil, replacing expectedLocation: GameLocation? = nil) async throws -> Game {
         guard let index = games.firstIndex(where: { $0.type == gameType }) else {
             throw RegistrationError.gameNotFound(gameType.rawValue)
         }
         let initialGame = games[index]
         let gameID = initialGame.id
+        if let clientRegion, initialGame.state != .notInstalled {
+            guard let expectedLocation, expectedLocation == initialGame.location,
+                  initialGame.savedClientLocations[clientRegion] == nil else {
+                throw RegistrationError.gameAlreadyExists(gameType)
+            }
+        } else if let expectedLocation, expectedLocation != initialGame.location {
+            throw RegistrationError.recoveryRequired(L10n.text("选择目录期间游戏状态或授权发生变化，请重试"))
+        }
         guard ![GameBusinessState.running, .launching, .gameUpdating].contains(initialGame.state) else {
             throw RegistrationError.recoveryRequired(L10n.text("请先结束运行中的游戏或完成更新。更新中断后，可在主窗口点击「继续更新」，并按提示选择原游戏目录。"))
         }
+        guard clientLocationChanges.insert(gameID).inserted else {
+            throw RegistrationError.recoveryRequired(L10n.text("选择目录期间游戏状态或授权发生变化，请重试"))
+        }
+        defer { clientLocationChanges.remove(gameID) }
 
         var isDirectory: ObjCBool = false
         let isExisting = FileManager.default.fileExists(atPath: selectedURL.path, isDirectory: &isDirectory)
@@ -47,13 +60,12 @@ extension GameRegistry {
             throw RegistrationError.invalidPath(L10n.text("请直接选择 %@ 的游戏安装目录", String(describing: gameType.displayName)))
         }
 
-        // NSOpenPanel grants a temporary security scope for the selected URL.
-        // Start it before creating the temporary bookmark; otherwise
-        // URL.bookmarkData can fail for a sandboxed nested directory.
-        guard selectedURL.startAccessingSecurityScopedResource() else {
+        // NSOpenPanel grants a temporary security scope in sandboxed builds.
+        // The current unsandboxed game launcher uses ordinary bookmarks.
+        guard let selectedAccess = SecurityScopedURLAccess(url: selectedURL) else {
             throw RegistrationError.permissionRequired(L10n.text("无法取得所选游戏目录的安全访问权限"))
         }
-        defer { selectedURL.stopAccessingSecurityScopedResource() }
+        defer { selectedAccess.stop() }
 
         // NSOpenPanel grants sandbox access to the URL the user actually
         // selected. Resolve nested game directories only while that scope is
@@ -70,7 +82,7 @@ extension GameRegistry {
             throw RegistrationError.permissionRequired(error.localizedDescription)
         }
 
-        let validation: (PathValidationResult, GameLocation, Bool)
+        let validation: (result: PathValidationResult, location: GameLocation, recovering: Bool, region: GameClientRegion, version: String?)
         do {
             validation = try await fileSystemRepository.withSecurityScopedAccess(selectionLocation) { resolvedSelectionURL, _ in
                 let executableDirectory = gameType.resolvedInstallationDirectory(at: resolvedSelectionURL)
@@ -87,15 +99,17 @@ extension GameRegistry {
                 }
                 let installer = SophonInstaller()
                 var recoveringDirectory: URL?
+                var recoveringRegion: GameClientRegion?
                 for candidate in candidates where FileManager.default.fileExists(
                     atPath: candidate.appendingPathComponent(SophonInstaller.transactionDirectoryName).path
                 ) {
                     do {
-                        if try await installer.hasRecoverableTransaction(destination: candidate, game: gameType) {
+                        if let region = try await installer.recoverableTransactionRegion(destination: candidate, game: gameType) {
                             guard recoveringDirectory == nil else {
                                 throw RegistrationError.recoveryRequired(L10n.text("所选目录包含多个下载事务，请直接选择需要恢复的游戏目录"))
                             }
                             recoveringDirectory = candidate
+                            recoveringRegion = region
                         }
                     } catch let error as RegistrationError { throw error }
                     catch {
@@ -110,7 +124,7 @@ extension GameRegistry {
                 guard let directoryURL = recoveringDirectory ?? executableDirectory else {
                     let baseURL = resolvedSelectionURL
                     let first = baseURL.appendingPathComponent(gameType.executableRelativePaths[0]).path
-                    return (.executableNotFound(first), selectionLocation, false)
+                    return (.executableNotFound(first), selectionLocation, false, .unknown, nil)
                 }
 
                 // The selected scope is still active here, so the final
@@ -120,13 +134,17 @@ extension GameRegistry {
                     for: directoryURL,
                     scope: .readWrite
                 )
-                let isRecovering = recoveringDirectory != nil
+                let transactionRegion = recoveringRegion
                 return try await fileSystemRepository.withSecurityScopedAccess(location) { resolvedURL, resolvedLocation in
-                    if isRecovering { return (.valid, resolvedLocation, true) }
+                    let identity = GameClientRegion.inspect(gameType, at: resolvedURL)
+                    if let clientRegion, clientRegion != identity.region {
+                        throw RegistrationError.invalidPath(L10n.text("安装目录中的客户端渠道与所选下载渠道不一致"))
+                    }
+                    if let transactionRegion { return (.valid, resolvedLocation, true, transactionRegion, nil) }
                     let found = gameType.firstExistingExecutable(at: resolvedURL.path) != nil
-                    if found { return (.valid, resolvedLocation, false) }
+                    if found { return (.valid, resolvedLocation, false, identity.region, identity.installedVersion) }
                     let first = resolvedURL.appendingPathComponent(gameType.executableRelativePaths[0]).path
-                    return (.executableNotFound(first), resolvedLocation, false)
+                    return (.executableNotFound(first), resolvedLocation, false, .unknown, nil)
                 }
             }
         } catch let error as RegistrationError {
@@ -135,8 +153,8 @@ extension GameRegistry {
             throw RegistrationError.permissionRequired(error.localizedDescription)
         }
 
-        guard case .valid = validation.0 else {
-            throw RegistrationError.invalidPath(validation.0.description)
+        guard case .valid = validation.result else {
+            throw RegistrationError.invalidPath(validation.result.description)
         }
 
         guard let index = games.firstIndex(where: { $0.type == gameType }),
@@ -148,20 +166,64 @@ extension GameRegistry {
               ![GameBusinessState.running, .launching, .gameUpdating].contains(previous.state) else {
             throw RegistrationError.recoveryRequired(L10n.text("请先结束运行中的游戏或完成更新。更新中断后，可在主窗口点击「继续更新」，并按提示选择原游戏目录。"))
         }
+        let version = installedVersion ?? (validation.region == .channel ? validation.version : nil)
+        let updated = try await registerClient(at: validation.location, region: validation.region, version: version,
+                                               recovering: validation.recovering, index: index)
+        await logWriter.info("游戏路径和授权已保存: \(gameType.displayName)", module: "GameRegistry")
+        return updated
+    }
+
+    @discardableResult
+    public func switchClient(id: String, to region: GameClientRegion) async throws -> Game {
+        guard let game = games.first(where: { $0.id == id }) else { throw RegistrationError.gameNotFound(id) }
+        if game.clientRegion == region, game.location?.bookmarkData != nil { return game }
+        guard let target = game.savedClientLocations[region] else {
+            throw RegistrationError.invalidPath(L10n.text("所选区服尚未登记游戏目录"))
+        }
+        guard [.installed, .updateAvailable, .launchFailed, .notInstalled].contains(game.state),
+              clientLocationChanges.insert(id).inserted else {
+            throw RegistrationError.recoveryRequired(L10n.text("请先结束运行中的游戏或完成更新后再切换区服"))
+        }
+        defer { clientLocationChanges.remove(id) }
+        let recovery = await pendingRecoveryRecords(gameID: id)
+        guard recovery.allSatisfy({ $0.kind == "metadata" }) else {
+            throw RegistrationError.recoveryRequired(L10n.text("请先结束运行中的游戏或完成更新后再切换区服"))
+        }
+
+        let access = try fileSystemRepository.acquireSecurityScopedAccess(target)
+        defer { access.stop() }
+        let identity = GameClientRegion.inspect(game.type, at: access.url)
+        let transaction = try await SophonInstaller().recoverableTransactionRegion(destination: access.url, game: game.type)
+        let observed = transaction ?? identity.region
+        guard observed == region || region == .unknown else {
+            throw RegistrationError.invalidPath(L10n.text("该安装目录的区服已变化，请重新定位"))
+        }
+        guard transaction != nil || game.type.firstExistingExecutable(at: access.url.path) != nil else {
+            throw RegistrationError.invalidPath(L10n.text("请直接选择 %@ 的游戏安装目录", game.type.displayName))
+        }
+        guard let index = games.firstIndex(where: { $0.id == id }),
+              games[index].state == game.state, games[index].location == game.location,
+              games[index].savedClientLocations[region] == target else {
+            throw RegistrationError.recoveryRequired(L10n.text("选择目录期间游戏状态或授权发生变化，请重试"))
+        }
+        return try await registerClient(at: access.resolvedLocation, region: observed,
+                                        version: transaction == nil ? identity.installedVersion : nil,
+                                        recovering: transaction != nil, index: index)
+    }
+
+    private func registerClient(at location: GameLocation, region: GameClientRegion, version: String?,
+                                recovering: Bool, index: Int) async throws -> Game {
+        let previous = games[index]
         var updated = previous
-        updated.location = validation.1
-        updated.state = validation.2 ? .gameUpdating : .installed
-        if let installedVersion { updated.version = installedVersion }
-        updated.clearLaunchFailure()
+        updated.activateClient(at: location, region: region, installedVersion: version, recovering: recovering)
         games[index] = updated
         do {
-            try await persistLibrary(resolvingBookmarkRecoveryFor: gameID)
+            try await persistLibrary(resolvingBookmarkRecoveryFor: previous.id, resolvingMetadataRecovery: true)
         } catch {
-            games[index] = previous
+            if let index = games.firstIndex(where: { $0.id == previous.id }) { games[index] = previous }
             throw error
         }
         emit(updated)
-        await logWriter.info("游戏路径和授权已保存: \(gameType.displayName)", module: "GameRegistry")
         return updated
     }
 
@@ -191,10 +253,10 @@ extension GameRegistry {
               let previousPath = game.location?.lastKnownPath else {
             throw RegistrationError.recoveryRequired(L10n.text("此游戏没有需要重新授权的中断更新"))
         }
-        guard selectedURL.startAccessingSecurityScopedResource() else {
+        guard let selectedAccess = SecurityScopedURLAccess(url: selectedURL) else {
             throw RegistrationError.permissionRequired(L10n.text("无法取得所选游戏目录的安全访问权限"))
         }
-        defer { selectedURL.stopAccessingSecurityScopedResource() }
+        defer { selectedAccess.stop() }
         let selected = selectedURL.standardizedFileURL.resolvingSymlinksInPath()
         let previous = URL(fileURLWithPath: previousPath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
         var isDirectory: ObjCBool = false
@@ -218,11 +280,12 @@ extension GameRegistry {
     /// Persists the bookmark and path returned by a scoped resolution. This is
     /// required after a stale bookmark is refreshed; the original bookmark is
     /// never silently retained as the long-term authorization fact.
-    public func updateResolvedLocation(id: String, location: GameLocation) async throws {
-        try await updateResolvedLocation(id: id, location: location, resolvingBookmarkRecovery: false)
+    public func updateResolvedLocation(id: String, location: GameLocation, replacing expectedLocation: GameLocation? = nil) async throws {
+        try await updateResolvedLocation(id: id, location: location, resolvingBookmarkRecovery: false, replacing: expectedLocation)
     }
 
-    private func updateResolvedLocation(id: String, location: GameLocation, resolvingBookmarkRecovery: Bool) async throws {
+    private func updateResolvedLocation(id: String, location: GameLocation, resolvingBookmarkRecovery: Bool,
+                                        replacing expectedLocation: GameLocation? = nil) async throws {
         guard let index = games.firstIndex(where: { $0.id == id }) else {
             throw RegistrationError.gameNotFound(id)
         }
@@ -230,6 +293,10 @@ extension GameRegistry {
             throw RegistrationError.permissionRequired(L10n.text("解析后的授权凭据无效"))
         }
         let previous = games[index]
+        if let expectedLocation, previous.location != expectedLocation {
+            if let currentLocation = previous.location, !location.requiresPersistenceUpdate(from: currentLocation) { return }
+            throw RegistrationError.recoveryRequired(L10n.text("选择目录期间游戏状态或授权发生变化，请重试"))
+        }
         games[index].location = location
         if previous.installPath != location.lastKnownPath ||
             (previous.lastLaunchRecoveryKind == .directoryAuthorization && location.scope == .readWrite) {
@@ -351,6 +418,9 @@ extension GameRegistry {
         // A changed or refreshed scope must be persisted and checked again;
         // previous evidence is not bound to the newly resolved location.
         guard !access.resolvedLocation.requiresPersistenceUpdate(from: location) else { return false }
+        if game.clientRegion != .unknown, GameClientRegion.resolve(game.type, at: access.url) != game.clientRegion {
+            return false
+        }
         let configURL = access.url.appendingPathComponent(game.type.versionFileRelativePath)
         let fd = Darwin.open(configURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return false }
@@ -359,20 +429,21 @@ extension GameRegistry {
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
               info.st_size > 0, info.st_size <= 1_048_576,
-              let data = try? handle.readToEnd(), let text = String(data: data, encoding: .utf8) else { return false }
+              let data = try? handle.readToEnd(), var text = String(data: data, encoding: .utf8) else { return false }
+        if text.hasPrefix("\u{feff}") { text.removeFirst() }
 
         var section = ""
         var fields: [String: String] = [:]
-        let keys = Set(["game_version", "channel", "sub_channel", "cps", "uapc"])
+        let keys = Set(["game_version", "channel", "sub_channel", "cps", "uapc", "game_biz"])
         for raw in text.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix(";") || line.hasPrefix("#") { continue }
             if line.hasPrefix("[") && line.hasSuffix("]") {
-                section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces).lowercased()
                 continue
             }
-            guard section == "General", let separator = line.firstIndex(of: "=") else { continue }
-            let key = String(line[..<separator]).trimmingCharacters(in: .whitespaces)
+            guard section == "general", let separator = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<separator]).trimmingCharacters(in: .whitespaces).lowercased()
             guard keys.contains(key) else { continue }
             guard fields[key] == nil else { return false }
             let value = String(line[line.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
@@ -383,8 +454,12 @@ extension GameRegistry {
               fields["channel"] == evidence.channel,
               fields["sub_channel"] == evidence.subChannel,
               fields["cps"] == evidence.cps else { return false }
-        let identities = evidence.configFields.filter { $0.section == "General" && $0.key == "uapc" }
-        guard identities.count <= 1, fields["uapc"] == identities.first?.value else { return false }
+        for key in ["uapc", "game_biz"] {
+            let identities = evidence.configFields.filter { $0.section == "General" && $0.key == key }
+            let value = key == "uapc" ? identities.first?.value :
+                identities.first?.value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            guard identities.count <= 1, fields[key] == value else { return false }
+        }
         return true
     }
 
@@ -722,6 +797,7 @@ extension GameRegistry {
         guard let index = games.firstIndex(where: { $0.id == id }) else { throw RegistrationError.gameNotFound(id) }
         let previous = games[index]
         games[index].location = GameLocation.migrationRequired(gameID: id, path: newPath)
+        games[index].clientRegion = .unknown
         games[index].state = .notInstalled
         games[index].clearLaunchFailure()
         do { try await persistLibrary() }

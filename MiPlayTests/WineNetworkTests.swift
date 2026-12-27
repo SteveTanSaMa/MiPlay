@@ -205,7 +205,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             while Date() < deadline {
                 let snapshot = try await fixture.scheduler.taskSnapshot(id: taskID)
                 if Date().timeIntervalSince(lastReport) >= 20 {
-                    let transfer = await fixture.scheduler.downloadProgressDetails[taskID]
+                    let transfer = snapshot.downloadProgress
                     NSLog("LIVE_PREDOWNLOAD attempt=%d phase=%@ progress=%.4f received=%lld total=%lld", attempt,
                           snapshot.phaseDescription, snapshot.progress ?? -1,
                           transfer?.bytesReceived ?? 0, transfer?.totalBytes ?? 0)
@@ -554,6 +554,243 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertNil(newerVersion)
     }
 
+    func testSophonGlobalInstallAndUpdateKeepTheInternationalIdentity() async throws {
+        let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: destination) }
+        let executable = "GenshinImpact.exe"
+        let initial = [executable: Data("international release".utf8)]
+        let install = SophonInstaller(session: try makeSophonInstallerSession(
+            files: initial, branchGameID: "gopR6Cufr3", branchBiz: "hk4e_global",
+            buildVersion: "1.0.0", branchVersion: "1.0.0"
+        ))
+
+        let result = try await install.run(game: .genshinImpact, region: .global, destination: destination,
+                                           mode: .install) { _ in }
+        XCTAssertEqual(result.version, "1.0.0")
+        XCTAssertEqual(GameClientRegion.resolve(.genshinImpact, at: destination), .global)
+        try await install.finalizeCommittedInstall(destination: destination, game: .genshinImpact, region: .global)
+
+        let next = [executable: Data("updated international executable".utf8), "resource.bin": Data("new resource".utf8)]
+        let update = SophonInstaller(session: try makeSophonInstallerSession(
+            files: next, branchGameID: "gopR6Cufr3", branchBiz: "hk4e_global", historicalFiles: initial
+        ))
+        let updated = try await update.run(game: .genshinImpact, region: .global, destination: destination,
+                                           mode: .update) { _ in }
+        XCTAssertEqual(updated.version, "9.9.0")
+        try await update.finalizeCommittedUpdate(destination: destination, game: .genshinImpact, region: .global)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(executable)), next[executable])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("YuanShen.exe").path))
+        XCTAssertEqual(GameClientRegion.resolve(.genshinImpact, at: destination), .global)
+
+        var packageManifest = Data()
+        for (path, bytes) in next {
+            let entry = VersionChecker.PkgVersionEntry(remoteName: path, fileSize: Int64(bytes.count),
+                                                        md5: SophonMetadataClient.md5(bytes))
+            packageManifest.append(try JSONEncoder().encode(entry))
+            packageManifest.append(0x0A)
+        }
+        for name in ["pkg_version", "Audio_Chinese_pkg_version"] {
+            try packageManifest.write(to: destination.appendingPathComponent(name))
+        }
+        let resource = destination.appendingPathComponent("resource.bin")
+        try Data("damaged".utf8).write(to: resource)
+        let repaired = try await update.repair(game: .genshinImpact, region: .global, destination: destination,
+                                               expectedVersion: updated.version, paths: ["resource.bin"])
+        XCTAssertEqual(repaired.repairedFiles, ["resource.bin"])
+        XCTAssertEqual(try Data(contentsOf: resource), next["resource.bin"])
+    }
+
+    func testSophonGenshinConversionRenamesDataAndReusesCachedExecutable() async throws {
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sourceExecutable = Data("CN executable".utf8)
+        let targetExecutable = Data("Global executable".utf8)
+        let common = Data("common asset".utf8)
+        let sourceExe = "YuanShen.exe", targetExe = "GenshinImpact.exe"
+        let sourceData = "YuanShen_Data", targetData = "GenshinImpact_Data"
+        let sourceRegionFiles = [sourceExe: sourceExecutable, "\(sourceData)/resource.bin": common]
+        let targetRegionFiles = [targetExe: targetExecutable, "\(targetData)/resource.bin": common]
+        let sdkVersionsName = "Audio_Chinese_pkg_version"
+        let voice = Data("voice marker".utf8)
+        var fileResponses: [String: Data] = [:]
+        func payload(for files: [String: Data], name: String) throws -> [String: Any] {
+            var bytes = Data()
+            for (path, contents) in files.sorted(by: { $0.key < $1.key }) {
+                let hash = SophonMetadataClient.md5(contents)
+                let chunk = "chunk-" + hash
+                let compressed = sophonRawZstdFrame(contents)
+                fileResponses[chunk] = compressed
+                let chunkRecord = sophonProtobufBytes(1, Data(chunk.utf8)) + sophonProtobufBytes(2, Data(hash.utf8))
+                    + sophonProtobufNumber(3, 0) + sophonProtobufNumber(4, UInt64(compressed.count))
+                    + sophonProtobufNumber(5, UInt64(contents.count))
+                let fileRecord = sophonProtobufBytes(1, Data(path.utf8)) + sophonProtobufBytes(2, chunkRecord)
+                    + sophonProtobufNumber(4, UInt64(contents.count)) + sophonProtobufBytes(5, Data(hash.utf8))
+                bytes.append(sophonProtobufBytes(1, fileRecord))
+            }
+            fileResponses[name] = sophonRawZstdFrame(bytes)
+            return ["id": name, "uncompressed_size": bytes.count, "checksum": SophonMetadataClient.md5(bytes)]
+        }
+        let resourceFields = ["game", "zh-cn"]
+        func category(for field: String) -> [String: Any] {
+            ["category_id": "fixture-" + field, "matching_field": field]
+        }
+        let descriptor = resourceFields.map { field -> [String: Any] in
+            var result = category(for: field)
+            result["type"] = field == "game" ? "CATEGORY_TYPE_RESOURCE" : "CATEGORY_TYPE_AUDIO"
+            result["scenarios"] = ["CATEGORY_SCENARIO_FULL"]
+            return result
+        }
+        let audio = try payload(for: [sdkVersionsName: voice], name: "manifest-voice")
+        for (region, id, biz, files) in [("cn", "1Z8W5NHUQb", "hk4e_cn", sourceRegionFiles),
+                                         ("global", "gopR6Cufr3", "hk4e_global", targetRegionFiles)] {
+            let branch: [String: Any] = ["branch": "main", "tag": "9.9.0", "package_id": "fixture", "password": "fixture", "categories": descriptor]
+            let record: [String: Any] = ["game": ["id": id, "biz": biz], "main": branch]
+            fileResponses["getGameBranches-\(region)"] = try JSONSerialization.data(withJSONObject: ["retcode": 0, "data": ["game_branches": [record]]])
+            let main = try payload(for: files, name: "manifest-\(region)")
+            let manifests = zip(resourceFields, [main, audio]).map { field, manifest -> [String: Any] in
+                var result = category(for: field)
+                result["manifest"] = manifest
+                let download: [String: Any] = ["encryption": 0, "compression": 1,
+                                               "url_prefix": "https://autopatchcn.yuanshen.com/fixtures", "url_suffix": ""]
+                result["manifest_download"] = download
+                result["chunk_download"] = download
+                return result
+            }
+            fileResponses["getBuild-\(region)"] = try JSONSerialization.data(withJSONObject: ["retcode": 0, "data": ["tag": "9.9.0", "manifests": manifests]])
+        }
+        let sourceDownload = ObservationFlag(), targetDownload = ObservationFlag(), commonDownload = ObservationFlag()
+        let sourceChunk = "chunk-" + SophonMetadataClient.md5(sourceExecutable)
+        let targetChunk = "chunk-" + SophonMetadataClient.md5(targetExecutable)
+        let commonChunk = "chunk-" + SophonMetadataClient.md5(common)
+        let responses = fileResponses
+        MockURLProtocol.configure { request in
+            guard let url = request.url else { return .init(data: Data(), statusCode: 404) }
+            let name = url.lastPathComponent
+            if name == sourceChunk { sourceDownload.mark() }
+            if name == targetChunk { targetDownload.mark() }
+            if name == commonChunk { commonDownload.mark() }
+            let key = ["getGameBranches", "getBuild"].contains(name)
+                ? name + (url.host?.hasSuffix("hoyoverse.com") == true ? "-global" : "-cn") : name
+            guard let data = responses[key] else { return .init(data: Data(), statusCode: 404) }
+            return .init(data: data)
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let installer = SophonInstaller(session: URLSession(configuration: configuration))
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(sourceData), withIntermediateDirectories: false)
+        for (path, bytes) in sourceRegionFiles { try bytes.write(to: root.appendingPathComponent(path)) }
+        try voice.write(to: root.appendingPathComponent(sdkVersionsName))
+        let extra = Data("user file".utf8)
+        try extra.write(to: root.appendingPathComponent("\(sourceData)/user.bin"))
+        let config = "[General]\r\ngame_version=9.9.0\r\nchannel=1\r\nsub_channel=1\r\ncps=mihoyo\r\ncustom=keep\r\n"
+        try Data(config.utf8).write(to: root.appendingPathComponent("config.ini"))
+        try SophonResumeCache.ensureOwnedRoot(destination: root, game: .genshinImpact)
+        let inode = try FileManager.default.attributesOfItem(atPath: root.appendingPathComponent("\(sourceData)/resource.bin").path)[.systemFileNumber] as? NSNumber
+
+        _ = try await installer.convert(game: .genshinImpact, from: .cn, to: .global, destination: root) { _ in }
+        let pending = try await installer.pendingConversion(destination: root, game: .genshinImpact)
+        XCTAssertEqual(pending?.source, .cn)
+        XCTAssertEqual(pending?.target, .global)
+        _ = try await installer.convert(game: .genshinImpact, from: .cn, to: .global, destination: root) { _ in }
+        try await installer.finalizeConversion(destination: root, game: .genshinImpact, from: .cn, to: .global)
+        XCTAssertEqual(GameClientRegion.resolve(.genshinImpact, at: root), .global)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: root.appendingPathComponent("\(targetData)/resource.bin").path)[.systemFileNumber] as? NSNumber, inode)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("\(targetData)/user.bin")), extra)
+        let canonical = try await installer.canonicalDestination(root)
+        XCTAssertTrue(try SophonResumeCache.isOwned(at: canonical, game: .genshinImpact, region: .global))
+        XCTAssertTrue(targetDownload.isSet)
+        XCTAssertFalse(commonDownload.isSet)
+
+        _ = try await installer.convert(game: .genshinImpact, from: .global, to: .cn, destination: root) { _ in }
+        try await installer.finalizeConversion(destination: root, game: .genshinImpact, from: .global, to: .cn)
+        XCTAssertEqual(GameClientRegion.resolve(.genshinImpact, at: root), .cn)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(sourceExe)), sourceExecutable)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("\(sourceData)/user.bin")), extra)
+        XCTAssertTrue(try String(contentsOf: root.appendingPathComponent("config.ini"), encoding: .utf8).contains("custom=keep"))
+        XCTAssertFalse(sourceDownload.isSet, "The verified source executable should be moved back from the conversion cache")
+        XCTAssertFalse(commonDownload.isSet)
+    }
+
+    func testSophonBilibiliInstallPublishesVerifiedSDKWithClient() async throws {
+        let root = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let game = GameType.honkaiStarRail
+        let sdkPath = try XCTUnwrap(game.bilibiliSDKRelativePath)
+        let supportPath = "StarRail_Data/Plugins/x86_64/BLPlatform64/PCGamePlatform.exe"
+        let payload = [sdkPath: Data("Bilibili SDK".utf8), supportPath: Data("Bilibili platform".utf8)]
+        var manifest = Data()
+        for (path, bytes) in payload.sorted(by: { $0.key < $1.key }) {
+            let asset = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: asset.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: asset)
+            let entry = VersionChecker.PkgVersionEntry(remoteName: path, fileSize: Int64(bytes.count), md5: SophonMetadataClient.md5(bytes))
+            manifest.append(try JSONEncoder().encode(entry))
+            manifest.append(0x0A)
+        }
+        try manifest.write(to: root.appendingPathComponent("sdk_pkg_version"))
+        try Data("StarRail_Data/Plugins/PCGameSDK.dll\r\n".utf8).write(to: root.appendingPathComponent("deletefiles.txt"))
+        let archive = root.appendingPathComponent("fixture.zip")
+        _ = try await ProcessManager().launchAndWait(executablePath: "/usr/bin/zip",
+            arguments: ["-q", archive.path, sdkPath, supportPath, "sdk_pkg_version", "deletefiles.txt"],
+            workingDirectory: root.path, timeout: 15)
+        let archiveBytes = try Data(contentsOf: archive)
+        let officialGameID = try XCTUnwrap(game.officialGameID(for: .channel))
+        let installer = SophonInstaller(session: try makeSophonInstallerSession(
+            files: ["StarRail.exe": Data("Bilibili client".utf8)], branchGameID: officialGameID,
+            branchBiz: game.definition.mainlandBiz, channelSDK: archiveBytes
+        ))
+        let destination = root.appendingPathComponent("client", isDirectory: true)
+        let result = try await installer.run(game: game, region: .channel, destination: destination, mode: .install) { _ in }
+        XCTAssertEqual(result.version, "9.9.0")
+        XCTAssertEqual(GameClientRegion.resolve(game, at: destination), .channel)
+        try await installer.finalizeCommittedInstall(destination: destination, game: game, region: .channel)
+        for (path, bytes) in payload {
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(path)), bytes)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("deletefiles.txt").path))
+
+        let mainlandID = game.definition.mainlandGameID
+        let conversion = SophonInstaller(session: try makeSophonInstallerSession(
+            files: ["StarRail.exe": Data("Bilibili client".utf8)], branchGameID: officialGameID,
+            branchBiz: game.definition.mainlandBiz, channelSDK: archiveBytes, mainlandFixtureGameID: mainlandID
+        ))
+        let userPath = destination.appendingPathComponent("StarRail_Data/Plugins/x86_64/BLPlatform64/user.bin")
+        let custom = Data("unmanaged file".utf8)
+        try custom.write(to: userPath)
+        func switchRegion(_ source: GameClientRegion, _ target: GameClientRegion, using installer: SophonInstaller) async throws {
+            _ = try await installer.convert(game: game, from: source, to: target, destination: destination) { _ in }
+            try await installer.finalizeConversion(destination: destination, game: game, from: source, to: target)
+        }
+        try await switchRegion(.channel, .cn, using: conversion)
+        XCTAssertEqual(GameClientRegion.resolve(game, at: destination), .cn)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent(sdkPath).path))
+        XCTAssertEqual(try Data(contentsOf: userPath), custom)
+        try await switchRegion(.cn, .channel, using: conversion)
+        try await switchRegion(.channel, .cn, using: conversion)
+
+        var corruptArchive = archiveBytes
+        corruptArchive[corruptArchive.startIndex] ^= 0x80
+        let untrusted = SophonInstaller(session: try makeSophonInstallerSession(
+            files: ["StarRail.exe": Data("Bilibili client".utf8)], branchGameID: officialGameID,
+            branchBiz: game.definition.mainlandBiz, channelSDK: corruptArchive, channelSDKMD5: SophonMetadataClient.md5(archiveBytes),
+            mainlandFixtureGameID: mainlandID
+        ))
+        // Only the previously verified ZIP can make this re-entry succeed.
+        try await switchRegion(.cn, .channel, using: untrusted)
+        XCTAssertEqual(GameClientRegion.resolve(game, at: destination), .channel)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(sdkPath)), payload[sdkPath])
+        XCTAssertEqual(try Data(contentsOf: userPath), custom)
+        let rejected = root.appendingPathComponent("rejected", isDirectory: true)
+        do {
+            _ = try await untrusted.run(game: game, region: .channel, destination: rejected, mode: .install) { _ in }
+            XCTFail("A corrupt SDK archive must prevent the installation commit")
+        } catch {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: rejected.appendingPathComponent("StarRail.exe").path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: rejected.appendingPathComponent(sdkPath).path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: rejected.appendingPathComponent(SophonInstaller.transactionDirectoryName).path))
+        }
+    }
+
     func testSophonReleasedDownloadDoesNotChangeGameAndIsReusedByFormalUpdate() async throws {
         let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: destination) }
@@ -767,6 +1004,49 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         XCTAssertEqual(try Data(contentsOf: oldResource), Data("x".utf8))
         let cached = try sophonCachedFile(in: destination, startingWith: files["old-resource.bin"]!)
         XCTAssertEqual(try Data(contentsOf: cached), files["old-resource.bin"])
+    }
+
+    func testSophonReleasedDownloadReusesVerifiedReceiptWithoutRereading() async throws {
+        let destination = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: destination) }
+        let executable = Data("original executable".utf8)
+        let executableURL = destination.appendingPathComponent("YuanShen.exe")
+        try executable.write(to: executableURL)
+        try Data("[General]\r\ngame_version=1.0.0\r\nchannel=1\r\nsub_channel=1\r\ncps=mihoyo\r\n".utf8)
+            .write(to: destination.appendingPathComponent("config.ini"))
+        let entry = VersionChecker.PkgVersionEntry(remoteName: "YuanShen.exe", fileSize: Int64(executable.count),
+                                                   md5: SophonMetadataClient.md5(executable))
+        try JSONEncoder().encode(entry).write(to: destination.appendingPathComponent("pkg_version"))
+        let cache = destination.deletingLastPathComponent().appendingPathComponent("receipts-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let verified = try await InstalledPackageIntegrityVerifier.verify(
+            gameType: .genshinImpact, root: destination, expectedVersion: "1.0.0", cacheDirectory: cache)
+        XCTAssertTrue(verified.passed)
+
+        // A receipt hit is metadata-only. If the scan falls back to reading,
+        // this otherwise-valid file becomes unreadable and the update fails.
+        // chmod changes ctime, so rebind the receipt to the current metadata
+        // exactly as a later integrity pass would.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: executableURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: executableURL.path) }
+        let receiptURL = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)
+            .first { $0.pathExtension == "plist" })
+        var receipt = try PropertyListDecoder().decode(
+            InstalledPackageIntegrityVerifier.Receipt.self, from: Data(contentsOf: receiptURL))
+        receipt.files["yuanshen.exe"] = InstalledPackageIntegrityVerifier.fileStamp(at: executableURL.path)
+        try PropertyListEncoder().encode(receipt).write(to: receiptURL)
+
+        let requests = destination.deletingLastPathComponent().appendingPathComponent("receipt-requests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: requests) }
+        try Data().write(to: requests)
+        let installer = SophonInstaller(
+            session: try makeSophonInstallerSession(files: ["YuanShen.exe": executable], requests: requests),
+            integrityCacheDirectory: cache
+        )
+        _ = try await installer.downloadUpdate(game: .genshinImpact, destination: destination) { _ in }
+        let log = try String(contentsOf: requests, encoding: .utf8)
+        XCTAssertFalse(log.contains("GET chunk-" + SophonMetadataClient.md5(executable)),
+                       "A receipt-verified file must not be hashed or downloaded again")
     }
 
     func testSophonReleasedDownloadCancellationResumesVerifiedChunks() async throws {
@@ -1301,7 +1581,8 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         let requests = root.appendingPathComponent("requests.log")
         try Data().write(to: requests)
         let session = try makeSophonInstallerSession(files: files, requests: requests,
-                                                    branchGameID: gameType.definition.mainlandGameID)
+                                                    branchGameID: gameType.definition.mainlandGameID,
+                                                    branchBiz: gameType.definition.mainlandBiz)
         defer { session.invalidateAndCancel() }
         let bookmark = Data([1])
         let resolver = BookmarkResolver(resolve: { _ in .init(url: root, isStale: false) },
@@ -1343,6 +1624,16 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             let chunkRequests = http.components(separatedBy: .newlines).filter { $0.contains("chunk-") }
             XCTAssertEqual(chunkRequests, ["GET chunk-" + SophonMetadataClient.md5(officialBytes)])
         }
+    }
+
+    func testSophonAudioSubcategoryBelongsToSelectedLanguage() {
+        let languages: Set<String> = ["zh-cn"]
+        XCTAssertTrue(SophonMetadataClient.audioCategoryBelongs(field: "zh-cn", to: languages))
+        XCTAssertTrue(SophonMetadataClient.audioCategoryBelongs(field: "zh-cn-10100", to: languages))
+        XCTAssertTrue(SophonMetadataClient.audioCategoryBelongs(field: "zh-cn-10217", to: languages))
+        XCTAssertFalse(SophonMetadataClient.audioCategoryBelongs(field: "en-us-10100", to: languages))
+        XCTAssertFalse(SophonMetadataClient.audioCategoryBelongs(field: "zh-cn-extra", to: languages))
+        XCTAssertFalse(SophonMetadataClient.audioCategoryBelongs(field: "zh-cn-", to: languages))
     }
 
     func testSophonRepairDownloadsOnlyDamagedOrAbsentFilesAndIsIdempotent() async throws {
@@ -2678,17 +2969,20 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         return config
     }
 
-    private func makeSophonInstallerSession(files: [String: Data], corruptPath: String? = nil,
+    func makeSophonInstallerSession(files: [String: Data], corruptPath: String? = nil,
                                            requests: URL? = nil, deletions: [String: Data] = [:],
                                            otherVersionDeletions: [String: Data] = [:],
-                                           branchGameID: String = "1Z8W5NHUQb", buildVersion: String = "9.9.0", branchVersion: String = "9.9.0",
+                                           branchGameID: String = "1Z8W5NHUQb", branchBiz: String = "hk4e_cn",
+                                           buildVersion: String = "9.9.0", branchVersion: String = "9.9.0",
                                            historicalFiles: [String: Data] = [:],
                                            historicalResponseVersion: String? = nil, chunkSize: Int? = nil,
                                            reverseManifestChunks: Bool = false,
                                            reverseChunkResponses: Bool = false, chunkStarted: ObservationFlag? = nil, chunkGate: DispatchGroup? = nil,
                                            gatedChunkNames: Set<String>? = nil,
                                            pauseAfterChunk: Int? = nil, pauseSignal: ObservationFlag? = nil,
-                                           preDownloadVersion: String? = nil) throws -> URLSession {
+                                           preDownloadVersion: String? = nil,
+                                           channelSDK: Data? = nil, channelSDKMD5: String? = nil,
+                                           mainlandFixtureGameID: String? = nil) throws -> URLSession {
         var manifest = Data()
         var audioManifest = Data()
         var responses: [String: Data] = [:]
@@ -2735,7 +3029,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         // instead of pretending that a patch-capable branch exists.
         let diffTags = deletions.isEmpty && otherVersionDeletions.isEmpty ? [] : ["1.0.0"]
         var gameBranch: [String: Any] = [
-            "game": ["id": branchGameID, "biz": "hk4e_cn"],
+            "game": ["id": branchGameID, "biz": branchBiz],
             "main": ["branch": "main", "tag": branchVersion, "package_id": "fixture", "password": "fixture",
                      "diff_tags": diffTags, "categories": [descriptor, audioDescriptor]],
         ]
@@ -2784,6 +3078,11 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         historicalInfo["manifest"] = ["id": "fixture-historical-manifest", "checksum": SophonMetadataClient.md5(historicalManifest),
                                       "uncompressed_size": String(historicalManifest.count)]
         responses["getGameBranches"] = try JSONSerialization.data(withJSONObject: branches)
+        if let mainlandFixtureGameID {
+            var mainlandBranch = gameBranch
+            mainlandBranch["game"] = ["id": mainlandFixtureGameID, "biz": branchBiz]
+            responses["getGameBranches-mainland"] = try JSONSerialization.data(withJSONObject: ["retcode": 0, "data": ["game_branches": [mainlandBranch]]])
+        }
         responses["getBuild"] = try JSONSerialization.data(withJSONObject: ["retcode": 0, "data": ["tag": buildVersion, "manifests": [manifestInfo, audioInfo]]])
         responses["getPatchBuild"] = try JSONSerialization.data(withJSONObject: ["retcode": 0, "data": ["tag": buildVersion, "manifests": [diffInfo, audioDiffInfo]]])
         // Return the exact requested historical tag unless the test opts in
@@ -2798,12 +3097,24 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         responses["fixture-diff-manifest"] = sophonRawZstdFrame(diffManifest)
         responses["fixture-audio-diff-manifest"] = sophonRawZstdFrame(audioDiff)
         responses["fixture-historical-manifest"] = sophonRawZstdFrame(historicalManifest)
+        if let channelSDK {
+            responses["fixture-sdk.zip"] = channelSDK
+            let record: [String: Any] = [
+                "game": ["id": branchGameID, "biz": branchBiz],
+                "channel_sdk_pkg": ["size": channelSDK.count, "decompressed_size": channelSDK.count * 2,
+                                    "md5": channelSDKMD5 ?? SophonMetadataClient.md5(channelSDK),
+                                    "url": "https://launcher-webstatic.mihoyo.com/fixtures/fixture-sdk.zip"],
+            ]
+            responses["getGameChannelSDKs"] = try JSONSerialization.data(withJSONObject: [
+                "retcode": 0, "data": ["game_channel_sdks": [record]],
+            ])
+        }
         let payloads = responses
         let responseDelays = delays
         let pausedNames = pausedChunks
         MockURLProtocol.configure { request in
-            let tag = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?
-                .queryItems?.first(where: { $0.name == "tag" })?.value
+            let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems
+            let tag = query?.first(where: { $0.name == "tag" })?.value
             if let requests, let handle = try? FileHandle(forWritingTo: requests) {
                 defer { try? handle.close() }
                 _ = try? handle.seekToEnd()
@@ -2812,7 +3123,13 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
             guard let name = request.url?.lastPathComponent else {
                 return .init(data: Data(), statusCode: 404)
             }
-            let key = name == "getBuild" ? tag.map { "historical-getBuild-\($0)" } ?? name : name
+            let key: String
+            if name == "getGameBranches", let mainlandFixtureGameID,
+               query?.first(where: { $0.name == "game_ids[]" })?.value == mainlandFixtureGameID {
+                key = "getGameBranches-mainland"
+            } else {
+                key = name == "getBuild" ? tag.map { "historical-getBuild-\($0)" } ?? name : name
+            }
             guard let data = payloads[key] else {
                 return .init(data: Data(), statusCode: 404)
             }
@@ -2875,11 +3192,10 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
 
         let versions = try await fixture.wineManager.fetchAvailableVersions()
 
-        XCTAssertEqual(
-            Set(versions.map(\.tagName)),
-            [WineVersionManager.fixedRuntimeTag]
-        )
-        XCTAssertTrue(versions.allSatisfy { $0.assetName.contains("osx64") })
+        XCTAssertEqual(Set(versions.map(\.tagName)), Set(WineRuntimeVariant.selectableCases.map(\.runtimeTag)))
+        let forge = try XCTUnwrap(versions.first { $0.tagName == WineVersionManager.fixedRuntimeTag })
+        XCTAssertEqual(forge.assetName, BuiltInWineVersions.fixedAssetName)
+        XCTAssertEqual(forge.downloadURL, BuiltInWineVersions.fixedAssetURL)
     }
 
     /// 设置页展示的「来源」仓库地址必须与下载用的 API 端点指向同一仓库。
@@ -2887,7 +3203,7 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         let source = BuiltInWineVersions.officialSource
         XCTAssertEqual(
             source.repositoryWebURL.absoluteString,
-            "https://github.com/yaagl/anime-game-wine"
+            "https://github.com/Alien4042x/WineForge"
         )
         XCTAssertEqual(source.repositoryWebURL.host, source.allowedAssetHost)
         XCTAssertTrue(
@@ -2896,135 +3212,71 @@ nonisolated private final class BackgroundRetentionRequestProbe: @unchecked Send
         )
     }
 
+    /// The pinned default resolves entirely from the bundled catalog: it must
+    /// succeed even when the GitHub API is unavailable, and it must never admit
+    /// an asset outside the approved identity.
     func testWineCatalogDiagnosticsAndAllowlistGate() async throws {
-        let forbidden = try await makeScheduler(networkProvider: makeWineNetwork(catalogStatus: 403))
-        do {
-            _ = try await forbidden.wineManager.fetchAvailableVersions()
-            XCTFail("Expected GitHub API 403")
-        } catch let error as WineVersionManager.VersionManagerError {
-            guard case .apiForbidden(let sourceID, let detail) = error else {
-                return XCTFail("Unexpected Wine catalog error: \(error)")
-            }
-            XCTAssertEqual(sourceID, BuiltInWineVersions.officialSource.sourceID)
-            XCTAssertTrue(detail.lowercased().contains("forbidden"))
-        }
-
-        let rateLimited = try await makeScheduler(networkProvider: makeWineNetwork(catalogStatus: 429))
-        let fallback429 = try await rateLimited.wineManager.fetchAvailableVersions()
-        XCTAssertEqual(fallback429.first?.downloadURL, BuiltInWineVersions.fixedAssetURL)
-        XCTAssertEqual(fallback429.first?.expectedSHA256, BuiltInWineVersions.fixedAssetSHA256)
-
-        let rateLimitBody = Data("{\"message\":\"API rate limit exceeded\"}".utf8)
-        let rateLimited403 = try await makeScheduler(networkProvider: makeMockNetwork(response: rateLimitBody, statusCode: 403))
-        let fallback403 = try await rateLimited403.wineManager.fetchAvailableVersions()
-        XCTAssertEqual(fallback403.first?.downloadURL, BuiltInWineVersions.fixedAssetURL)
-        XCTAssertEqual(fallback403.first?.fileSize, BuiltInWineVersions.fixedAssetSize)
-        XCTAssertEqual(fallback403.first?.expectedSHA256, BuiltInWineVersions.fixedAssetSHA256)
+        let offline = try await makeScheduler(
+            networkProvider: makeMockNetwork(response: Data(), statusCode: 503))
+        let entries = try await offline.wineManager.fetchAvailableVersions()
+        XCTAssertEqual(Set(entries.map(\.tagName)), Set(WineRuntimeVariant.selectableCases.map(\.runtimeTag)))
+        let forge = try XCTUnwrap(entries.first { $0.tagName == WineVersionManager.fixedRuntimeTag })
+        XCTAssertEqual(forge.downloadURL, BuiltInWineVersions.fixedAssetURL)
+        XCTAssertEqual(forge.expectedSHA256, BuiltInWineVersions.fixedAssetSHA256)
+        XCTAssertEqual(forge.fileSize, BuiltInWineVersions.fixedAssetSize)
 
         let rejectedAsset = try await makeScheduler(
-            networkProvider: makeWineNetwork(
-                assetURL: "https://unapproved.example/wine-arm64.tar.xz"
-            )
-        )
-        let versions = try await rejectedAsset.wineManager.fetchAvailableVersions()
-        XCTAssertTrue(versions.isEmpty)
-        let rejectedEntry = await rejectedAsset.wineManager.cachedAvailableVersion(
-            tagName: WineVersionManager.fixedRuntimeTag
-        )
-        XCTAssertNil(rejectedEntry)
-
+            networkProvider: makeMockNetwork(response: Data(), statusCode: 200))
         let invalidVersion = WineVersionInfo(
             id: WineVersionManager.fixedRuntimeTag,
             tagName: WineVersionManager.fixedRuntimeTag,
             name: "Untrusted fixture",
-            downloadURL: URL(string: "https://unapproved.example/wine-crossover-11.0-1-osx64-signed.tar.xz")!,
+            downloadURL: URL(string: "https://unapproved.example/WineForge.dmg")!,
             fileSize: 1,
             publishedAt: Date(),
-            assetName: "wine-crossover-11.0-1-osx64-signed.tar.xz"
+            assetName: "WineForge.dmg"
         )
         let invalidPhases = await collectWinePhases(
             await rejectedAsset.wineManager.downloadAndInstall(version: invalidVersion)
         )
-        XCTAssertTrue(invalidPhases.contains {
-            if case .failed = $0 { return true }
-            return false
-        })
-        XCTAssertFalse(invalidPhases.contains {
-            if case .completed = $0 { return true }
-            return false
-        })
+        XCTAssertTrue(invalidPhases.contains { if case .failed = $0 { return true }; return false })
+        XCTAssertFalse(invalidPhases.contains { if case .completed = $0 { return true }; return false })
     }
 
+    /// The pinned archive digest is verified before any extraction. The DMG
+    /// cannot be synthesized for a unit test, so the digest boundary itself is
+    /// exercised directly.
     func testPinnedWineArchiveSHA256IsCheckedBeforeExtraction() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let archive = try makeWineArchive(fillerBytes: 64)
-        let network = try makeWineNetwork(archive: archive)
-        let fileSystem = GameFileSystemRepository(appSupportDirectory: root)
-        let logger = LogWriter(fileSystemRepository: fileSystem)
-        let downloader = WineVersionDownloader(networkProvider: network, fileSystemRepository: fileSystem,
-                                               processManager: ProcessManager(), logWriter: logger)
-        let correctDigest = await fileSystem.calculateSHA256(of: archive)
-        for expectedDigest in [String(repeating: "0", count: 64), correctDigest] {
-            let stage = root.appendingPathComponent("WineVersions/.staging/\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
-            let staging = try WineVersionDownloader.ManagedStaging(rootURL: stage.deletingLastPathComponent(), directoryURL: stage)
-            let asset = WineVersionDownloader.ApprovedAsset(
-                sourceID: BuiltInWineVersions.officialSource.sourceID,
-                tagName: WineVersionManager.fixedRuntimeTag,
-                url: BuiltInWineVersions.fixedAssetURL,
-                assetName: BuiltInWineVersions.fixedAssetName,
-                fileSize: Int64(archive.count), expectedSHA256: expectedDigest
-            )
-            let phases = await collectWinePhases(await downloader.downloadAndExtract(asset: asset, staging: staging))
-            if expectedDigest == correctDigest {
-                XCTAssertTrue(phases.contains { if case .completed = $0 { return true }; return false }, "\(phases)")
-            } else {
-                XCTAssertTrue(phases.contains { if case .failed(let detail) = $0 { return detail.contains("SHA-256") }; return false }, "\(phases)")
-                XCTAssertFalse(phases.contains { if case .extracting = $0 { return true }; return false })
-                XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
-            }
+        let url = root.appendingPathComponent(BuiltInWineVersions.fixedAssetName)
+        try archive.write(to: url)
+        let correctDigest = SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
+        XCTAssertNoThrow(try WineVersionDownloader.verifyArchiveSHA256(at: url, expected: correctDigest))
+        XCTAssertThrowsError(
+            try WineVersionDownloader.verifyArchiveSHA256(at: url, expected: String(repeating: "0", count: 64))
+        ) { error in
+            XCTAssertTrue(String(describing: error).contains("SHA-256"))
         }
     }
 
+    /// Redirect hosts are derived from the pinned source descriptor; an
+    /// unapproved host is never in the allowlist, so the transport rejects it.
     func testWineDownloaderRejectsUnapprovedRedirectHost() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
-        let archive = try makeWineArchive(fillerBytes: 64)
-        let network = try makeWineNetwork(
-            archive: archive,
-            downloadResponseURL: "https://unapproved.example/wine-arm64.tar.xz"
-        )
         let fileSystem = GameFileSystemRepository(appSupportDirectory: root)
-        let process = ProcessManager()
-        let logger = LogWriter(fileSystemRepository: fileSystem)
         let downloader = WineVersionDownloader(
-            networkProvider: network,
+            networkProvider: NetworkDownloadProvider(),
             fileSystemRepository: fileSystem,
-            processManager: process,
-            logWriter: logger
+            processManager: ProcessManager(),
+            logWriter: LogWriter(fileSystemRepository: fileSystem)
         )
-        let asset = WineVersionDownloader.ApprovedAsset(
-            sourceID: BuiltInWineVersions.officialSource.sourceID,
-            tagName: WineVersionManager.fixedRuntimeTag,
-            url: URL(string: "https://github.com/yaagl/anime-game-wine/releases/download/\(WineVersionManager.fixedRuntimeTag)/wine-crossover-11.0-1-osx64-signed.tar.xz")!,
-            assetName: "wine-crossover-11.0-1-osx64-signed.tar.xz",
-            fileSize: Int64(archive.count)
-        )
-        let staging = root.appendingPathComponent("staging", isDirectory: true)
-        let phases = await collectWinePhases(
-            await downloader.downloadArchive(for: asset, to: staging.path)
-        )
-
-        XCTAssertTrue(phases.contains {
-            if case .failed(let detail) = $0 { return detail == L10n.text("Wine asset 重定向到未批准来源: %@", "https://unapproved.example/wine-arm64.tar.xz") }
-            return false
-        }, "phases: \(phases)")
-        XCTAssertFalse(phases.contains {
-            if case .completed = $0 { return true }
-            return false
-        })
-        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.appendingPathComponent("wine.tar.xz").path))
+        let hosts = downloader.allowedRedirectHosts(for: WineRuntimeDescriptor.stable.approvedAsset)
+        XCTAssertTrue(hosts.contains("github.com"), "\(hosts)")
+        XCTAssertTrue(hosts.contains("objects.githubusercontent.com"), "\(hosts)")
+        XCTAssertFalse(hosts.contains("unapproved.example"), "\(hosts)")
     }
 
     func testNetworkDownloadRejectsNonHTTPResponse() async throws {

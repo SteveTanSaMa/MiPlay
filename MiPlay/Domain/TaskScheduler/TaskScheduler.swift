@@ -62,9 +62,6 @@ public actor TaskScheduler {
     internal var logExportResults: [ScheduledTaskID: String] = [:]
     internal var sequence: UInt64 = 0
     internal var initialized = false
-    /// Download-only metrics are transient UI facts and are intentionally not
-    /// persisted with the task record.
-    internal var downloadProgressDetails: [ScheduledTaskID: TaskDownloadProgress] = [:]
 
     internal let launchOrchestrator: LaunchOrchestrator
     internal let solutionEngine: SolutionEngine
@@ -73,6 +70,7 @@ public actor TaskScheduler {
     internal let versionChecker: VersionChecker?
     internal let wineVersionManager: WineVersionManager?
     internal let sophonSession: URLSession
+    internal let sophonAvailableBytes: (@Sendable (URL) throws -> UInt64)?
     internal let backgroundMediaService: BackgroundMediaService?
     internal let persistenceStore: PersistenceStore
     internal let logWriter: LogWriter
@@ -87,7 +85,8 @@ public actor TaskScheduler {
         logWriter: LogWriter,
         wineVersionManager: WineVersionManager? = nil,
         backgroundMediaService: BackgroundMediaService? = nil,
-        sophonSession: URLSession = .shared
+        sophonSession: URLSession = .shared,
+        sophonAvailableBytes: (@Sendable (URL) throws -> UInt64)? = nil
     ) {
         self.launchOrchestrator = launchOrchestrator
         self.solutionEngine = solutionEngine
@@ -96,6 +95,7 @@ public actor TaskScheduler {
         self.versionChecker = versionChecker
         self.wineVersionManager = wineVersionManager
         self.sophonSession = sophonSession
+        self.sophonAvailableBytes = sophonAvailableBytes
         self.backgroundMediaService = backgroundMediaService
         self.persistenceStore = persistenceStore ?? PersistenceStore()
         self.logWriter = logWriter
@@ -157,12 +157,14 @@ public actor TaskScheduler {
                 let isGameRecovery = type == .gameUpdate && record.context["recoveryOnly"] == "true"
                 let isPredownload = type == .gamePredownload
                 let interruptedPhase: String
-                if isGameRecovery { interruptedPhase = "更新恢复中断，可继续更新" }
+                if task.isClientConversion { interruptedPhase = "客户端转换中断，可在设置中继续" }
+                else if isGameRecovery { interruptedPhase = "更新恢复中断，可继续更新" }
                 else if isPredownload { interruptedPhase = "预下载中断，可继续下载" }
                 else if type == .gameUpdate { interruptedPhase = "更新中断，可继续更新" }
                 else if type == .gameInstall { interruptedPhase = "安装中断，可继续安装" }
                 else { interruptedPhase = "应用退出时任务被中断" }
-                let resumeDescription = type == .gameUpdate ? L10n.text("继续更新") : (type == .gameInstall ? L10n.text("继续安装") : L10n.text("继续下载"))
+                let resumeDescription = task.isClientConversion ? L10n.text("继续转换")
+                    : (type == .gameUpdate ? L10n.text("继续更新") : (type == .gameInstall ? L10n.text("继续安装") : L10n.text("继续下载")))
                 task.phaseDescription = wasInterrupted ? interruptedPhase : record.phase
                 task.progress = wasInterrupted ? nil : record.progress
                 task.outcome = wasInterrupted ? nil : record.outcome
@@ -185,14 +187,15 @@ public actor TaskScheduler {
                         data.taskHistory[index] = repaired
                     }
                     if type == .wineRuntimeSetup {
+                        let interruptedTag = record.context["runtimeIdentity"] ?? WineVersionManager.fixedRuntimeTag
                         data.recoveryRecords.append(RecoveryRecord(
                             kind: "wineRuntimeSetup",
                             taskID: record.id,
-                            target: WineVersionManager.fixedRuntimeTag,
+                            target: interruptedTag,
                             phase: "interrupted",
-                            detail: L10n.text("应用退出时固定 Wine runtime setup 未完成，未自动重试"),
+                            detail: L10n.text("应用退出时 Wine runtime setup 未完成，未自动重试"),
                             payload: [
-                                "runtimeIdentity": WineVersionManager.fixedRuntimeTag,
+                                "runtimeIdentity": interruptedTag,
                                 "prefixIdentity": WineVersionManager.sharedPrefixIdentity,
                                 "stagingPath": record.context["stagingPath"] ?? ""
                             ]
@@ -234,6 +237,10 @@ public actor TaskScheduler {
     ) async throws -> TaskReceipt {
         var context = context
         await initialize()
+        if type != .gameUpdate,
+           context[ScheduledTask.clientConversionSourceKey] != nil || context[ScheduledTask.clientConversionTargetKey] != nil {
+            throw SchedulerError.invalidRequest(L10n.text("无法识别客户端转换任务"))
+        }
         guard type == .gameRepair || type == .gameLaunch || type == .gameInstall || type == .gameUpdate || type == .gamePredownload || type == .solutionApply || type == .solutionRevert || type == .versionCheck || type == .integrityVerification || type == .wineRuntimeSetup || type == .backgroundMediaLoad || type == .logExport else {
             throw SchedulerError.unsupported(type)
         }
@@ -250,6 +257,7 @@ public actor TaskScheduler {
             }
             context["repairVersion"] = version
             context["repairTarget"] = digest
+            try bindSophonRegion(in: &context, game: game, isInstall: false)
         }
         if type == .gameInstall {
             guard let encoded = context["installBookmark"], Data(base64Encoded: encoded) != nil else {
@@ -269,8 +277,14 @@ public actor TaskScheduler {
             guard let gameId, let game = await gameRegistry.getGame(by: gameId) else {
                 throw SchedulerError.invalidRequest(L10n.text("游戏不存在"))
             }
-            guard Self.allowsContentTask(type, context: context, capabilities: game.type.definition.contentCapabilities) else {
-                throw SchedulerError.invalidRequest(L10n.text("此游戏暂不支持该下载操作"))
+            if let conversion = try requestedClientConversion(context, game: game.type) {
+                try validateClientConversion(conversion, game: game, context: context)
+            } else {
+                try bindSophonRegion(in: &context, game: game, isInstall: type == .gameInstall)
+                let region = context[ScheduledTask.sophonRegionContextKey].flatMap(GameClientRegion.init(rawValue:)) ?? .cn
+                guard Self.allowsContentTask(type, context: context, capabilities: game.type.contentCapabilities(for: region)) else {
+                    throw SchedulerError.invalidRequest(L10n.text("此游戏暂不支持该下载操作"))
+                }
             }
             if type == .gameUpdate, context["recoveryOnly"] != "true", context["updateLocationBookmark"] == nil,
                let bookmark = game.location?.bookmarkData {
@@ -278,6 +292,10 @@ public actor TaskScheduler {
             }
         }
         if type == .gameLaunch, let gameId {
+            if let game = await gameRegistry.getGame(by: gameId),
+               !LaunchCompatibilityEnvironment.profile(for: game.type).canLaunch {
+                throw SchedulerError.invalidRequest(L10n.text("启动支持准备中"))
+            }
             let pendingRecovery = await gameRegistry.pendingRecoveryRecords()
             if let recovery = pendingRecovery.first(where: {
                 $0.gameID == gameId || LaunchOrchestrator.recoveryBlocksLaunch($0, gameID: gameId)
@@ -300,43 +318,28 @@ public actor TaskScheduler {
             }
         }
         if type == .wineRuntimeSetup {
-            guard wineVersionManager != nil else { throw SchedulerError.invalidRequest(L10n.text("Wine 版本管理器未配置")) }
-            if let runtimeIdentity = context["runtimeIdentity"],
-               runtimeIdentity != WineVersionManager.fixedRuntimeTag {
-                throw SchedulerError.invalidRequest(L10n.text("Wine runtime 不是当前固定目标"))
+            guard let wineVersionManager else { throw SchedulerError.invalidRequest(L10n.text("Wine 版本管理器未配置")) }
+            let requestedTag = context["runtimeIdentity"] ?? WineVersionManager.fixedRuntimeTag
+            guard WineRuntimeDescriptor.approved(tag: requestedTag)?.variant.isSelectable == true else {
+                throw SchedulerError.invalidRequest(L10n.text("Wine runtime 不在批准版本列表内"))
             }
             if let existing = tasks.values.first(where: {
                 $0.type == .wineRuntimeSetup &&
                 ($0.state == .pending || $0.state == .running)
             }) {
-                if existing.context["runtimeIdentity"].map({ $0 == WineVersionManager.fixedRuntimeTag }) ?? true {
+                if (existing.context["runtimeIdentity"] ?? WineVersionManager.fixedRuntimeTag) == requestedTag {
                     return makeReceipt(existing)
                 }
                 throw SchedulerError.conflict(
                     taskId: ScheduledTaskID(),
                     conflictingTaskId: existing.id,
-                    reason: L10n.text("wineRuntime/sharedWinePrefix 正在处理固定 setup")
+                    reason: L10n.text("wineRuntime/sharedWinePrefix 正在准备其他版本")
                 )
             }
             do {
-                let data = try await persistenceStore.readAppData()
-                let guards = try await persistenceStore.readRecoveryGuards()
-                let blocked = data.recoveryRecords.contains {
-                    $0.resolvedAt == nil
-                        && ($0.target == WineVersionManager.fixedRuntimeTag
-                            || $0.target == WineVersionManager.sharedPrefixIdentity)
-                } || guards.contains {
-                    $0.resolvedAt == nil
-                        && ($0.target == WineVersionManager.fixedRuntimeTag
-                            || $0.target == WineVersionManager.sharedPrefixIdentity)
-                }
-                if blocked {
-                    throw SchedulerError.recoveryRequired(L10n.text("固定 Wine runtime/shared prefix 存在未完成恢复事实"))
-                }
-            } catch let error as SchedulerError {
-                throw error
+                _ = try await wineVersionManager.validateSetupRecoveryState(retrying: requestedTag)
             } catch {
-                throw SchedulerError.recoveryRequired(L10n.text("无法读取固定 Wine 恢复状态: %@", String(describing: error.localizedDescription)))
+                throw SchedulerError.recoveryRequired(error.localizedDescription)
             }
         }
         if type == .solutionApply || type == .solutionRevert, context["solutionId"] == nil && context["applicationId"] == nil {
@@ -401,7 +404,8 @@ public actor TaskScheduler {
             task.state = .cancelled
             task.endedAt = Date()
             task.outcome = "cancelledBeforeStart"
-            task.phaseDescription = task.type == .gamePredownload ? "预下载已暂停" : "已取消，未产生副作用"
+            if task.isClientConversion { task.phaseDescription = "客户端转换已暂停" }
+            else { task.phaseDescription = task.type == .gamePredownload ? "预下载已暂停" : "已取消，未产生副作用" }
             try await commit(task)
             await recordTaskEvent(
                 task,
@@ -438,6 +442,7 @@ public actor TaskScheduler {
             executionTasks[taskId]?.cancel()
         }
         task.phaseDescription = isGameDownload ? "正在暂停…" : "正在清理"
+        if isGameDownload { task.downloadProgress = nil }
         task.revision += 1
         tasks[taskId] = task
         emit(task, persistence: .memoryOnly)

@@ -1,0 +1,24 @@
+diff --git a/dlls/kernelbase/launchers.c b/dlls/kernelbase/launchers.c
+--- a/dlls/kernelbase/launchers.c
++++ b/dlls/kernelbase/launchers.c
+@@ -192,6 +192,20 @@
+ const WCHAR *get_launcher_process_args( const WCHAR *app_name, const WCHAR *cmd_line )
+ {
+     unsigned int i, j;
++
++    /* ZFProxyWeb passes positional IPC arguments. Check the executable
++     * before policies that also look for other program names in those
++     * arguments, then leave the original command line untouched. */
++    if (app_name)
++    {
++        const WCHAR *name = app_name, *p;
++        for (p = name; *p; ++p) if (*p == '\\' || *p == '/') name = p + 1;
++        if (!lstrcmpiW( name, L"ZFGameBrowser.exe" ))
++        {
++            MESSAGE( "MiPlay: ZFGameBrowser phase=launcher_args result=preserved\n" );
++            return NULL;
++        }
++    }
+ 
+     for (i = 0; i < ARRAY_SIZE(launcher_process_policies); i++)
+     {

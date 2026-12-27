@@ -5,7 +5,8 @@
 
 import SwiftUI
 
-/// Selects the shared Wine version. Each game keeps an independent environment.
+/// Global Wine version management: one list of approved catalog entries with
+/// install state, download and delete actions. Selection applies to all games.
 struct WineSettingsView: View {
     let settingsViewModel: SettingsViewModel
 
@@ -22,19 +23,109 @@ struct WineSettingsView: View {
 
     private var runtimeHelp: String {
         guard variant.isExperimental else {
-            return L10n.text("基础环境会在打开 MiPlay 时自动准备。每款游戏首次启动时创建独立环境，沿用已有游戏设置；之后分别保存")
+            return L10n.text("每款游戏首次启动时创建独立环境")
         }
-        if variant.descriptor.supportsColdStorage {
-            return L10n.text("切换到此版本时可从已有归档自动还原。闲置后可保留归档和游戏环境设置")
-        }
-        return L10n.text("首次启动游戏时自动准备此 Wine 版本")
+        if variant.usesCXPreview { return L10n.text("CrossArch + GPTK · 默认模拟 RTX 5090 · 支持沉浸式窗口和 DualSense 原生触觉") }
+        if variant.usesMetalSharp { return L10n.text("支持沉浸式窗口和 DualSense 原生触觉") }
+        return L10n.text("ARM Wine 暂不支持原生手柄触觉")
     }
 
     var body: some View {
         Form {
+            versionListSection
             runtimeSection
         }
         .formStyle(SettingsFormStyle())
+        .task { await settingsViewModel.refreshWineVersionList() }
+    }
+
+    // MARK: - 版本列表
+
+    @ViewBuilder
+    private var versionListSection: some View {
+        Section {
+            if settingsViewModel.wineVersionRows.isEmpty {
+                Text(L10n.text("暂无可用 Wine 版本"))
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(settingsViewModel.wineVersionRows) { version in
+                    versionRow(version)
+                }
+            }
+        } header: {
+            Text(L10n.text("Wine 版本"))
+        } footer: {
+            Text(L10n.text("所选版本适用于所有游戏，下次启动游戏时生效。卸载后该版本会回到可下载状态。"))
+        }
+    }
+
+    @ViewBuilder
+    private func versionRow(_ version: WineVersionInfo) -> some View {
+        let choice = WineRuntimeDescriptor.approved(tag: version.tagName)?.variant
+        HStack(spacing: 10) {
+            if version.isDownloaded {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .accessibilityLabel(L10n.text("已安装"))
+            } else if choice?.usesCXPreview == true {
+                Text(L10n.text("需本机构建"))
+            } else {
+                Button {
+                    Task { await settingsViewModel.downloadWineVersion(version.tagName) }
+                } label: {
+                    Image(systemName: "icloud.and.arrow.down")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(L10n.text("下载"))
+                .help(L10n.text("下载该 Wine 版本"))
+                .disabled(choice?.isAvailable() != true || settingsViewModel.activeWineDownloadTag != nil)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(version.name)
+                Text(versionSubtitle(version))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if choice?.isAvailable() == false && choice?.usesARM64Graphics == true {
+                Text(L10n.text("需要 Apple 芯片和 macOS 26.4 或更高版本"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            } else if version.isSelected, version.isDownloaded {
+                Text(L10n.text("使用中"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            if version.isDownloaded && choice?.usesCXPreview != true {
+                Button(role: .destructive) {
+                    Task { await settingsViewModel.deleteWineVersion(version.tagName) }
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(L10n.text("删除"))
+                .help(L10n.text("删除该 Wine 版本"))
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard let choice, choice.isAvailable(), version.isDownloaded, !version.isSelected else { return }
+            settingsViewModel.applyWineRuntimeVariant(choice)
+        }
+    }
+
+    private func versionSubtitle(_ version: WineVersionInfo) -> String {
+        if WineRuntimeDescriptor.approved(tag: version.tagName)?.variant.usesCXPreview == true {
+            return L10n.text("本机构建 · ARM64 · macOS 27+")
+        }
+        var parts: [String] = []
+        if let architecture = WineRuntimeDescriptor.approved(tag: version.tagName)?.variant.nativeArchitecture {
+            parts.append(architecture)
+        }
+        if version.fileSize > 0 {
+            parts.append(ByteCountFormatter.string(fromByteCount: version.fileSize, countStyle: .file))
+        }
+        return parts.joined(separator: " · ")
     }
 
     // MARK: - 运行时状态
@@ -42,36 +133,21 @@ struct WineSettingsView: View {
     @ViewBuilder
     private var runtimeSection: some View {
         Section {
-            LabeledContent(L10n.text("Wine 版本")) {
-                Picker(L10n.text("Wine 版本"), selection: Binding(
-                    get: { settingsViewModel.wineRuntimeVariant },
-                    set: { settingsViewModel.applyWineRuntimeVariant($0) }
-                )) {
-                    ForEach(WineRuntimeVariant.selectableCases, id: \.self) { choice in
-                        Text(choice.descriptor.displayName)
-                            .tag(choice)
-                            .disabled(!choice.isAvailable())
-                    }
-                }
-                .settingsValuePicker()
-            }
-            .settingsRowLayout()
-            .settingsHelp(L10n.text("所选 Wine 版本适用于所有游戏，下次启动游戏时生效。不同版本分别保存每款游戏的 Wine 环境"))
-
             LabeledContent(L10n.text("来源")) {
                 Link(destination: sourceURL) {
                     Text(sourceURL.absoluteString)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                .foregroundStyle(Color.accentColor)
+                .buttonStyle(.plain)
+                .foregroundStyle(SettingsPalette.link)
                 .help(L10n.text("在浏览器中打开 Wine 运行时仓库"))
                 .focusEffectDisabled()
             }
             .settingsRowLayout()
 
             LabeledContent(L10n.text("运行状态")) {
-                if !variant.isExperimental, let task = settingsViewModel.wineDownloadTask,
+                if let task = settingsViewModel.wineDownloadTask,
                    task.state == .running || task.state == .pending {
                     OperationProgressView(.init(task: task, transfer: settingsViewModel.downloadProgress?.transfer))
                         .foregroundStyle(.primary)
@@ -81,8 +157,9 @@ struct WineSettingsView: View {
                         OperationProgressView(title: status.label, fraction: nil)
                             .foregroundStyle(.primary)
                     } else {
-                        Text(status.label)
-                            .accessibilityLabel(L10n.text("运行状态：%@", status.label))
+                        let label = statusLabel(status)
+                        Text(label)
+                            .accessibilityLabel(L10n.text("运行状态：%@", label))
                     }
                 }
             }
@@ -90,7 +167,7 @@ struct WineSettingsView: View {
             .settingsHelp(runtimeHelp)
             if !variant.isExperimental, let recovery = settingsViewModel.wineRecoveryRequired {
                 Label(recovery, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -98,7 +175,7 @@ struct WineSettingsView: View {
             if stableNeedsSetup {
                 LabeledContent(L10n.text("环境准备")) {
                     Button {
-                        Task { await settingsViewModel.setupWineRuntime() }
+                        Task { await settingsViewModel.setupWineRuntime(tagName: variant.runtimeTag) }
                     } label: {
                         Text(L10n.text(settingsViewModel.wineRecoveryRequired == nil ? "准备环境" : "重试"))
                     }
@@ -111,4 +188,10 @@ struct WineSettingsView: View {
         }
     }
 
+    private func statusLabel(_ status: SettingsViewModel.WineStatusText) -> String {
+        if case .ready = status {
+            return L10n.text("已就绪 (%@)", variant.descriptor.displayName)
+        }
+        return status.label
+    }
 }

@@ -38,6 +38,8 @@ def run_suite(binary, root):
                 assert log.stat().st_mode & 0o777 == 0o600
                 for line in log.read_text().splitlines():
                     event = json.loads(line)
+                    if event["type"] == "start":
+                        assert event["page_size"] in (4096, 16384)
                     assert event["pid"] > 0 and event["session"].lower() == "a38b4bd5-52c4-41f9-a253-a9f00ba679bc"
                     assert "MIPLAY_MEMORY_DIRECTORY" not in line and str(directory) not in line
         print(f"{binary.name}: {scenario}: passed", flush=True)

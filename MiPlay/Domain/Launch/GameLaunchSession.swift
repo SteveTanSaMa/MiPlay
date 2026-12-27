@@ -63,6 +63,24 @@ actor GameLaunchSession {
             return Self(directory: directory, lock: descriptor)
         }
 
+        /// The bridge is exclusive, so a previous session may still be
+        /// releasing it (prefix shutdown, crash recovery, or a quick
+        /// relaunch). Retry briefly before falling back to the plain audio
+        /// stack, otherwise a transient overlap silently disables haptics.
+        static func acquireWithRetry(
+            in support: URL,
+            attempts: Int = 25,
+            intervalNanoseconds: UInt64 = 200_000_000
+        ) async -> Self? {
+            let total = max(1, attempts)
+            for attempt in 0..<total {
+                if let session = acquire(in: support) { return session }
+                if attempt == total - 1 { break }
+                try? await Task.sleep(nanoseconds: intervalNanoseconds)
+            }
+            return nil
+        }
+
         func release() {
             try? FileManager.default.removeItem(at: directory)
             close(lock)
@@ -71,6 +89,8 @@ actor GameLaunchSession {
 
     private var currentLaunchProcessID: UUID?
     private var installationLease: GameInstallationLease?
+    private var activeDLLReplacement: GameLaunchDLLReplacement.Prepared?
+    private var dllRestorationTask: (id: UUID, task: Task<Bool, Error>)?
     private var currentGameID: String?
     /// 本次启动会话的进程退出事实是否已确认（`monitorProcess` 的退出等待返回后置位）。
     /// 用于区分"游戏可能仍在运行"与"进程已退出、只剩共享 prefix 清理"两种情况，
@@ -86,9 +106,19 @@ actor GameLaunchSession {
     private var activePrefixQuiescenceVerified = false
     private var processRecoveryInProgress = false
     private var activeStagedGameFiles: [LaunchCompatibilityEnvironment.StagedGameFile] = []
+    private var optiScalerActive = false
+    private var legacyNGXStaged = false
+    private var hasStagedFiles: Bool { legacyNGXStaged || optiScalerActive || !activeStagedGameFiles.isEmpty }
+
     private var stagedGameLocation: GameLocation?
+    private var networkWindow: GameLaunchNetworkWindow.Window?
+    private let beginNetworkWindow: @Sendable (String, GameLaunchNetworkWindow.Policy) async throws -> GameLaunchNetworkWindow.Window
     private var activeApplication: ActiveApplication?
     private var activeDirectOutputLog: ApplicationLauncher.GameOutputLog?
+    /// Whether this session staged the signed `.window` bundle. The identity
+    /// probe is only started when an identity was actually prepared.
+    private var applicationWindowBundlePrepared = false
+    private var runtimeIdentityTask: Task<Void, Never>?
     private var processMonitorTask: (sessionID: UUID, task: Task<Void, Never>)?
     private var winePreparationTask: Task<ManagedWineRuntime, Error>?
     private var lsfgPreparationTask: Task<LSFGLaunchEnvironment.Plan?, Error>?
@@ -107,7 +137,8 @@ actor GameLaunchSession {
         gameRegistry: GameRegistry,
         fileSystemRepository: GameFileSystemRepository? = nil,
         logWriter: LogWriter,
-        applicationLauncher: ApplicationLauncher = ApplicationLauncher()
+        applicationLauncher: ApplicationLauncher = ApplicationLauncher(),
+        beginNetworkWindow: (@Sendable (String, GameLaunchNetworkWindow.Policy) async throws -> GameLaunchNetworkWindow.Window)? = nil
     ) {
         self.gameID = gameID
         self.preLaunchValidator = preLaunchValidator
@@ -119,6 +150,9 @@ actor GameLaunchSession {
         self.fileSystemRepository = fileSystemRepository ?? GameFileSystemRepository()
         self.logWriter = logWriter
         self.applicationLauncher = applicationLauncher
+        self.beginNetworkWindow = beginNetworkWindow ?? { gameName, policy in
+            try await GameLaunchNetworkWindow.begin(gameName: gameName, policy: policy, processManager: processManager)
+        }
         self.activePrefixLease = nil
         self.activeManagedRuntime = nil
     }
@@ -126,10 +160,13 @@ actor GameLaunchSession {
     public func launch(game: Game, configuration: GameLaunchConfiguration = .standard,
                        verificationProgress: (@Sendable (Double?) async -> Void)? = nil) async -> LaunchResult {
         guard game.id == gameID else { return .failure(.processLaunchFailed(L10n.text("游戏会话标识不一致"))) }
+        guard LaunchCompatibilityEnvironment.profile(for: game.type).canLaunch else {
+            return .failure(.processLaunchFailed(L10n.text("启动支持准备中")))
+        }
         guard !processRecoveryInProgress else {
             return .failure(.recoveryRequired(L10n.text("现有游戏会话正在恢复，请稍后再启动")))
         }
-        guard (activePrefixLease == nil && activeStagedGameFiles.isEmpty) || currentLaunchProcessID != nil else {
+        guard (activePrefixLease == nil && activeDLLReplacement == nil && !hasStagedFiles) || currentLaunchProcessID != nil else {
             return .failure(.recoveryRequired(L10n.text("当前游戏的启动准备尚未清理，请先恢复会话")))
         }
         guard currentLaunchProcessID == nil, currentGameID == nil else {
@@ -152,8 +189,8 @@ actor GameLaunchSession {
             return String(milliseconds)
         }
         defer {
-            if currentLaunchProcessID == nil, activePrefixLease == nil,
-               activeStagedGameFiles.isEmpty,
+            if currentLaunchProcessID == nil, activePrefixLease == nil, activeDLLReplacement == nil,
+               !hasStagedFiles,
                preparationRecoveryRecordID == nil {
                 currentGameID = nil
                 installationLease = nil
@@ -189,10 +226,10 @@ actor GameLaunchSession {
         } catch {
             return await failLaunch(gameID: game.id, error: .wineEnvironmentError(error.localizedDescription))
         }
-        let (validation, verifiedLease) = await preLaunchValidator.validateForLaunch(
+        let (validation, verifiedLease, replacement, verifiedTarget) = await preLaunchValidator.validateForLaunch(
             game: game, progress: verificationProgress, graphicsSettings: graphicsSettings
         )
-        guard validation.isPassed, let verifiedLease else {
+        guard validation.isPassed, let verifiedLease, let verifiedTarget else {
             await logWriter.error("启动校验未通过", module: "LaunchOrchestrator")
             await logWriter.record(.init(
                 level: .error,
@@ -211,12 +248,14 @@ actor GameLaunchSession {
             )
         }
         installationLease = verifiedLease
+        activeDLLReplacement = replacement
         await verificationProgress?(nil) // Verification finished; Wine preparation is indeterminate.
         if cancellationRequested { return await cancelAfterFailure() }
 
         let location: GameLocation
+        let registration: Game
         do {
-            let registration = try await gameRegistry.beginGameLaunch(id: game.id, holding: verifiedLease)
+            registration = try await gameRegistry.beginGameLaunch(id: game.id, holding: verifiedLease)
             launchRegistration = registration
             enteredLaunching = true
             guard let registeredLocation = registration.location else {
@@ -231,7 +270,14 @@ actor GameLaunchSession {
 
         do {
             let scopedAccess = try fileSystemRepository.acquireSecurityScopedAccess(location)
+            let cxPreview = graphicsSettings.runtimeVariant.usesCXPreview
+            var overrides = graphicsSettings.compatibilityOverrides
+            if cxPreview { overrides[.fex] = false }
+            let launchProfile = LaunchCompatibilityEnvironment.profile(
+                for: game.type, overrides: overrides
+            )
             var processID: UUID?
+            var metalFXDirectory: URL?
             var directHelperStatus: ApplicationLauncher.DirectHelperStatus?
             do {
                 // Persist the refreshed bookmark before starting the child. The
@@ -248,17 +294,20 @@ actor GameLaunchSession {
                 guard verifiedLease.matches(resolvedURL) else {
                     throw LaunchError.directoryAuthorization(L10n.text("游戏目录授权尚未确认"))
                 }
+                do {
+                    let current = try PreLaunchValidator.launchTarget(for: registration, at: resolvedURL)
+                    guard current == verifiedTarget else {
+                        throw PreLaunchValidator.ValidationError.invalidFileState(gameName: game.type.displayName,
+                            detail: L10n.text("该安装目录的区服已变化，请重新定位"))
+                    }
+                } catch let error as PreLaunchValidator.ValidationError {
+                    throw LaunchError.validationFailed([error])
+                }
+                let executablePath = verifiedTarget.executablePath
                 try Task.checkCancellation()
                 guard !isCancellationRequested() else { throw LaunchError.cancelled }
 
                 let supportDirectory = await fileSystemRepository.appSupportDirectory()
-                // Bridge source resolution and the per-game environment lease.
-                // Idle cleanup takes the exclusive form of this cross-process lock.
-                let distribution = graphicsSettings.runtimeVariant.descriptor
-                var runtimeUse = distribution.supportsColdStorage
-                    ? try await WineRuntimeColdStorage.acquireUse(for: distribution, support: supportDirectory)
-                    : nil
-                defer { withExtendedLifetime(runtimeUse) {} }
                 let sourceRuntime: ManagedWineRuntime
                 let runtimePreparation = Task { [wineVersionManager] in
                     try await wineVersionManager.runtimeForLaunch(settings: graphicsSettings)
@@ -278,13 +327,26 @@ actor GameLaunchSession {
                 try Task.checkCancellation()
                 guard !isCancellationRequested() else { throw CancellationError() }
 
+                if let replacement = activeDLLReplacement {
+                    guard verifiedLease.access == .install else {
+                        throw LaunchError.directoryAuthorization(L10n.text("游戏目录授权尚未确认"))
+                    }
+                    try await replacement.policy.applyAfterVerification(root: resolvedURL)
+                    await logWriter.record(.init(
+                        level: .info, module: "LaunchOrchestrator", eventName: "launch.compatibility_dll",
+                        operationID: operationID, gameID: game.id, phase: "stage", result: "completed",
+                        messageCode: "launch.compatibility_dll_staged"
+                    ))
+                }
+
                 await logWriter.info("准备 Wine 环境: \(game.type.displayName)", module: "LaunchOrchestrator")
                 let managedEnvironment = try await wineRuntimeProvider.acquireGameEnvironment(
                     gameID: game.id, runtime: sourceRuntime
                 )
-                withExtendedLifetime(runtimeUse) {}
-                runtimeUse = nil
                 let runtime = managedEnvironment.runtime
+                let managedVariant = WineRuntimeDescriptor.approved(tag: runtime.identity)?.variant
+                let arm64TestRuntime = managedVariant?.usesARM64Graphics == true
+                let metalSharp = managedVariant?.usesMetalSharp == true
                 activeManagedRuntime = runtime
                 let prefixLease = managedEnvironment.lease
                 activePrefixLease = prefixLease
@@ -300,7 +362,18 @@ actor GameLaunchSession {
                 let graphicsBackend = graphicsSettings.backend
                 let graphicsStore = GraphicsComponentStore(supportDirectory: supportDirectory)
                 let graphicsComponent: GraphicsComponentStore.Component
-                if configuration == .compatibility {
+                if cxPreview && graphicsBackend != .gptk {
+                    throw LaunchError.graphicsComponents(L10n.text("CrossOver Wine 实验版需要选择 GPTK"))
+                }
+                if metalSharp || cxPreview {
+                    graphicsComponent = try ARMRuntimeLayout(root: runtime.rootURL, metalSharp: metalSharp)
+                        .embeddedComponent(for: graphicsBackend)
+                } else if arm64TestRuntime && graphicsBackend == .gptk {
+                    guard let root = LaunchCompatibilityEnvironment.bundledAssetRootURL()?.appendingPathComponent("gptk") else {
+                        throw LaunchError.graphicsComponents(L10n.text("实验性 ARM Wine 缺少 GPTK CrossArchitecture 资源"))
+                    }
+                    graphicsComponent = try await graphicsStore.ensureBundledGPTKAvailable(bundledDirectory: root)
+                } else if configuration == .compatibility {
                     guard let bundledRoot = LaunchCompatibilityEnvironment.bundledAssetRootURL() else {
                         throw LaunchError.graphicsComponents(L10n.text("未找到内置 DXMT 组件"))
                     }
@@ -312,10 +385,24 @@ actor GameLaunchSession {
                         bundledDirectory: LaunchCompatibilityEnvironment.resolvedAssetSourceRootURL().appendingPathComponent("dxmt")
                     )
                 } else {
-                    guard let imported = try await graphicsStore.selected(backend: .gptk) else {
+                    if let imported = try await graphicsStore.selected(backend: .gptk) {
+                        graphicsComponent = imported
+                    } else if let bundled = LaunchCompatibilityEnvironment.bundledAssetRootURL()?
+                        .appendingPathComponent("gptk", isDirectory: true),
+                              FileManager.default.fileExists(atPath: bundled.path) {
+                        graphicsComponent = try await graphicsStore.prepareGPTK(bundledDirectory: bundled)
+                        await logWriter.record(.init(
+                            level: .info, module: "LaunchOrchestrator",
+                            eventName: "launch.graphics_component",
+                            operationID: operationID, gameID: game.id,
+                            phase: "prepared", result: "completed",
+                            messageCode: "launch.gptk_bundled_seed_imported",
+                            fields: ["component": graphicsComponent.id,
+                                     "source": "bundledRuntimeAssets"]
+                        ))
+                    } else {
                         throw LaunchError.graphicsComponents(L10n.text("请先在“图形组件”页的 GPTK 分组导入组件"))
                     }
-                    graphicsComponent = imported
                 }
                 try Task.checkCancellation()
                 let wineBinary = try await wineRuntimeProvider.load(runtime: runtime).path
@@ -323,18 +410,17 @@ actor GameLaunchSession {
                     runtime: runtime,
                     lease: prefixLease
                 ).path
-                guard let executablePath = game.type.firstExistingExecutable(at: resolvedURL.path) else {
-                    throw LaunchError.gameFiles(L10n.text("未找到游戏可执行文件"))
-                }
-
                 let environmentSettings = configuration.environmentSettings(from: await wineVersionManager.gameEnvironmentSettings())
-                let launchProfile = LaunchCompatibilityEnvironment.profile(for: game.type)
-                let wantsVendorExtensions = environmentSettings.dlssCompatibility || launchProfile.requiresVendorExtensions
+                let cxVendor = cxPreview && graphicsBackend == .gptk
+                let streamline = OptiScalerDeployment.enabled(game.type, graphicsSettings)
+                let wantsVendorExtensions = cxVendor || (!arm64TestRuntime
+                    && (environmentSettings.dlssCompatibility || launchProfile.requiresVendorExtensions))
                 // Complete all registry work before draining the utility Wine
                 // server. A later registry command would recreate it without
                 // the game's synchronization mode and can break MSYNC startup.
                 try await GameLaunchPreparation.prepareRegistryAndDrainPrefix(
-                    gameType: game.type, wineBinary: wineBinary, prefix: prefix,
+                    gameType: game.type, resolvedProfile: launchProfile, region: verifiedTarget.region,
+                    wineBinary: wineBinary, prefix: prefix,
                     enableVendorExtensions: wantsVendorExtensions,
                     processManager: processManager
                 ) { [wineRuntimeProvider] in
@@ -347,21 +433,135 @@ actor GameLaunchSession {
                 // start the next server, after its renderer files are in place.
                 let compatibilityAssets = LaunchCompatibilityEnvironment.bundledAssetRootURL()
                 let wineProfile = WineCompatibilityCatalog.profile(for: runtime.identity)
-                var wineArtifacts = wineProfile?.bundledArtifacts(in: compatibilityAssets) ?? [:]
-                if game.type != .genshinImpact { wineArtifacts[.passwordFallback] = nil }
-                let graphicsStaging = try GraphicsRuntimeDeployment.stage(
-                    component: graphicsComponent, runtimeRootURL: runtime.rootURL,
-                    prefixURL: URL(fileURLWithPath: prefix, isDirectory: true),
-                    enableVendorExtensions: wantsVendorExtensions, wineRuntimeTag: runtime.identity,
-                    wineArtifacts: wineArtifacts,
-                    enableWineInputCompatibility: launchProfile.requiresDInputCompatibility,
-                    enableNativeDualSense: launchProfile.supportsNativeDualSenseHaptics,
-                    enableDualSenseDeviceLookup: game.type == .genshinImpact,
-                    acquireNativeDualSenseBridge: {
-                        nativeDualSenseSession = NativeDualSenseSession.acquire(in: supportDirectory)
-                        return nativeDualSenseSession != nil
+                let wineArtifacts = wineProfile?.bundledArtifacts(in: compatibilityAssets) ?? [:]
+                // Reserve the exclusive Bluetooth haptics bridge before staging,
+                // with a short retry: a previous session may still be releasing
+                // it, and a one-shot failure would silently drop to plain audio.
+                let hasARMHaptics = metalSharp || cxPreview
+                if launchProfile.supportsNativeDualSenseHaptics && (!arm64TestRuntime || hasARMHaptics) {
+                    nativeDualSenseSession = await NativeDualSenseSession.acquireWithRetry(in: supportDirectory)
+                    if nativeDualSenseSession == nil {
+                        await logWriter.record(.init(
+                            level: .warning, module: "LaunchOrchestrator",
+                            eventName: "launch.dualsense_bridge",
+                            operationID: operationID, gameID: game.id,
+                            phase: "acquire", result: "unavailable",
+                            errorCategory: "resourceBusy",
+                            messageCode: "launch.dualsense_bridge_busy"
+                        ))
                     }
+                } else {
+                    nativeDualSenseSession = nil
+                }
+                let armBridgeBusy = hasARMHaptics && nativeDualSenseSession == nil
+                let prefixURL = URL(fileURLWithPath: prefix, isDirectory: true)
+                if cxPreview && game.type == .zenlessZoneZero {
+                    try WineEnvironmentMaintenance.ensureCXTemp(inPrefix: prefixURL)
+                }
+                let srOnly = streamline && (ProcessInfo.processInfo.environment["MIPLAY_ZZZ_SR_ONLY"] == "1"
+                    || UserDefaults.standard.bool(forKey: GameLaunchConfiguration.zzzSROnlyKey))
+                let presentation = GameLaunchConfiguration.Presentation(
+                    srOnly: srOnly,
+                    lowLatency: UserDefaults.standard.bool(forKey: GameLaunchConfiguration.zzzLowLatencyKey),
+                    priority: UserDefaults.standard.object(forKey: GameLaunchConfiguration.zzzFramePriorityKey) as? Bool ?? true
                 )
+                let nativeFG = streamline && presentation.preferFrameGeneration
+                let skipFailedProxy = streamline && (nativeFG || srOnly || OptiScalerDeployment.failedPluginLoad(resolvedURL))
+                var armDXMTComponent: ExperimentalDXMTComponentStore.Component?
+                let graphicsStaging: GraphicsRuntimeDeployment.Result
+                if arm64TestRuntime {
+                    let deployed: ExperimentalDXMTDeployment.Result
+                    if metalSharp || cxPreview {
+                        // MetalSharp owns its translator and graphics modules. Never overwrite its
+                        // loader with the Wine 11.22 bridge, even for the same GPTK release.
+                        deployed = .init(stagedFileCount: 0)
+                    } else if graphicsBackend == .dxmt {
+                        guard let root = LaunchCompatibilityEnvironment.bundledAssetRootURL()?.appendingPathComponent("gptk") else {
+                            throw LaunchError.graphicsComponents(L10n.text("实验性 ARM Wine 缺少 GPTK CrossArchitecture 资源"))
+                        }
+                        let crossArch = try await graphicsStore.ensureBundledGPTKAvailable(bundledDirectory: root)
+                        let armDXMTStore = ExperimentalDXMTComponentStore(supportDirectory: supportDirectory)
+                        let armDXMT = try await armDXMTStore.prepareDXMT()
+                        armDXMTComponent = armDXMT
+                        deployed = try ExperimentalDXMTDeployment.stage(
+                            component: armDXMT, crossArchitectureComponent: crossArch,
+                            runtimeRootURL: runtime.rootURL, prefixURL: prefixURL, useFEX: launchProfile.useFEX
+                        )
+                    } else {
+                        deployed = try ExperimentalDXMTDeployment.stage(
+                            component: graphicsComponent, runtimeRootURL: runtime.rootURL, prefixURL: prefixURL, useFEX: launchProfile.useFEX
+                        )
+                    }
+                    let translator = launchProfile.useFEX ? "fex" : "crossarch"
+                    await logWriter.record(.init(
+                        level: .info, module: "LaunchOrchestrator", eventName: "launch.translator",
+                        operationID: operationID, gameID: game.id, phase: (metalSharp || cxPreview) ? "prepared" : "staged", result: "completed",
+                        messageCode: "launch.\(translator)_" + ((metalSharp || cxPreview) ? "requested" : "staged")
+                    ))
+                    var windowApplied = false
+                    if let adapter = LaunchCompatibilityEnvironment.bundledAssetRootURL()?
+                        .appendingPathComponent("wine-window/arm64/winemac.so") {
+                        do {
+                            try ARMWindowDeployment.stage(runtime: runtime.rootURL, prefix: prefixURL, adapter: adapter)
+                            windowApplied = true
+                        } catch {
+                            try ARMWindowDeployment.recover(runtime: runtime.rootURL, prefix: prefixURL)
+                            await logWriter.record(.init(
+                                level: .warning, module: "LaunchOrchestrator", eventName: "launch.arm_window",
+                                operationID: operationID, gameID: game.id, phase: "staged", result: "unavailable",
+                                messageCode: "launch.arm_window_unavailable"
+                            ))
+                        }
+                    }
+                    var browserFiles = 0
+                    if metalSharp, game.type == .genshinImpact,
+                       let assets = LaunchCompatibilityEnvironment.bundledAssetRootURL()?.appendingPathComponent("wine-window/metalsharp-16-arm64") {
+                        do {
+                            browserFiles = try ARMModuleDeployment.browser.stage(runtime: runtime.rootURL, prefix: prefixURL, assets: assets)
+                        } catch {
+                            try ARMModuleDeployment.browser.recover(runtime: runtime.rootURL, prefix: prefixURL)
+                        }
+                        await logWriter.record(.init(
+                            level: browserFiles > 0 ? .info : .warning, module: "LaunchOrchestrator", eventName: "launch.zf_browser",
+                            operationID: operationID, gameID: game.id, phase: "staged", result: browserFiles > 0 ? "completed" : "unavailable",
+                            messageCode: browserFiles > 0 ? "launch.zf_browser_staged" : "launch.zf_browser_unavailable"
+                        ))
+                    }
+                    var padFiles = 0
+                    let padDeployment = cxPreview ? ARMModuleDeployment.cxDualSense : .dualSense
+                    let supportsPad = hasARMHaptics && launchProfile.supportsNativeDualSenseHaptics
+                    if supportsPad, nativeDualSenseSession != nil,
+                       let assets = LaunchCompatibilityEnvironment.bundledAssetRootURL()?.appendingPathComponent("wine-dualsense/" + runtime.identity) {
+                        do {
+                            padFiles = try padDeployment.stage(runtime: runtime.rootURL, prefix: prefixURL, assets: assets)
+                        } catch {
+                            try padDeployment.recover(runtime: runtime.rootURL, prefix: prefixURL)
+                        }
+                    }
+                    var vendorFiles = 0
+                    if cxVendor {
+                        guard let assets = compatibilityAssets else {
+                            throw LaunchError.graphicsComponents(L10n.text("缺少 GPTK ARM64 扩展资源"))
+                        }
+                        vendorFiles = try GraphicsRuntimeDeployment.stageCXVendorModules(
+                            runtime: runtime.rootURL, prefix: prefixURL, gptk: assets.appendingPathComponent("gptk"),
+                            includeNGXAlias: streamline)
+                    }
+                    graphicsStaging = GraphicsRuntimeDeployment.arm64Result(
+                        stagedFileCount: deployed.stagedFileCount + (windowApplied ? 2 : 0) + padFiles + browserFiles + vendorFiles,
+                        windowApplied: windowApplied, haptics: padFiles > 0,
+                        lookup: launchProfile.enablesDualSenseDeviceLookup, vendorReady: vendorFiles > 0)
+                } else {
+                    graphicsStaging = try GraphicsRuntimeDeployment.stage(
+                        component: graphicsComponent, runtimeRootURL: runtime.rootURL,
+                        prefixURL: prefixURL,
+                        enableVendorExtensions: wantsVendorExtensions, wineRuntimeTag: runtime.identity,
+                        wineArtifacts: wineArtifacts,
+                        enableNativeDualSense: launchProfile.supportsNativeDualSenseHaptics,
+                        enableDualSenseDeviceLookup: launchProfile.enablesDualSenseDeviceLookup,
+                        acquireNativeDualSenseBridge: { nativeDualSenseSession != nil }
+                    )
+                }
                 if !graphicsStaging.nativeDualSenseApplied {
                     releaseNativeDualSenseSession()
                 }
@@ -371,19 +571,48 @@ actor GameLaunchSession {
                     }
                 }
                 var staging = LaunchCompatibilityEnvironment.stage(
-                    gameType: game.type,
+                    gameType: game.type, resolvedProfile: launchProfile,
                     gameDirectory: URL(fileURLWithPath: resolvedURL.path, isDirectory: true),
+                    clientRegion: verifiedTarget.region,
                     prefixURL: URL(fileURLWithPath: prefix, isDirectory: true),
                     runtimeRootURL: runtime.rootURL,
                     enableVendorExtensions: false,
                     stageRenderer: false,
+                    stageGameExecutables: !arm64TestRuntime,
                     gameFileLease: verifiedLease
                 )
                 staging.stagedFileCount += graphicsStaging.stagedFileCount
                 staging.vendorExtensionsReady = graphicsStaging.vendorExtensionsReady
                 activeStagedGameFiles = staging.stagedGameFiles
                 stagedGameLocation = activeStagedGameFiles.isEmpty ? nil : scopedAccess.resolvedLocation
-                let missingLaunchAssets = LaunchCompatibilityEnvironment.missingRequiredLaunchAssets(for: game.type, staging: staging)
+                if staging.stagedGameFiles.contains(where: { $0.originalURL.lastPathComponent == "vulkan-1.dll" }) {
+                    await logWriter.record(.init(
+                        level: .info, module: "LaunchOrchestrator", eventName: "launch.compatibility",
+                        operationID: operationID, gameID: game.id, phase: "stage", result: "completed",
+                        messageCode: "launch.vulkan_loader_staged"
+                    ))
+                }
+                if streamline {
+                    guard verifiedLease.access == .install, scopedAccess.resolvedLocation.scope == .readWrite,
+                          URL(fileURLWithPath: executablePath).deletingLastPathComponent().resolvingSymlinksInPath().path == resolvedURL.resolvingSymlinksInPath().path,
+                          let assets = LaunchCompatibilityEnvironment.bundledAssetRootURL() else {
+                        throw LaunchError.directoryAuthorization(L10n.text("OptiScaler 需要可写的绝区零主程序目录"))
+                    }
+                    stagedGameLocation = scopedAccess.resolvedLocation
+                    if skipFailedProxy {
+                        legacyNGXStaged = true
+                        try OptiScalerDeployment.isolateLegacyCores(resolvedURL)
+                    } else {
+                        optiScalerActive = true
+                        do {
+                            try OptiScalerDeployment.stage(resolvedURL, assets: assets.appendingPathComponent(OptiScalerDeployment.folder))
+                            staging.stagedFileCount += 2
+                        } catch {
+                            throw LaunchError.graphicsComponents(L10n.text("OptiScaler 部署失败，请检查组件、目录权限和已有的 winmm.dll、dxgi.dll、OptiScaler.ini 或 NGX 文件。%@", error.localizedDescription))
+                        }
+                    }
+                }
+                let missingLaunchAssets = LaunchCompatibilityEnvironment.missingRequiredLaunchAssets(for: game.type, resolvedProfile: launchProfile, staging: staging)
                 guard missingLaunchAssets.isEmpty else {
                     throw LaunchError.wineEnvironmentError(L10n.text("启动兼容组件缺失或安装失败: %@", String(describing: missingLaunchAssets.joined(separator: ", "))))
                 }
@@ -391,12 +620,16 @@ actor GameLaunchSession {
                     throw LaunchError.graphicsComponents(L10n.text("所选图形后端缺少崩铁所需的 NV 扩展组件"))
                 }
                 let dualSenseReasonCode: String
-                if !launchProfile.supportsNativeDualSenseHaptics {
+                if arm64TestRuntime && !hasARMHaptics {
+                    dualSenseReasonCode = "nativeDualSenseDisabledByARM64TestRuntime"
+                } else if !launchProfile.supportsNativeDualSenseHaptics {
                     dualSenseReasonCode = "nativeDualSenseDisabledByGameProfile"
                 } else if graphicsStaging.nativeDualSenseApplied {
                     dualSenseReasonCode = "nativeDualSenseBridgeApplied"
+                } else if !graphicsStaging.nativeDualSenseArtifactsReady && !armBridgeBusy {
+                    dualSenseReasonCode = "nativeDualSenseArtifactsUnavailable"
                 } else {
-                    dualSenseReasonCode = "nativeDualSenseBridgeUnavailable"
+                    dualSenseReasonCode = "nativeDualSenseBridgeBusy"
                 }
                 await logWriter.record(.init(
                     level: staging.missingAssetNames.isEmpty ? .info : .warning,
@@ -414,7 +647,7 @@ actor GameLaunchSession {
                         // 资产来源（bundledRuntimeAssets = 随包资源；干净安装据此确认）
                         "sourceID": staging.assetSource,
                         "graphicsBackend": graphicsSettings.renderer.rawValue,
-                        "runtimeVariant": graphicsSettings.runtimeVariant.rawValue,
+                        "runtimeVariant": (managedVariant ?? graphicsSettings.runtimeVariant).rawValue,
                         "wineTag": runtime.tagName,
                         "directX12Requested": String(graphicsSettings.useDirectX12),
                         "directX12ArgumentApplied": String(launchProfile.directX12Argument(
@@ -425,14 +658,19 @@ actor GameLaunchSession {
                         "wineAudioDriverApplied": String(graphicsStaging.wineAudioDriverApplied),
                         "wineWindowDriverApplied": String(graphicsStaging.wineWindowDriverApplied),
                         "wineWindowLoaderApplied": String(graphicsStaging.wineWindowLoaderApplied),
+                        "wineNGXSignerApplied": String(graphicsStaging.wineNGXSignerApplied),
+                        "optiScalerStaged": String(optiScalerActive),
+                        "optiScalerProxy": nativeFG ? "nativeFrameGeneration" : (optiScalerActive ? "winmm" : (srOnly ? "srOnly" : (skipFailedProxy ? "fallbackAfterPluginFailure" : "none"))),
                         "wineExitModuleApplied": String(graphicsStaging.wineExitModuleApplied),
                         "wineExitCleanupBuiltIn": String(graphicsStaging.wineExitCleanupBuiltIn),
                         "wineInputModuleApplied": String(graphicsStaging.wineInputModuleApplied),
                         "winePasswordFallbackApplied": String(graphicsStaging.winePasswordFallbackApplied),
                         "nativeDualSenseApplied": String(graphicsStaging.nativeDualSenseApplied),
+                        "nativeDualSenseArtifactsReady": String(graphicsStaging.nativeDualSenseArtifactsReady),
                         "dualSenseDeviceLookupApplied": String(graphicsStaging.dualSenseDeviceLookupApplied),
                         "reasonCode": dualSenseReasonCode,
-                        "durationMs": elapsedMilliseconds()
+                        "durationMs": elapsedMilliseconds(),
+                        "compatibilityRoute": launchProfile.route.logName
                     ]
                 ))
 
@@ -451,7 +689,7 @@ actor GameLaunchSession {
                 }
 
                 let invocation = LaunchCompatibilityEnvironment.launchInvocation(
-                    gameType: game.type,
+                    gameType: game.type, resolvedProfile: launchProfile,
                     executablePath: executablePath,
                     prefixURL: URL(fileURLWithPath: prefix, isDirectory: true),
                     renderer: graphicsSettings.renderer,
@@ -473,7 +711,9 @@ actor GameLaunchSession {
                         environment["MIPLAY_GAME_EXECUTABLE"] = executablePath
                     }
                 }
-                for (key, value) in LaunchCompatibilityEnvironment.additionalEnvironment(for: game.type) {
+                for (key, value) in LaunchCompatibilityEnvironment.additionalEnvironment(
+                    for: game.type, resolvedProfile: launchProfile, immersiveWindow: environmentSettings.immersiveWindow && (!arm64TestRuntime || graphicsStaging.wineWindowDriverApplied)
+                ) {
                     environment[key] = value
                 }
                 // 性能选项的固定环境变量与 `{value}` 模板（如 DXMT 的
@@ -491,7 +731,7 @@ actor GameLaunchSession {
                     environment[key] = value
                 }
                 var vendorSettings = environmentSettings
-                if launchProfile.requiresVendorExtensions { vendorSettings.dlssCompatibility = true }
+                vendorSettings.dlssCompatibility = wantsVendorExtensions
                 for (key, value) in vendorSettings.vendorExtensionEnvironment(assetsReady: staging.vendorExtensionsReady) {
                     environment[key] = value
                 }
@@ -534,7 +774,8 @@ actor GameLaunchSession {
                 let preparation = Task { [processManager] in
                     try await LSFGLaunchEnvironment.prepare(
                         settings: lsfgSettings, wine: URL(fileURLWithPath: wineBinary),
-                        support: supportDirectory, session: operationID, processManager: processManager
+                        support: supportDirectory, session: operationID, processManager: processManager,
+                        gameLogDirectory: gameOutputLog?.directory
                     )
                 }
                 lsfgPreparationTask = preparation
@@ -552,13 +793,37 @@ actor GameLaunchSession {
                 }
                 lsfgPreparationTask = nil
                 guard !isCancellationRequested() else { throw LaunchError.cancelled }
+                let graphicsRuntime: GraphicsLaunchEnvironment.Runtime
+                if metalSharp {
+                    graphicsRuntime = .metalSharp(runtime.rootURL, useFEX: launchProfile.useFEX)
+                } else if arm64TestRuntime {
+                    graphicsRuntime = .arm64ComponentDirectories(runtime.rootURL)
+                } else {
+                    graphicsRuntime = wineProfile?.graphicsEnvironment == .componentDirectories
+                        ? .componentDirectories(runtime.rootURL) : .crossOver
+                }
                 environment = GraphicsLaunchEnvironment.applying(
                     component: graphicsComponent, vendorExtensions: staging.vendorExtensionsReady,
-                    useDLSSAdapterDescription: game.type == .zenlessZoneZero && graphicsSettings.useDirectX12,
-                    runtime: wineProfile?.graphicsEnvironment == .componentDirectories
-                        ? .componentDirectories(runtime.rootURL) : .crossOver,
+                    useDLSSAdapterDescription: cxVendor || (launchProfile.requiresDLSSAdapterDescriptionForD3D12 && graphicsSettings.useDirectX12),
+                    runtime: graphicsRuntime, useRTX5090: cxVendor, includeNGXAlias: streamline,
+                    rendererRuntimeDirectory: armDXMTComponent?.directoryURL,
                     to: LSFGLaunchEnvironment.removingInjection(from: environment)
                 )
+                if streamline {
+                    // Normal launches use the bounded module sampler. Keep warnings and errors.
+                    let traceModules = ProcessInfo.processInfo.environment["MIPLAY_ZZZ_TRACE_MODULES"] == "1"
+                    environment["WINEDEBUG"] = traceModules ? "fixme-all,+loaddll" : "fixme-all"
+                    if srOnly {
+                        // Isolate DLSS-G only. Do not disable sl.common, Reflex or DLSS SR.
+                        environment["WINEDLLOVERRIDES", default: ""] += ";sl.dlss_g=d"
+                    }
+                }
+                if optiScalerActive {
+                    environment["WINEDLLOVERRIDES", default: ""] += ";winmm=n,b"
+                }
+                if cxPreview {
+                    environment["DYLD_FALLBACK_LIBRARY_PATH"] = "/opt/homebrew/lib:/usr/lib"
+                }
                 let supportAssets = supportDirectory.appendingPathComponent("RuntimeAssets", isDirectory: true)
                 let registration = GameAppRegistration.prepare(
                     gameType: game.type, executablePath: executablePath,
@@ -566,8 +831,25 @@ actor GameLaunchSession {
                     driverApplied: graphicsStaging.wineWindowDriverApplied,
                     loaderApplied: graphicsStaging.wineWindowLoaderApplied
                 )
+                if arm64TestRuntime && (graphicsStaging.wineWindowDriverApplied || graphicsStaging.nativeDualSenseApplied) {
+                    environment.merge(GameAppRegistration.gameWindowEnvironment(
+                        for: game.type, executablePath: executablePath, assetRootURL: supportAssets,
+                        usesCrossOverLoaderPaths: false
+                    )) { _, value in value }
+                    if let icon = GameIconAssets.dockResolvedURL(for: game.type, assetRootURL: supportAssets) {
+                        environment["MIPLAY_GUI_GAME_ICON"] = icon.path
+                    }
+                }
+                if streamline && graphicsStaging.wineWindowDriverApplied && presentation.doubleBuffer {
+                    environment["MIPLAY_GUI_GAME_LOW_LATENCY"] = "1"
+                }
+                applicationWindowBundlePrepared = registration.windowBundlePrepared
                 environment.merge(registration.environment) { _, value in value }
                 let appBundle = registration.helper
+                if cxPreview, graphicsStaging.wineWindowDriverApplied, let appBundle {
+                    environment["MIPLAY_GUI_GAME_ICON_BUNDLE"] = appBundle.bundleURL.path
+                }
+
                 await logWriter.record(.init(
                     level: .info, module: "LaunchOrchestrator", eventName: "launch.game_app_registration",
                     operationID: operationID, gameID: game.id, wineTag: runtime.tagName, phase: "prepared",
@@ -576,12 +858,19 @@ actor GameLaunchSession {
                     fields: ["wineWindowBundlePrepared": String(registration.windowBundlePrepared),
                              "wineWindowLoaderApplied": String(graphicsStaging.wineWindowLoaderApplied)]
                 ))
-                if graphicsStaging.wineWindowDriverApplied, wineProfile?.providesMemoryDiagnostics == true {
+                if graphicsStaging.wineWindowDriverApplied, arm64TestRuntime || wineProfile?.providesMemoryDiagnostics == true {
                     do {
                         let memory = try GameMemoryDiagnostics.prepare(
                             supportDirectory: supportDirectory, gameType: game.type,
                             sessionID: operationID, graphics: graphicsSettings
                         )
+                        if streamline {
+                            metalFXDirectory = memory.directoryURL
+                            environment["SL_LOG_PATH"] = LaunchCompatibilityEnvironment.windowsPath(for: memory.directoryURL.path)
+                            environment["SL_LOG_LEVEL"] = "1"
+                            environment["SL_LOG_NAME"] = "streamline.log"
+                            environment["SL_ENABLE_CONSOLE_LOGGING"] = "0"
+                        }
                         environment.merge(memory.environment) { _, value in value }
                         await logWriter.record(.init(
                             level: .info, module: "LaunchOrchestrator", eventName: "launch.memory_diagnostics",
@@ -621,6 +910,21 @@ actor GameLaunchSession {
                 }
                 try Task.checkCancellation()
                 guard !isCancellationRequested() else { throw CancellationError() }
+                if let policy = launchProfile.networkWindow {
+                    let window = try await beginNetworkWindow(game.type.displayName, policy)
+                    networkWindow = window
+                    environment.merge(window.environment) { _, value in value }
+                    try Task.checkCancellation()
+                    guard !isCancellationRequested() else { throw CancellationError() }
+                    await logWriter.record(.init(
+                        level: .info, module: "LaunchOrchestrator", eventName: "launch.network_window",
+                        operationID: operationID, gameID: game.id, phase: "prepared",
+                        result: "completed", messageCode: "launch.network_window_started",
+                        fields: ["reasonCode": "networkHostsBlockedUntilFirstFrame",
+                                 "durationMs": String(policy.maximumDurationSeconds * 1000),
+                                 "firstFrameDelayMs": String(Int(policy.firstFrameDelaySeconds * 1000))]
+                    ))
+                }
                 var applicationLaunch: (bundle: GameAppRegistration.LaunchAppBundle, pid: pid_t)?
                 if var appBundle, await isManagedRuntimeLayout(runtime) {
                     let routedLog = gameOutputLog?.prepareForLaunch() == true
@@ -791,6 +1095,15 @@ actor GameLaunchSession {
                 messageCode: "launch.running_confirmed",
                 fields: ["launchMode": "applicationBundle", "durationMs": elapsedMilliseconds()]
             ))
+            if let runtime = activeManagedRuntime,
+               let variant = WineRuntimeDescriptor.approved(tag: runtime.identity)?.variant, variant.usesARM64Graphics {
+                startARMRuntimeProbe(layout: .init(root: runtime.rootURL, metalSharp: variant.usesMetalSharp),
+                                     useFEX: launchProfile.useFEX, backend: graphicsSettings.backend,
+                                     executable: verifiedTarget.executablePath, displayName: game.type.displayName,
+                                     operationID: operationID, metalFXDirectory: metalFXDirectory)
+            } else {
+                startWindowIdentityProbe(gameType: game.type, operationID: operationID)
+            }
             processMonitorTask = (processID, Task { [weak self, directHelperStatus] in
                 await self?.monitorProcess(processID: processID, game: game, directHelperStatus: directHelperStatus)
             })
@@ -799,6 +1112,17 @@ actor GameLaunchSession {
             return await cancelAfterFailure()
         } catch let error as LaunchError {
             return await failLaunch(gameID: game.id, error: error)
+        } catch let error as GameLaunchNetworkWindow.PreparationError {
+            var fields = ["reasonCode": error.evidence.category]
+            if let code = error.evidence.exitCode { fields["exitCode"] = String(code) }
+            if let signal = error.evidence.signal { fields["signal"] = String(signal) }
+            if let code = error.evidence.errorCode { fields["statusCode"] = String(code) }
+            await logWriter.record(.init(
+                level: .error, module: "LaunchOrchestrator", eventName: "launch.network_window",
+                operationID: operationID, gameID: game.id, phase: "prepare", result: "failed",
+                errorCategory: "networkUnavailable", messageCode: "launch.network_window_failed", fields: fields
+            ))
+            return await failLaunch(gameID: game.id, error: .networkPreparation(error.localizedDescription))
         } catch let error as ProcessManager.ProcessError {
             switch error {
             case .timeout(let detail): return await failLaunch(gameID: game.id, error: .processTimeout(detail))
@@ -833,6 +1157,7 @@ actor GameLaunchSession {
         cancellationRequested = true
         winePreparationTask?.cancel()
         lsfgPreparationTask?.cancel()
+        endNetworkWindow()
         guard let processID = currentLaunchProcessID else { return }
         do {
             try await cleanup(processID: processID)
@@ -864,7 +1189,7 @@ actor GameLaunchSession {
 
     func hasActiveSession() -> Bool {
         currentGameID != nil || currentLaunchProcessID != nil || activePrefixLease != nil
-            || !activeStagedGameFiles.isEmpty || processRecoveryInProgress
+            || activeDLLReplacement != nil || hasStagedFiles || processRecoveryInProgress
     }
 
     private func isCancellationRequested() -> Bool { cancellationRequested }
@@ -875,10 +1200,133 @@ actor GameLaunchSession {
 
     private func setCurrentProcess(_ processID: UUID) { currentLaunchProcessID = processID }
 
+    private func startARMRuntimeProbe(layout: ARMRuntimeLayout, useFEX: Bool, backend: GraphicsBackend,
+                                      executable: String, displayName: String, operationID: UUID, metalFXDirectory: URL?) {
+        let event = useFEX ? "launch.fex" : "launch.crossarch"
+        let requested: ARMRuntimeProbe.Translator = useFEX ? .fex : .crossArch
+        runtimeIdentityTask = Task(priority: .utility) { [logWriter, gameID] in
+            let probe = ARMRuntimeProbe(layout: layout)
+            var previous: ARMRuntimeProbe.Sample?
+            var reported: ARMRuntimeProbe.Evidence?
+            let deadline = ContinuousClock.now + .seconds(20)
+            while ContinuousClock.now < deadline {
+                guard !Task.isCancelled else { return }
+                let sample = await probe.sample(executable: executable, displayName: displayName)
+                guard !Task.isCancelled else { return }
+                if let evidence = sample?.confirmed(after: previous) {
+                    let fields = ["processIdentifier": String(evidence.process.pid)]
+                    let sameProcess = reported?.process == evidence.process
+                    if let translator = evidence.translator,
+                       !sameProcess || reported?.translator != translator {
+                        let fallback = translator != requested
+                        let mismatch = useFEX ? "launch.fex_unexpected_crossarch" : "launch.crossarch_fallback_fex"
+                        await logWriter.record(.init(
+                            level: fallback ? .warning : .info, module: "LaunchOrchestrator", eventName: event,
+                            operationID: operationID, gameID: gameID, phase: "running", result: fallback ? "fallback" : "completed",
+                            messageCode: fallback ? mismatch : event + "_loaded", fields: fields
+                        ))
+                    }
+                    if let graphics = evidence.graphics, !sameProcess || reported?.graphics != graphics {
+                        let fallback = graphics != backend
+                        let code = fallback ? "launch.\(backend.rawValue)_fallback_\(graphics.rawValue)" : "launch.\(graphics.rawValue)_loaded"
+                        await logWriter.record(.init(
+                            level: fallback ? .warning : .info, module: "LaunchOrchestrator", eventName: "launch.arm_graphics",
+                            operationID: operationID, gameID: gameID, phase: "running", result: fallback ? "fallback" : "completed",
+                            messageCode: code, fields: ["processIdentifier": String(evidence.process.pid), "graphicsBackend": graphics.rawValue]
+                        ))
+                    }
+                    // Only the current two samples can establish a pair.
+                    // Individual events can come from different points in time.
+                    if let translator = evidence.translator, let graphics = evidence.graphics {
+                        let matched = translator == requested && graphics == backend
+                        await logWriter.record(.init(
+                            level: matched ? .info : .warning, module: "LaunchOrchestrator", eventName: "launch.arm_runtime",
+                            operationID: operationID, gameID: gameID, phase: "running", result: matched ? "completed" : "fallback",
+                            messageCode: matched ? "launch.arm_runtime_confirmed" : "launch.arm_runtime_fallback",
+                            fields: ["processIdentifier": String(evidence.process.pid),
+                                     "armTranslator": translator.rawValue, "graphicsBackend": graphics.rawValue]
+                        ))
+                        if graphics == .gptk, let metalFXDirectory {
+                            await MetalFXDiagnostics.listen(evidence.process, layout: layout,
+                                                            directory: metalFXDirectory, executable: executable)
+                        }
+                        return
+                    }
+                    reported = evidence.recording(after: reported)
+                }
+                previous = sample
+                try? await Task.sleep(for: .seconds(1))
+            }
+            guard !Task.isCancelled else { return }
+            if reported?.translator != nil, reported?.graphics != nil {
+                await logWriter.record(.init(
+                    level: .warning, module: "LaunchOrchestrator", eventName: "launch.arm_runtime",
+                    operationID: operationID, gameID: gameID, phase: "running", result: "unavailable",
+                    messageCode: "launch.arm_runtime_unconfirmed"
+                ))
+                return
+            }
+            if reported?.translator == nil {
+                await logWriter.record(.init(
+                    level: .warning, module: "LaunchOrchestrator", eventName: event,
+                    operationID: operationID, gameID: gameID, phase: "running", result: "unavailable",
+                    messageCode: event + "_unconfirmed"
+                ))
+            }
+            guard reported?.graphics == nil else { return }
+            await logWriter.record(.init(
+                level: .warning, module: "LaunchOrchestrator", eventName: "launch.arm_graphics",
+                operationID: operationID, gameID: gameID, phase: "running", result: "unavailable",
+                messageCode: "launch.\(backend.rawValue)_unconfirmed"
+            ))
+        }
+    }
+
+    /// Records whether the running Wine process actually adopted the signed
+    /// `GameWindow.app` identity. The loader re-exec happens only after Wine
+    /// boots, so poll briefly instead of sampling once. Purely diagnostic: the
+    /// result never changes the launch outcome.
+    private func startWindowIdentityProbe(gameType: GameType, operationID: UUID) {
+        guard applicationWindowBundlePrepared else { return }
+        let expected = ApplicationLauncher.windowBundleIdentifier(for: gameType)
+        runtimeIdentityTask = Task { [logWriter] in
+            let deadline = ContinuousClock.now + .seconds(30)
+            while ContinuousClock.now < deadline {
+                if Task.isCancelled { return }
+                if let identity = await ApplicationLauncher.gameWindowIdentity(for: gameType) {
+                    await logWriter.record(.init(
+                        level: .info, module: "LaunchOrchestrator", eventName: "launch.game_window_identity",
+                        operationID: operationID, gameID: gameType.rawValue, gameType: gameType,
+                        phase: "running", result: "completed",
+                        messageCode: "launch.game_window_identity_found",
+                        fields: [
+                            "bundleIdentifier": identity.bundleIdentifier,
+                            "processIdentifier": String(identity.processIdentifier),
+                            "windowActive": String(identity.isActive),
+                        ]
+                    ))
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            await logWriter.record(.init(
+                level: .warning, module: "LaunchOrchestrator", eventName: "launch.game_window_identity",
+                operationID: operationID, gameID: gameType.rawValue, gameType: gameType,
+                phase: "running", result: "unavailable", errorCategory: "resourceNotFound",
+                messageCode: "launch.game_window_identity_missing",
+                fields: ["expectedBundleIdentifier": expected]
+            ))
+        }
+    }
+
     /// 会话收尾：清空进程/游戏守卫与"进程已退出"事实。四处正常收尾路径共用，
     /// 保证三者始终一起重置。
     private func endLaunchSession() {
-        Task { [wineVersionManager] in await wineVersionManager.pruneInactiveRuntimes() }
+        Task { [wineVersionManager] in await wineVersionManager.maintainWineStorage() }
+        endNetworkWindow()
+        runtimeIdentityTask?.cancel()
+        runtimeIdentityTask = nil
+        applicationWindowBundlePrepared = false
         currentLaunchProcessID = nil
         currentGameID = nil
         activeDirectOutputLog = nil
@@ -943,8 +1391,13 @@ actor GameLaunchSession {
         }
     }
 
+    private func endNetworkWindow() {
+        networkWindow?.requestEnd()
+        networkWindow = nil
+    }
+
     private func restoreStagedGameFiles() async throws {
-        guard !activeStagedGameFiles.isEmpty else { return }
+        guard hasStagedFiles else { return }
         guard currentLaunchProcessID == nil || sessionProcessExited else {
             throw LaunchError.recoveryRequired(L10n.text("请退出游戏后再修复文件"))
         }
@@ -973,11 +1426,13 @@ actor GameLaunchSession {
                 // always leave its official file back in place.
                 return try files.filter { file in
                     guard file.backupURL.pathExtension != "bak" else { return false }
-                    if try LaunchFileStamp.read(at: file.originalURL) == nil { return true }
-                    return try LaunchFileStamp.read(at: file.backupURL) != nil
+                    if try GameLaunchDLLReplacement.stamp(at: file.originalURL) == nil { return true }
+                    return try GameLaunchDLLReplacement.stamp(at: file.backupURL) != nil
                 }
             }
         }.value
+        optiScalerActive = false
+        legacyNGXStaged = false
         activeStagedGameFiles = unresolved
         guard unresolved.isEmpty else {
             throw LaunchError.recoveryRequired(L10n.text("游戏文件校验失败：%@", unresolved[0].originalURL.path))
@@ -985,10 +1440,48 @@ actor GameLaunchSession {
         stagedGameLocation = nil
     }
 
+    /// The cleanup task owns its bookmark and write lease until restoration
+    /// finishes, even if cancellation ended the task that started the game.
+    private func restoreGameDLL() async throws {
+        guard let replacement = activeDLLReplacement else { return }
+        guard currentLaunchProcessID == nil || sessionProcessExited,
+              let lease = installationLease, lease.access == .install else {
+            throw LaunchError.recoveryRequired(L10n.text("请退出游戏后再修复文件"))
+        }
+        let work: (id: UUID, task: Task<Bool, Error>)
+        if let existing = dllRestorationTask {
+            work = existing
+        } else {
+            let task = Task.detached { [fileSystemRepository, wineRuntimeProvider, gameID] in
+                try await fileSystemRepository.withSecurityScopedAccess(replacement.location) { root, location in
+                    guard location.scope == .readWrite, lease.matches(root) else {
+                        throw LaunchError.permissionDenied(L10n.text("游戏目录授权尚未确认"))
+                    }
+                    try await wineRuntimeProvider.confirmGameStoppedForUpdate(gameID: gameID)
+                    return try await replacement.policy.restoreOfficial(root: root)
+                }
+            }
+            work = (UUID(), task)
+            dllRestorationTask = work
+        }
+        defer {
+            if dllRestorationTask?.id == work.id { dllRestorationTask = nil }
+        }
+        let restored = try await work.task.value
+        if dllRestorationTask?.id == work.id { activeDLLReplacement = nil }
+        if restored {
+            await logWriter.record(.init(
+                level: .info, module: "LaunchOrchestrator", eventName: "launch.compatibility_dll",
+                gameID: gameID, phase: "restore", result: "completed",
+                messageCode: "launch.compatibility_dll_restored_after_exit"
+            ))
+        }
+    }
+
     private func releasePrefixLease() async throws {
-        if !activeStagedGameFiles.isEmpty, Task.isCancelled {
+        if (activeDLLReplacement != nil || hasStagedFiles), Task.isCancelled {
             // Finishing the owned Wine session is required before restoring
-            // the staged files. A cancelled launch must not cancel the shutdown waiter.
+            // the DLL. A cancelled launch must not cancel the shutdown waiter.
             try await Task.detached { [self] in
                 try await releasePrefixLease()
             }.value
@@ -1024,6 +1517,7 @@ actor GameLaunchSession {
     }
 
     private func cancelAfterFailure() async -> LaunchResult {
+        endNetworkWindow()
         do {
             if let processID = currentLaunchProcessID { try await cleanup(processID: processID) }
             else { try await restoreAbortedLaunch() }
@@ -1036,7 +1530,7 @@ actor GameLaunchSession {
 
     private func restoreAbortedLaunch(failure: LaunchError? = nil) async throws {
         try await releasePrefixLease()
-
+        try await restoreGameDLL()
         try await restoreStagedGameFiles()
         if let launchRegistration {
             try await gameRegistry.finishAbortedLaunch(
@@ -1050,7 +1544,7 @@ actor GameLaunchSession {
 
     private func recordPreparationRecoveryIfNeeded(detail: String, failure: LaunchError? = nil) async {
         guard currentLaunchProcessID == nil || sessionProcessExited,
-              enteredLaunching || activePrefixLease != nil || !activeStagedGameFiles.isEmpty,
+              enteredLaunching || activePrefixLease != nil || activeDLLReplacement != nil || hasStagedFiles,
               let operationID = activeLaunchOperationID else { return }
         // Registry also retains an in-memory recovery fact when the durable
         // write fails. Keep its stable ID so that fact remains retryable.
@@ -1069,6 +1563,7 @@ actor GameLaunchSession {
     }
 
     private func failLaunch(gameID: String, error: LaunchError) async -> LaunchResult {
+        endNetworkWindow()
         // An unconfirmed cleanup must keep the launching state as a guard
         // against a second side effect. The process/scope facts remain owned
         // by this orchestrator until a later recovery operation can confirm
@@ -1131,6 +1626,11 @@ actor GameLaunchSession {
             // 退出等待已经返回：本会话的进程退出事实成立。后续的 wineserver 清理
             // 或状态提交失败都属于"进程已退出、清理未完成"，恢复入口据此允许重试。
             sessionProcessExited = true
+            // The process that owns the exclusive haptics bridge is gone;
+            // release it before prefix cleanup so a quick relaunch can
+            // re-acquire it instead of falling back to the plain audio stack.
+            releaseNativeDualSenseSession()
+            endNetworkWindow()
             let original = launchRegistration
             let reportFailure = !isCancellationRequested()
             let exit = reportFailure
@@ -1147,12 +1647,12 @@ actor GameLaunchSession {
                     startingFrom: original
                 )
                 // Standard sessions release their bookmark as soon as the
-                // exit is committed. Game file restoration retains it through cleanup.
-                if activeStagedGameFiles.isEmpty {
+                // exit is committed. DLL restoration retains it through cleanup.
+                if activeDLLReplacement == nil && !hasStagedFiles {
                     activeSecurityScopes.removeValue(forKey: processID)?.stop()
                 }
                 try await releasePrefixLease()
-
+                try await restoreGameDLL()
                 try await restoreStagedGameFiles()
                 activeSecurityScopes.removeValue(forKey: processID)?.stop()
                 if currentLaunchProcessID == processID {
@@ -1297,7 +1797,7 @@ actor GameLaunchSession {
                 }
             }
         }
-
+        try await restoreGameDLL()
         try await restoreStagedGameFiles()
         try await gameRegistry.retryProcessExitRecovery(recordID: recordID)
         if let processID = currentLaunchProcessID {
@@ -1307,23 +1807,36 @@ actor GameLaunchSession {
         endLaunchSession()
     }
 
-    /// A restarted launcher reconstructs restoration from the installation.
+    /// A restarted launcher reconstructs restoration from the installation's
+    /// saved snapshot, independently of the currently selected import.
     private func prepareGameFileRecovery() async throws {
         guard let game = await gameRegistry.getGame(by: gameID) else { return }
+        let support = await fileSystemRepository.appSupportDirectory()
         guard let location = game.location else { return }
         let access = try fileSystemRepository.acquireSecurityScopedAccess(location)
         defer { access.stop() }
+        let store = GameDLLReplacementStore(support: support)
         let pendingFiles = LaunchCompatibilityEnvironment.pendingGameFileRestorations(
             gameType: game.type, gameDirectory: access.url
         )
-        guard !pendingFiles.isEmpty else { return }
+        let pendingOpti = game.type == .zenlessZoneZero && OptiScalerDeployment.pending(access.url)
+        guard try store.hasWork(for: game, root: access.url) || !pendingFiles.isEmpty || pendingOpti else { return }
         guard access.resolvedLocation.scope == .readWrite,
               let lease = try installationLease ?? GameInstallationLease.acquireIfAvailable(at: access.url, access: .install),
               lease.access == .install, lease.matches(access.url) else {
             throw LaunchError.recoveryRequired(L10n.text("安装目录正在使用，退出使用该目录的游戏后重试"))
         }
+        let policy = try store.pendingRestoration(for: game, root: access.url)
+        guard policy != nil || !pendingFiles.isEmpty || pendingOpti else { return }
         installationLease = lease
-        if activeStagedGameFiles.isEmpty {
+        if activeDLLReplacement == nil, let policy {
+            activeDLLReplacement = .init(policy: policy, location: access.resolvedLocation)
+        }
+        if pendingOpti {
+            optiScalerActive = true
+            stagedGameLocation = access.resolvedLocation
+        }
+        if activeStagedGameFiles.isEmpty, !pendingFiles.isEmpty {
             activeStagedGameFiles = pendingFiles
             stagedGameLocation = access.resolvedLocation
         }

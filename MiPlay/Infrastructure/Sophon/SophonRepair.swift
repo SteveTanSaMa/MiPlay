@@ -11,11 +11,13 @@ nonisolated struct SophonRepairResult: Sendable {
 extension SophonInstaller {
     /// Repairs a verified list, never an entire build. MiPlay's leases cover every
     /// write, including when a caller retains the play/install lease for a final scan.
-    func repair(game: GameType, destination: URL, expectedVersion: String, paths: Set<String>,
+    func repair(game: GameType, region: GameClientRegion = .cn, destination: URL, expectedVersion: String, paths: Set<String>,
                 holding installationLease: GameInstallationLease? = nil,
                 progress: @escaping @Sendable (SophonProgress) async -> Void = { _ in }) async throws -> SophonRepairResult {
         guard !paths.isEmpty else { return .init(repairedFiles: [], downloadedBytes: 0) }
-        guard game.definition.contentCapabilities.sophonInstall else { throw SophonProtocolError.unsupported("此游戏暂不支持 Sophon 安装") }
+        guard region != .channel, game.contentCapabilities(for: region).sophonInstall else {
+            throw SophonProtocolError.unsupported("此客户端暂不支持 Sophon 修复")
+        }
         let root = try canonicalDestination(destination)
         try validateRoot(root)
         guard let lease = try installationLease ?? GameInstallationLease.acquireIfAvailable(at: root, access: .install),
@@ -41,11 +43,12 @@ extension SophonInstaller {
         }
         let config = try RepairFileStamp.at(root.appendingPathComponent("config.ini"))
         guard config != nil, try installedVersion(at: root) == expectedVersion else { throw Self.repairVersionError() }
-        try verifyMainlandInstallation(game: game, root: root, confirmedMainland: false,
-                                       repairingExecutable: paths.contains(game.definition.mainlandExecutableName))
-        let evidence = try repairEvidence(root: root, paths: paths, executable: game.definition.mainlandExecutableName)
+        let executable = SophonGameProfile.executable(for: game, region: region)
+        try verifyInstallation(game: game, region: region, root: root, confirmedMainland: false,
+                               repairingExecutable: paths.contains(executable))
+        let evidence = try repairEvidence(root: root, paths: paths, executable: executable)
         await progress(.init(fractionCompleted: nil, message: "正在获取官方游戏清单", bytesCompleted: 0, bytesTotal: nil))
-        let build = try await metadata.fetchBuild(for: game, audioLanguages: installedAudioLanguages(game: game, root: root))
+        let build = try await metadata.fetchBuild(for: game, region: region, audioLanguages: installedAudioLanguages(game: game, region: region, root: root))
         guard build.version == expectedVersion else { throw Self.repairVersionError() }
         let official = try await repairFiles(in: build, keys: keys)
         var plan: [(SophonFile, SophonCategory, RepairFileStamp?)] = []
@@ -102,7 +105,7 @@ extension SophonInstaller {
     }
 
     private static func repairVersionError() -> SophonProtocolError {
-        .unsupported("修复需要与已安装版本一致的国服清单，请先更新游戏")
+        .unsupported("修复需要与已安装版本一致的官方清单，请先更新游戏")
     }
     fileprivate nonisolated static func changedDuringRepair() -> SophonProtocolError {
         .corrupt("修复期间文件或安装目录已变化，请重新校验")

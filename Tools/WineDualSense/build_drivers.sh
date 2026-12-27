@@ -18,6 +18,17 @@ for patch_file in "$project_dir/Tools/WineAudio/follow-default-output.patch" \
                   "$tool_dir/native-dualsense-dinput-reports.patch"; do
     patch -d "$source_dir" -p1 -F 0 < "$patch_file"
 done
+git -C "$source_dir" apply "$tool_dir/native-dualsense-endpoint-lookup.patch"
+git -C "$source_dir" apply "$tool_dir/native-dualsense-control-retry.patch"
+git -C "$source_dir" apply "$tool_dir/native-dualsense-endpoint-count.patch"
+git -C "$source_dir" apply "$tool_dir/native-dualsense-pad-reconnect.patch"
+git -C "$source_dir" apply "$tool_dir/native-dualsense-pcm-handshake.patch"
+python3 "$tool_dir/test_control.py" --source-root "$source_dir"
+python3 "$tool_dir/test_reconnect.py" --source-root "$source_dir"
+python3 "$tool_dir/test_endpoint_enumeration.py"
+clang -fsanitize=address,undefined "$tool_dir/test_standby.c" -framework CoreAudio \
+    -framework AudioToolbox -framework CoreFoundation -o "$work_dir/test_standby"
+"$work_dir/test_standby"
 
 sdl_include="${MIPLAY_SDL2_INCLUDE:-/opt/homebrew/opt/sdl2/include/SDL2}"
 if [[ ! -f "$sdl_include/SDL.h" ]]; then

@@ -70,8 +70,8 @@ extension TaskScheduler {
         }
     }
 
-    internal func commit(_ task: ScheduledTask) async throws {
-        try await persist(task)
+    internal func commit(_ task: ScheduledTask, verify: Bool = true) async throws {
+        try await persist(task, verify: verify)
         tasks[task.id] = task
         emit(task, persistence: .committed)
     }
@@ -90,8 +90,8 @@ extension TaskScheduler {
         task.error = detail
         task.recovery = L10n.text("请检查 AppData 恢复状态后重试")
         task.revision += 1
+        task.downloadProgress = nil
         tasks[taskID] = task
-        downloadProgressDetails.removeValue(forKey: taskID)
         emit(task, persistence: .recoveryRequired)
         await recordTaskEvent(
             task,
@@ -113,8 +113,9 @@ extension TaskScheduler {
     internal func gameLogContext(for task: ScheduledTask) async -> GameLogContext? {
         guard let gameID = task.gameId, let game = await gameRegistry.getGame(by: gameID) else { return nil }
         if task.type == .gameInstall {
-            // The built-in install operation downloads the mainland client.
-            return GameLogContext(gameID: game.id, gameType: game.type, region: .cn)
+            let region = task.context[ScheduledTask.sophonRegionContextKey]
+                .map { GameClientRegion(rawValue: $0) ?? .unknown } ?? .cn
+            return GameLogContext(gameID: game.id, gameType: game.type, region: region)
         }
         return GameLogContext.resolve(for: game, using: gameRegistry.fileSystemRepository)
     }
@@ -125,7 +126,8 @@ extension TaskScheduler {
         phase: String,
         result: String,
         errorCategory: String = "none",
-        messageCode: String
+        messageCode: String,
+        fields: [String: String] = [:]
     ) async {
         let scope: GameLogContext?
         if let current = GameLogContext.current, current.gameID == task.gameId { scope = current }
@@ -143,11 +145,12 @@ extension TaskScheduler {
             phase: phase,
             result: result,
             errorCategory: errorCategory,
-            messageCode: messageCode
+            messageCode: messageCode,
+            fields: fields
         ))
     }
 
-    internal func persist(_ task: ScheduledTask) async throws {
+    internal func persist(_ task: ScheduledTask, verify: Bool = true) async throws {
         do {
             let record = PersistedTaskRecord(
                 id: task.id.id,
@@ -166,13 +169,15 @@ extension TaskScheduler {
                 context: task.context,
                 resourceKeys: Array(resourceKeys(for: task)).sorted()
             )
-            try await persistenceStore.updateAppData { appData in
+            try await persistenceStore.updateAppData(verify: verify, preserveBackup: verify) { appData in
                 if let index = appData.taskHistory.firstIndex(where: { $0.id == record.id }) {
                     appData.taskHistory[index] = record
                 } else {
                     appData.taskHistory.append(record)
                 }
+                Self.pruneTaskHistory(&appData.taskHistory)
             }
+            guard verify else { return }
             let verified = try await persistenceStore.readAppData()
             guard let persisted = verified.taskHistory.first(where: { $0.id == record.id }),
                   persisted.status == record.status,
@@ -188,6 +193,18 @@ extension TaskScheduler {
         } catch {
             throw SchedulerError.persistenceFailed(error.localizedDescription)
         }
+    }
+
+    /// Terminal history is an audit convenience, not authoritative state.
+    /// Keeping thousands of records made every progress tick encode and write
+    /// several megabytes, which starved long installs.
+    private static func pruneTaskHistory(_ history: inout [PersistedTaskRecord]) {
+        let limit = 500
+        guard history.count > limit + 50 else { return }
+        let terminal = history.filter { $0.status != "pending" && $0.status != "running" }
+        guard terminal.count > limit else { return }
+        let keep = Set(terminal.suffix(limit).map(\.id))
+        history = history.filter { $0.status == "pending" || $0.status == "running" || keep.contains($0.id) }
     }
 
     internal func makeReceipt(_ task: ScheduledTask) -> TaskReceipt {
@@ -206,14 +223,7 @@ extension TaskScheduler {
         let event = TaskEvent(sequence: sequence, snapshot: task, persistence: persistence)
         eventContinuation?.yield(event)
         for continuation in eventSubscribers.values { continuation.yield(event) }
-        let localizedPhase = L10n.text(task.phaseDescription)
-        let progress = TaskProgress(
-            taskId: task.id,
-            phase: localizedPhase,
-            progress: task.progress,
-            statusText: localizedPhase,
-            download: downloadProgressDetails[task.id]
-        )
+        let progress = task.progressEvent
         progressContinuation?.yield(progress)
         for continuation in progressSubscribers.values { continuation.yield(progress) }
     }

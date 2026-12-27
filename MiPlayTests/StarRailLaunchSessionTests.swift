@@ -3,9 +3,9 @@ import XCTest
 @testable import MiPlay
 
 @MainActor extension MiPlayCoreTests {
-    func testStarRailSessionStagesBeforeLaunchAndRestoresAfterExitOrCancel() async throws {
+    func testStarRailSessionStagesBeforeNetworkAndRestoresAfterExitOrCancel() async throws {
         let externalPath = ProcessInfo.processInfo.environment["MIPLAY_EXFAT_TEST_ROOT"]
-        for scenario in ["normal", "cancel"] {
+        for scenario in ["normal", "cancel", "cancelBeforeSpawn", "networkFailure", "networkHelperExited"] {
             let directory = try makeTemporaryDirectory()
             defer { try? FileManager.default.removeItem(at: directory) }
             let installationParent = externalPath.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? directory
@@ -18,13 +18,19 @@ import XCTest
             let plugins = root.appendingPathComponent("StarRail_Data/Plugins/x86_64")
             try FileManager.default.createDirectory(at: plugins, withIntermediateDirectories: true)
             let pluginBytes: [String: Data] = [
+                "crashreport.exe": Data("official fixture crash reporter".utf8),
                 "vulkan-1.dll": Data("official fixture Vulkan loader".utf8)
             ]
+            let networkStarted = directory.appendingPathComponent("network-started")
+            let networkStop = directory.appendingPathComponent("network-stop")
             let childStarted = root.appendingPathComponent("child-started")
             let executable = Data("""
             game_directory=$(dirname "$0")
+            [ -f \(shellQuote(networkStarted.path)) ] || exit 61
+            [ ! -f "$game_directory/StarRail_Data/Plugins/x86_64/crashreport.exe" ] || exit 62
             [ ! -f "$game_directory/StarRail_Data/Plugins/x86_64/vulkan-1.dll" ] || exit 63
             printf '%s\\n' "$@" > "$game_directory/received-arguments"
+            printf '%s' "$MIPLAY_FIRST_FRAME_PATH" > "$game_directory/first-frame-path"
             printf ready > "$game_directory/child-started"
             while [ ! -f "$game_directory/exit-now" ]; do sleep 0.05; done
             exit 0
@@ -95,9 +101,63 @@ import XCTest
             let session = GameLaunchSession(gameID: game.id, preLaunchValidator: validator,
                 wineRuntimeProvider: wine, wineVersionManager: manager, processManager: process,
                 performanceOptionManager: PerformanceOptionManager(persistenceStore: store, logWriter: logger),
-                gameRegistry: registry, fileSystemRepository: fileSystem, logWriter: logger)
+                gameRegistry: registry, fileSystemRepository: fileSystem, logWriter: logger,
+                beginNetworkWindow: { gameName, policy in
+                    XCTAssertEqual(gameName, GameType.honkaiStarRail.displayName)
+                    XCTAssertEqual(policy, .standard)
+                    for name in pluginBytes.keys {
+                        guard !FileManager.default.fileExists(atPath: plugins.appendingPathComponent(name).path) else {
+                            throw CocoaError(.fileWriteFileExists)
+                        }
+                    }
+                    try Data("ready".utf8).write(to: networkStarted)
+                    if scenario == "cancelBeforeSpawn" { throw CancellationError() }
+                    if scenario == "networkFailure" { throw CocoaError(.userCancelled) }
+                    if scenario == "networkHelperExited" {
+                        throw GameLaunchNetworkWindow.PreparationError(
+                            evidence: .init(category: "processExitedAbnormally", exitCode: 1)
+                        )
+                    }
+                    return GameLaunchNetworkWindow.Window(stopPath: networkStop)
+                })
             do {
                 let result = await session.launch(game: game)
+                if scenario == "cancelBeforeSpawn" || scenario == "networkFailure" || scenario == "networkHelperExited" {
+                    guard case .failure(let failure) = result else {
+                        await session.cancelLaunch()
+                        return XCTFail("Rejected network preparation must prevent the game fixture from starting")
+                    }
+                    if scenario == "networkHelperExited" {
+                        guard case .networkPreparation(let detail) = failure else {
+                            return XCTFail("A failed network helper must not be reported as an exited game: \(failure)")
+                        }
+                        XCTAssertEqual(failure.recoveryKind, .networkPreparation)
+                        XCTAssertEqual(detail, L10n.text("断网启动准备失败，已请求恢复网络"))
+                        let logs = try await logger.exportLogs(forGameID: game.id)
+                        let records = try logs.split(separator: "\n").compactMap {
+                            try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+                        }
+                        let event = try XCTUnwrap(records.last { $0["eventName"] as? String == "launch.network_window" })
+                        XCTAssertEqual(event["result"] as? String, "failed")
+                        XCTAssertEqual(event["errorCategory"] as? String, "networkUnavailable")
+                        XCTAssertEqual((event["fields"] as? [String: String])?["exitCode"], "1")
+                        XCTAssertFalse(records.contains { $0["eventName"] as? String == "launch.process" })
+                    }
+                    if scenario == "cancelBeforeSpawn" {
+                        guard case .cancelled = failure else { return XCTFail("Expected a cancelled launch: \(failure)") }
+                    }
+                    let restored = await registry.getGame(by: game.id)
+                    XCTAssertEqual(restored?.state, .updateAvailable)
+                    XCTAssertEqual(restored?.lastLaunchRecoveryKind, failure.recoveryKind)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: childStarted.path))
+                    for (name, bytes) in pluginBytes {
+                        XCTAssertEqual(try Data(contentsOf: plugins.appendingPathComponent(name)), bytes)
+                    }
+                    XCTAssertNotNil(try GameInstallationLease.acquireIfAvailable(at: root, access: .install))
+                    let remainsActive = await session.hasActiveSession()
+                    XCTAssertFalse(remainsActive)
+                    continue
+                }
                 guard case .success = result else {
                     await session.cancelLaunch()
                     return XCTFail("Synthetic Star Rail launch failed: \(result)")
@@ -109,8 +169,10 @@ import XCTest
                 XCTAssertTrue(FileManager.default.fileExists(atPath: childStarted.path))
                 XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("received-arguments"), encoding: .utf8),
                                "-disable-gpu-skinning\n")
+                XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("first-frame-path"), encoding: .utf8),
+                               networkStop.deletingLastPathComponent().appendingPathComponent("first-frame").path)
                 XCTAssertEqual(LaunchCompatibilityEnvironment.pendingGameFileRestorations(gameType: .honkaiStarRail,
-                    gameDirectory: root).count, 1)
+                    gameDirectory: root).count, 2)
                 XCTAssertNil(try GameInstallationLease.acquireIfAvailable(at: root, access: .install))
                 if scenario == "cancel" { await session.cancelLaunch() }
                 else { try Data().write(to: root.appendingPathComponent("exit-now")) }
@@ -120,6 +182,7 @@ import XCTest
                 }
                 let remainsActive = await session.hasActiveSession()
                 XCTAssertFalse(remainsActive)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: networkStop.path))
                 for (name, bytes) in pluginBytes {
                     XCTAssertEqual(try Data(contentsOf: plugins.appendingPathComponent(name)), bytes)
                 }

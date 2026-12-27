@@ -6,7 +6,8 @@ import XCTest
         let cases: [(GameType, String, String, String, String, String)] = [
             (.genshinImpact, "GenshinImpact", "1Z8W5NHUQb", "hk4e_cn", "hk4e_global", "YuanShen.exe"),
             (.honkaiStarRail, "HonkaiStarRail", "64kMb5iAWu", "hkrpg_cn", "hkrpg_global", "StarRail.exe"),
-            (.zenlessZoneZero, "ZenlessZoneZero", "x6znKlJ0xK", "nap_cn", "nap_global", "ZenlessZoneZero.exe")
+            (.zenlessZoneZero, "ZenlessZoneZero", "x6znKlJ0xK", "nap_cn", "nap_global", "ZenlessZoneZero.exe"),
+            (.petitPlanet, "PetitPlanet", "ERYDdvf0w8", "hyg_cn", "hyg_global", "PetitPlanet.exe")
         ]
         for (game, persistedID, gameID, mainlandBiz, globalBiz, executable) in cases {
             XCTAssertEqual(game.rawValue, persistedID)
@@ -31,11 +32,11 @@ import XCTest
         func definition(globalBiz: String?) -> BuiltInGameDefinition {
             BuiltInGameDefinition(
                 displayName: "test", englishName: "test", settingsSidebarTitle: "test",
-                mainlandGameID: "test-cn", mainlandBiz: "test_cn", globalBiz: globalBiz,
+                mainlandGameID: "test-cn", mainlandBiz: "test_cn", globalGameID: nil, globalBiz: globalBiz,
                 requiresMainlandIdentityConfirmation: false,
                 contentCapabilities: .init(sophonInstall: false, sophonUpdate: false, sophonPredownload: false),
                 officialDownloadURL: nil, mainlandExecutableName: "test.exe",
-                executableNames: ["test.exe"], executableRelativePaths: ["test.exe"],
+                executableNames: ["test.exe"], executableRelativePaths: ["test.exe"], screenshotDirectoryName: "ScreenShot",
                 versionFileRelativePath: "config.ini", minimumDiskSpaceRequired: 0
             )
         }
@@ -56,8 +57,8 @@ import XCTest
         XCTAssertEqual(news.posts(in: .activity).map(\.id), ["new", "old", "older"])
     }
 
-    func testNewsMappingsAndResponseValidationForAllGames() throws {
-        for game in GameType.allCases {
+    func testHoYoPlayNewsMappingsAndResponseValidation() throws {
+        for game in [GameType.genshinImpact, .honkaiStarRail, .zenlessZoneZero] {
             let url = try HoYoPlayNewsProvider.endpoint(for: game)
             let queries = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
             XCTAssertEqual(queries?.first { $0.name == "game_id" }?.value, HoYoPlayNewsProvider.identity(for: game).id)
@@ -69,6 +70,40 @@ import XCTest
         }
         XCTAssertThrowsError(try HoYoPlayNewsProvider.decode(newsResponse(for: .genshinImpact), for: .honkaiStarRail))
         XCTAssertThrowsError(try HoYoPlayNewsProvider.decode(Data(#"{"retcode":-1,"data":null}"#.utf8), for: .genshinImpact))
+    }
+
+    func testPetitPlanetNewsReadsOfficialCommunityPostsWithoutACover() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try await makeScheduler()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let network = NetworkDownloadProvider(session: URLSession(configuration: configuration))
+        MockURLProtocol.configure { request in
+            if request.url?.host == "hyp-api.mihoyo.com" {
+                return .init(data: Data(#"{"retcode":0,"data":{"content":{"game":{"id":"ERYDdvf0w8","biz":"hyg_cn"}}}}"#.utf8))
+            }
+            guard let url = request.url, url.host == "bbs-api-static.miyoushe.com",
+                  url.path == "/painter/wapi/getNewsList",
+                  let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                  query.first(where: { $0.name == "gids" })?.value == "10",
+                  let category = query.first(where: { $0.name == "type" })?.value,
+                  ["1", "2", "3"].contains(category) else { return .init(data: Data(), statusCode: 400) }
+            let posts = category == "1"
+                ? #"{"retcode":0,"data":{"list":[{"post":{"post_id":"79139472","subject":"「连接测试」充值返还查询页现已上线","created_at":1792980011}}]}}"#
+                : #"{"retcode":0,"data":{"list":[]}}"#
+            return .init(data: Data(posts.utf8))
+        }
+        let provider = HoYoPlayNewsProvider(network: network, logger: fixture.logger, cacheDirectory: root)
+        let news = try await provider.fetchNews(for: .petitPlanet)
+        XCTAssertEqual(news.game, .petitPlanet)
+        XCTAssertTrue(news.banners.isEmpty)
+        XCTAssertEqual(news.posts.count, 1)
+        let post = try XCTUnwrap(news.posts(in: .announcement).first)
+        XCTAssertEqual(post.title, "「连接测试」充值返还查询页现已上线")
+        XCTAssertEqual(post.date, "10/26")
+        XCTAssertEqual(post.publishedAt, Date(timeIntervalSince1970: 1792980011))
+        XCTAssertEqual(post.link.absoluteString, "https://www.miyoushe.com/planet/article/79139472")
     }
 
     func testNewsRejectsUnsafeLinksAndToleratesEmptyContent() throws {
@@ -121,6 +156,23 @@ import XCTest
         count = await stale.fetchCount
         XCTAssertEqual(count, 1)
         XCTAssertEqual(refreshing.state, .ready)
+    }
+
+    func testPetitPlanetRefreshesFreshCommunityCacheForLauncherBanners() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try await makeScheduler()
+        let link = try XCTUnwrap(URL(string: "https://www.miyoushe.com/planet/article/1"))
+        let cached = GameNews(game: .petitPlanet, banners: [], posts: [
+            .init(id: "1", category: .info, title: "旧资讯", date: "12/01", link: link, publishedAt: Date())
+        ], fetchedAt: Date())
+        try JSONEncoder().encode(cached).write(to: root.appendingPathComponent("PetitPlanet-cn-zh-cn.json"))
+        let network = try makeMockNetwork(response: newsResponse(for: .petitPlanet))
+        let provider = HoYoPlayNewsProvider(network: network, logger: fixture.logger, cacheDirectory: root)
+        let model = GameNewsViewModel(provider: provider)
+        await model.load(for: .petitPlanet)
+        XCTAssertEqual(model.news?.banners.count, 1)
+        XCTAssertEqual(model.state, .ready)
     }
 
     func testOldGameRequestCannotOverwriteCurrentNews() async {

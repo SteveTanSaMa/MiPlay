@@ -81,7 +81,8 @@ struct OperationProgressPresentation: Equatable {
         if task.state == .pending { return .queued }
         if GameDownloadPresentation.isStopping(task) { return .stopping }
         switch task.phaseDescription {
-        case ScheduledTask.sophonWaitingForGameExitPhaseDescription, "等待游戏退出后安装": return .waiting
+        case ScheduledTask.sophonWaitingForGameExitPhaseDescription, ScheduledTask.sophonLowSpaceWaitingForGameExitPhaseDescription,
+             "等待游戏退出后安装": return .waiting
         default: return .working
         }
     }
@@ -135,9 +136,20 @@ struct GameDownloadMeterPresentation: Equatable {
 
     static func isTransferring(_ task: ScheduledTask, tick: TaskProgress?) -> Bool {
         guard task.state == .running,
+              !GameDownloadPresentation.isStopping(task),
               let bytes = transfer(for: task, tick: tick, phaseLabel: L10n.text(task.phaseDescription)),
               bytes.isTransferring else { return false }
         return bytes.totalBytes == 0 || bytes.bytesReceived < bytes.totalBytes
+    }
+
+    init?(launcherTask task: ScheduledTask, tick: TaskProgress?) {
+        guard !task.isClientConversion else { return nil }
+        if task.type == .gamePredownload {
+            guard GameDownloadPresentation.isActive(task) else { return nil }
+        } else {
+            guard Self.isTransferring(task, tick: tick) else { return nil }
+        }
+        self.init(task: task, tick: tick)
     }
 
     init(task: ScheduledTask, tick: TaskProgress? = nil) {
@@ -157,6 +169,8 @@ struct GameDownloadMeterPresentation: Equatable {
 
         switch task.state {
         case .pending: status = L10n.text("等待执行")
+        case .running where task.type == .gamePredownload && phase == .preparing:
+            status = phaseLabel
         case .running: status = phase == .downloading && fraction != nil ? nil : phase.status
         case .cancelled: status = L10n.text("已暂停")
         case .failed: status = L10n.text("下载失败")
@@ -190,7 +204,8 @@ struct GameDownloadMeterPresentation: Equatable {
         switch label {
         case L10n.text("正在暂停…"): return .pausing
         case L10n.text("正在清理"): return .cleaning
-        case L10n.text(ScheduledTask.sophonWaitingForGameExitPhaseDescription), L10n.text("等待游戏退出后安装"):
+        case L10n.text(ScheduledTask.sophonWaitingForGameExitPhaseDescription),
+             L10n.text(ScheduledTask.sophonLowSpaceWaitingForGameExitPhaseDescription), L10n.text("等待游戏退出后安装"):
             return .waiting
         case L10n.text("更新资源已就绪"), L10n.text("预下载资源已就绪"), L10n.text("预下载缓存已就绪，正式更新时将校验资源"):
             return .downloaded

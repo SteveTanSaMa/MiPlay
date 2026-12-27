@@ -13,23 +13,36 @@ nonisolated enum GameAppRegistration {
         var statusURL: URL
     }
 
+    /// Stable LaunchServices identifier for the signed per-game window bundle.
+    /// The window driver, the loader and the runtime identity probe all match
+    /// on this identifier, so it must be defined in one place.
+    static func windowBundleIdentifier(for gameType: GameType) -> String {
+        "dev.miplay.game.\(gameType.rawValue).window"
+    }
+
     static func gameWindowEnvironment(
         for gameType: GameType,
         executablePath: String,
         assetRootURL: URL,
-        usesCrossOverLoaderPaths: Bool = true
+        usesCrossOverLoaderPaths: Bool = true,
+        providesGameIdentity: Bool = true
     ) -> [String: String] {
+        // The executable path is the loader's process filter and is always
+        // required. Name and icon are only consumed by the branded window
+        // driver; loader-only drivers take both from the signed bundle.
         var environment = [
             "MIPLAY_GUI_GAME_EXECUTABLE": LaunchCompatibilityEnvironment.windowsPath(for: executablePath),
-            "MIPLAY_GUI_GAME_NAME": gameType.displayName,
         ]
+        if providesGameIdentity {
+            environment["MIPLAY_GUI_GAME_NAME"] = gameType.displayName
+            if let icon = GameIconAssets.resolvedURL(for: gameType, assetRootURL: assetRootURL) {
+                environment["MIPLAY_GUI_GAME_ICON"] = icon.path
+            }
+        }
         if usesCrossOverLoaderPaths {
             // An empty value enables guest-named links in the CrossOver
             // loader without adding DLL search directories.
             environment["WINEDLLPATH"] = ""
-        }
-        if let icon = GameIconAssets.resolvedURL(for: gameType, assetRootURL: assetRootURL) {
-            environment["MIPLAY_GUI_GAME_ICON"] = icon.path
         }
         return environment
     }
@@ -88,13 +101,20 @@ nonisolated enum GameAppRegistration {
             var plist = infoPlist
             let iconName = "AppIcon"
             let bundleIconURL = resourcesURL.appendingPathComponent("\(iconName).icns")
-            if let icon = GameIconAssets.resolvedURL(for: gameType, assetRootURL: assetRootURL) {
+            var iconData: Data?
+            if let icon = GameIconAssets.dockResolvedURL(for: gameType, assetRootURL: assetRootURL) {
+                let data = try Data(contentsOf: icon)
+                iconData = data
                 plist["CFBundleIconFile"] = iconName
-                let iconData = try Data(contentsOf: icon)
-                if (try? Data(contentsOf: bundleIconURL)) != iconData {
-                    try iconData.write(to: bundleIconURL, options: .atomic)
+                if (try? Data(contentsOf: bundleIconURL)) != data {
+                    try data.write(to: bundleIconURL, options: .atomic)
                 }
             }
+            // The bundle path and identifier are stable; the version is what
+            // tells LaunchServices/Dock that the artwork changed.
+            let version = GameIconAssets.bundleVersion(iconData: iconData, displayName: gameType.displayName)
+            plist["CFBundleVersion"] = version
+            plist["CFBundleShortVersionString"] = version
             let plistData = try PropertyListSerialization.data(
                 fromPropertyList: plist,
                 format: .xml,
@@ -128,7 +148,8 @@ nonisolated enum GameAppRegistration {
         let runtime = runtimeRootURL.appendingPathComponent("lib/wine/x86_64-unix")
         let loader = runtime.appendingPathComponent("wine")
         let ntdll = runtime.appendingPathComponent("ntdll.so")
-        guard fileManager.isExecutableFile(atPath: loader.path),
+        guard let icon = GameIconAssets.dockResolvedURL(for: gameType, assetRootURL: assetRootURL),
+              fileManager.isExecutableFile(atPath: loader.path),
               fileManager.fileExists(atPath: ntdll.path) else { return nil }
 
         let name = URL(fileURLWithPath: executablePath).lastPathComponent
@@ -148,19 +169,20 @@ nonisolated enum GameAppRegistration {
             try fileManager.createDirectory(at: macOS, withIntermediateDirectories: true)
             try fileManager.createDirectory(at: resources, withIntermediateDirectories: true)
             try fileManager.copyItem(at: loader, to: macOS.appendingPathComponent(name))
+            let iconData = try Data(contentsOf: icon)
+            try iconData.write(to: resources.appendingPathComponent("AppIcon.icns"), options: .atomic)
+            let version = GameIconAssets.bundleVersion(iconData: iconData, displayName: gameType.displayName)
 
-            var info: [String: String] = [
+            let info: [String: String] = [
                 "CFBundleExecutable": name,
-                "CFBundleIdentifier": "dev.miplay.game.\(gameType.rawValue).window",
+                "CFBundleIdentifier": windowBundleIdentifier(for: gameType),
                 "CFBundleName": gameType.displayName,
                 "CFBundleDisplayName": gameType.displayName,
+                "CFBundleIconFile": "AppIcon",
                 "CFBundlePackageType": "APPL",
-                "CFBundleVersion": "2",
+                "CFBundleVersion": version,
+                "CFBundleShortVersionString": version,
             ]
-            if let icon = GameIconAssets.resolvedURL(for: gameType, assetRootURL: assetRootURL) {
-                try fileManager.copyItem(at: icon, to: resources.appendingPathComponent("AppIcon.icns"))
-                info["CFBundleIconFile"] = "AppIcon"
-            }
             let infoData = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             try infoData.write(to: contents.appendingPathComponent("Info.plist"), options: .atomic)
 

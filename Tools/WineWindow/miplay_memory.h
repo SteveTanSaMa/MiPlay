@@ -535,7 +535,7 @@ static bool mm_initialize(id<MTLDevice> device)
     int pressure = 0; size_t pressure_size = sizeof(pressure);
     if (!sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &pressure_size, NULL, 0)) mm.pressure = (unsigned)pressure;
     NSDictionary *status = @{ @"version": @1, @"pid": @(mm.pid), @"session": [NSString stringWithUTF8String:mm.session], @"process_start_unix_ns": @(mm.process_start), @"active": @YES,
-        @"automatic_relief": @((BOOL)mm.automatic_enabled) };
+        @"page_size": @(getpagesize()), @"automatic_relief": @((BOOL)mm.automatic_enabled) };
     NSData *data = [NSJSONSerialization dataWithJSONObject:status options:0 error:NULL];
     int status_fd = mm_open_file("status.json", O_WRONLY | O_CREAT | O_EXCL);
     if (status_fd < 0) goto disabled;
@@ -543,7 +543,8 @@ static bool mm_initialize(id<MTLDevice> device)
     close(status_fd);
     if (!wrote_status) goto disabled;
     atomic_store_explicit(&mm_state_flag, 2, memory_order_release);
-    mm_log(@"start", @{ @"memory_source": @"TASK_VM_INFO.phys_footprint", @"frame_source": @"CAMetalDrawable.presentedTime", @"automatic_relief": @((BOOL)mm.automatic_enabled) });
+    mm_log(@"start", @{ @"memory_source": @"TASK_VM_INFO.phys_footprint", @"frame_source": @"CAMetalDrawable.presentedTime",
+                        @"page_size": @(getpagesize()), @"automatic_relief": @((BOOL)mm.automatic_enabled) });
     mm_tick();
     return true;
 disabled:

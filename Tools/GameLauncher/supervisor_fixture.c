@@ -13,7 +13,9 @@ static const char *const renderer_keys[] = {
     "VK_ICD_FILENAMES", "VKD3D_CONFIG_FILE", "DXVK_CONFIG_FILE",
     "MVK_CONFIG_LOG_LEVEL", "MallocSpaceEfficient", "GRAPHICS_BACKEND",
     "WFDXCOMPAT_RUNTIME_DIR", "D3DMETAL_RUNTIME_DIR", "D3DMETAL_UNIXLIB_DIR",
-    "D3DMETAL_UPSCALER_PROFILE", "D3DM_VENDOR_ID", "D3DM_DEVICE_ID", "WINEUSYNC"
+    "D3DMETAL_UPSCALER_PROFILE", "D3DM_VENDOR_ID", "D3DM_DEVICE_ID", "WINEUSYNC",
+    "METALSHARP_CROSSARCHITECTURE", "WINELOADERNOEXEC", "WINE_4K_PAGES", "WINE_LINUXHOST",
+    "CX_ALT_LOADER_SOCKET", "CX_X86_EMULATOR", "CX_GRAPHICS_BACKEND", "ACTIVE_GRAPHICS_BACKEND"
 };
 
 int main(int argc, char **argv) {
@@ -61,7 +63,7 @@ int main(int argc, char **argv) {
     if (mapped == MAP_FAILED) return 71;
     close(fd);
     const char *name = strrchr(argv[1], '/');
-    if (!getenv("MIPLAY_TEST_NAMED_LOADER")) setprogname(name ? name + 1 : argv[1]);
+    if (!getenv("MIPLAY_TEST_NAMED_LOADER") || !strcmp(getprogname(), "wine")) setprogname(name ? name + 1 : argv[1]);
     usleep((useconds_t)(strtod(argv[2], NULL) * 1000000));
     return atoi(argv[3]);
 }

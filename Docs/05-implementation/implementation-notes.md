@@ -3,6 +3,156 @@
 > Implementation Agent report for the frozen architecture contracts.
 > Source: Architecture Design -> implementation traceability
 
+
+## 2026-12-09 DLSS 帧生成检查
+
+- 用户实机观察：绝区零内 DLSS 只有超分辨率，没有帧生成；FSR 帧生成可用。检查确认这不是部署补丁损坏。
+- GPTK 的 `nvngx-on-metalfx.dll` 导出的是 NGX 通用 D3D11/D3D12 接口，但只承载超分辨率；二进制中没有 DLSSG/Frame Generation 相关实现。游戏目录里存在 NVIDIA 原生 `nvngx_dlssg.dll`、`sl.dlss_g.dll`，但 DLSS-G 需要 NVIDIA 光流/驱动路径，在当前 Wine/GPTK 环境不可用。
+- DXMT 的 `nvngx.cpp` 同样只实现 `NVNGX_FEATURE_SUPERSAMPLING`，没有帧生成 Evaluate 路径；研究文档也已注明这一点。FSR 帧生成由游戏原生 `amd_fidelityfx_framegeneration_dx12.dll` 执行，不依赖 NGX，所以可用。
+- “DLSS 兼容”设置只准备 vendor 扩展和超分接口，不包含 DLSS 帧生成。已修正设置页误导文案：不再让用户在绝区零中设置 DLSS 帧生成，改为提示使用 FSR 帧生成或 LSFG。
+- 若要在绝区零获得帧生成，请使用游戏内 FSR Frame Generation，或在 MiPlay 中开启 LSFG；不要期待当前 DLSS 兼容开关提供 DLSS-G。
+
+## 2026-12-09 Streamline NGX 签名兼容
+
+- 进一步确认：绝区零的 DLSS 帧生成走 Streamline；`sl.common.dll` 内含 `File '%S' does not have the secondary NVIDIA signature` 校验。Apple 的 `nvngx-on-metalfx` 只有 Apple 签名，因此 Streamline 拒绝加载 NGX core。
+- 游戏中 `Player.log` 启动时出现 `[streamline] error: Result::eErrorFeatureMissing`、`eErrorFeatureFailedToLoad`、`DLSS is not requested or failed to load`、`DLSSG is not requested or failed to load`；这是 Streamline 找不到可接受的 NGX core。
+- Streamline 的加载器还会打印 `NGXCore not found next to the application`，说明它优先在游戏 exe 旁边找 `nvngx.dll`。MiPlay 原来只把 Apple shim 部署到 prefix system32，因此补 `nvngx.dll`/`_nvngx.dll` 到游戏目录，并扩展签名补丁同时接受系统目录和游戏目录的路径。
+- 移植 Bridgeplay/NotProton 的 `ngx-signer-patch` 到 WineForge 11.22：patched `crypt32!CryptQueryObject` 与 `wintrust!WinVerifyTrust` 仅当 `NOTPROTON_NGX_SIGNER` 存在时，把对 `nvngx.dll`/`_nvngx.dll` 的校验重定向到游戏 exe 旁的 NVIDIA 签名模块（`sl.common.dll` 等）。
+- 兼容清单新增 `crypt32`/`wintrust` 角色；`GraphicsRuntimeDeployment` 成对替换 runtime builtin，`GameLaunchSession` 在 GPTK vendor 扩展启动时向游戏目录注入 Apple `nvngx` shim，并设置 `NOTPROTON_NGX_SIGNER=1`。游戏退出后恢复/删除。
+- 合成验证：`WinVerifyTrust` 探针对系统目录和游戏目录的 `nvngx.dll`，普通返回 `0x800b0100`，设置 `NOTPROTON_NGX_SIGNER=1` 后均返回 `0x00000000`。
+- 当前待验证：用户最近一次实机（12:27）的 `launch.log` 没有出现 `notproton_ngx_signer`，说明当次运行没有加载 patched `crypt32/wintrust` 或没有进入重定向；已加 `wineNGXSignerApplied` 日志字段，需重新构建/彻底重启 MiPlay 后再测。
+- 另：该次实机出现场景/人物纯黑但 UI 正常；先确认是否由 DLSS 选项/超分失败触发，修复 Streamline 后若仍黑，再单独隔离窗口 hidden title bar 与 DLSS 路径。
+## 2026-12-09 游戏窗口 hidden title bar
+
+- 参考 PlayCover 的 AKPlugin：游戏窗口在窗口化模式下使用 macOS hidden title bar，内容延伸到标题栏区域。
+- WineForge 窗口驱动新增 `wineforge-hidden-titlebar.patch`：仅当进程环境含 `MIPLAY_HIDDEN_TITLEBAR` 且窗口有标题栏时，给窗口加 `NSWindowStyleMaskFullSizeContentView`，设置 `titlebarAppearsTransparent`、`NSWindowTitleHidden`，清空 toolbar/title，并启用 `movable`/`movableByWindowBackground`。WineWindow 的属性 setters 会在游戏或 AppKit 修改这些属性时重新维持样式；不依赖窗口获得焦点，也不轮询重建标题栏。补丁保留 `.closable` 和 AppKit 的标准关闭按钮 action，不拦截红绿灯鼠标事件。
+- 只处理 titled（窗口化）窗口；全屏、无边框和弹出窗口保持原行为。`MIPLAY_HIDDEN_TITLEBAR=1` 由 `LaunchCompatibilityEnvironment.additionalEnvironment` 对所有游戏下发。
+- 重新构建 `RuntimeAssets/wine-window/wineforge-11.22-0.6.0.9/winemac.so`，SHA-256 为 `eea16bb0e26e552bd097cd12b701aad8b63bbe44b91e19599491cbe5b73b3e75`；脚本仍通过原版导出/依赖和严格签名校验。
+- 2026-12-11：hidden title bar 从创建/焦点时重套改为在 WineWindow 的 style/title/toolbar/movable setters 中维持，不轮询、不拦截鼠标，也不更改 `.closable` 或 AppKit 关闭按钮 action。WineForge 11.22 驱动重新构建并通过导出、依赖和签名校验；SHA-256 为 `55c85a0467f4875ffb9ebff100a4a426b0700bb57b094f08b6408643744170ef`。11.20/11.21 的对应原版 runtime 未安装，构建前的 stock 校验失败，因此这两份可选驱动尚未更新。
+- 2026-12-09 追加修复：全屏窗口虽然 styleMask 仍含 Titled，但不应应用 FullSizeContentView；否则游戏场景可能黑屏而 UI 叠加层正常。全屏保护仍保留。2026-12-11 重新向所有游戏下发 `MIPLAY_HIDDEN_TITLEBAR=1`；之前观察到的 ZZZ DLSS 场景黑屏尚未确认与窗口样式的因果，需在当前设置下复测。
+- 仍需真实游戏窗口目视验证标题栏视觉、红绿灯位置和拖动行为；全屏切换无回归后即可作为默认外观。
+
+## 2026-12-09 崩铁免密网络辅助
+
+- 每次启动崩铁都会因为 `GameLaunchNetworkWindow` 的启动网络窗口弹出管理员密码；原神/绝区零/PetitPlanet 不走该窗口。
+- 改为 YAAGL 同款方案：不再停用系统网络服务，而是由 helper 在 `/etc/hosts` 临时写入崩铁国服/国际服检查域名（`globaldp-prod-cn01.bhsr.com`、`globaldp-prod-os01.starrails.com`）到 `0.0.0.0`；首个有效呈现帧后立即移除，未收到首帧则最多保留 30 秒。只影响这两个域名，其他下载/同步/SSH 不受影响。
+- 新增一次性安装的免密辅助：将签名的 `GameNetworkHelper` 安装到 `/Library/PrivilegedHelperTools/dev.miplay.GameNetworkHelper`（root:wheel 0755），并写入 `/etc/sudoers.d/dev.miplay.network`，规则仅放行当前用户执行该固定路径 helper。安装时通过一次 `osascript` 管理员授权完成，不保存密码。
+- `GameLaunchNetworkWindow.begin` 优先用 `/usr/bin/sudo -n helper ...`；已安装且输出 `MIPLAY_OFFLINE_READY` 时直接使用，不再弹窗。未安装/校验失败/规则失效时回退原来的单次授权提示，行为不变。
+- helper 的 hosts 模式采用原子重写并保留文件权限/所有权，启动时清理上次崩溃遗留的标记块；参数只接受两个已知崩铁域名。
+- 设置页的崩铁详情新增「免密启动辅助」安装/重新安装入口；安装后按原 helper 的 SHA-256 与 root 所有权校验，App 更新后 helper 变化会显示未安装并可重装。
+- 验证：原生 helper 28 项测试通过，包含双区域名同时屏蔽、首帧恢复、超时恢复、未知域名拒绝和遗留标记清理；Swift 侧域名策略/首帧路径/免密参数测试通过。
+- 安全边界：sudoers 只放行当前用户执行该固定路径 helper（参数通配），helper 自身校验参数/路径；密码不进入 App 或配置。
+
+## 2026-12-09 崩铁登录界面网络失败
+
+- 现场：HSR 已正常进入登录界面，但游戏内反复报网络错误；`Player.log` 是 `Curl error 7: Failed to connect to 127.0.0.1 port 7892: Connection refused`。
+- 根因：MiPlay 从 Xcode/开发 shell 继承了 `HTTP_PROXY` / `HTTPS_PROXY` 等变量，值为已停止的本地代理 `127.0.0.1:7892`；Wine 和游戏 libcurl 原样继承，导致登录请求全部打到不存在的代理。macOS 系统代理实际是关闭的。
+- 修复：`ProcessManager.filteredChildEnvironment` 清除继承的 HTTP/HTTPS/ALL/NO/SOCKS 代理键；`GameLauncher` 将代理键纳入 controlled runtime keys，清除 LaunchServices 叠加回父进程的代理；调用方显式传入的代理仍可通过 allowlist 保留。
+- 回归：新增代理污染场景，验证 direct spawn 与 GameLauncher 两条路径都会把继承的 `127.0.0.1:7892` 清除；定向测试通过。正在运行的游戏需要重启才能使用新环境。
+
+## 2026-12-08 兼容 DLL 替换默认恢复开启
+
+- 用户确认：早期版本默认启用「启动时替换兼容 DLL」，因为当时使用 YAAGL 修改过的 CrossOver Wine，不需要社区 DLL；后续因该 Wine 自带兼容性修改而关闭了默认替换。
+- 当前固定 WineForge 11.22 没有 YAAGL 的兼容性修改；原神 7.2、绝区零 3.4、PetitPlanet 均需在启动时用社区早期版 `mhypbase.dll` 替换官方 DLL 才能避开反作弊/驱动错误。用户已在这三款游戏中实机启动成功。
+- 恢复 `PerGameSettings.compatibilityDLLReplacementEnabled` 默认开启（包括旧 JSON 缺省值），导入兼容 DLL 时自动开启该游戏的开关；没有导入 DLL 时不发生替换，仍按原方式启动。界面说明同步更新。
+- 保留导入/移除、官方文件备份、退出恢复和独占锁逻辑。新增持久化默认值回归断言。
+- 这也修正了此前把原神失败归因于云端参数/WineForge 版本的判断：云端参数仍保留，但真正让三款游戏跑起来的是兼容 DLL 替换。
+
+## 2026-12-08 绝区零 GPTK 组件被 Finder 元数据判坏
+
+- 现象：绝区零启动失败，`AppData.lastLaunchFailure` 为「图形组件无效：组件清单或文件校验不一致，请重新导入」，`lastLaunchRecoveryKind=graphicsComponents`；启动在图形组件校验阶段终止，尚未进入游戏进程。
+- 根因：GPTK 组件目录（及其 `wine/` 子目录）被 Finder 写入 `.DS_Store`。`GraphicsComponentStore.inventory` 原先会递归收录目录内所有普通文件，`.DS_Store` 出现在清单之外，导致 manifest 哈希不一致。实测同一目录删除元数据后旧逻辑可恢复；Finder 打开目录后会再次写入，因此不能靠一次性删除解决。
+- 修复：`inventory` 显式忽略 `.DS_Store`（组件清单与框架 inventory 共用同一逻辑）。用户手动导入的组件无需重新导入。
+- 验证：新增 `testGraphicsStoreIgnoresFinderMetadataInInstalledComponent`；对现场 GPTK 组件（含重新生成的 `.DS_Store`）用生产 store 代码重新校验，返回 `VALID GPTK / D3DMetal 4.0b3`。构建通过，相关测试通过。
+- 注意：已在运行的旧二进制不会自动获得此修复；需要重新构建/启动 MiPlay。
+
+## 2026-12-08 原神 7.2.0 WDFLDR 启动失败与 Steam 存根云端参数
+
+- 现场：原神 7.2.0 启动后约 2 秒退出，退出码 5；`launch.log` 为 `err:module:import_dll Library WDFLDR.SYS ... HoYoKProtect.sys` → `ZwLoadDriver ... c0000142` → `initDriver Failed: Error [4,1114,0]`，`AppData.lastLaunchFailure` 与 `driverError.log` 一致。预检、WineForge 11.22、DXMT 和 Steam 存根 staging 均正常，失败发生在反作弊驱动加载。
+- 隔离验证：以 APFS 克隆的原神 prefix 和真实游戏目录，分别用 WineForge 11.22 与 CrossOver 26.3 的 Wine 11.0 启动。WineForge 下 Steam 存根仍加载 HoYoKProtect 并失败；同一 prefix 改用 CrossOver Wine 11.0 可启动到游戏进程；在 WineForge 下把原神云端参数 `-platform_type CLOUD_THIRD_PARTY_PC -is_cloud 1` 经 Steam 存根转发给 `YuanShen.exe`，也不再出现 WDFLDR 错误（图形阶段因隔离 runtime 未部署 DXMT 而失败，符合预期）。证明这是 WineForge 11.22 的驱动加载差异，不是游戏文件或 prefix 授权问题。
+- 修复：`LaunchCompatibilityEnvironment.launchInvocation` 的 `.steamStub` 路径现在把 `directLaunchArguments` 追加到游戏 exe 参数之后再交给存根。原神因此获得云端参数；绝区零的该参数为空，调用保持不变。更新 `WineSchedulerTests` 的原神调用断言。
+- 验证：Debug arm64 构建通过；针对性的原神启动调用测试通过。没有改动 WineForge 运行时或游戏文件；隔离测试的 prefix 和 Wine 进程均已清理，未操作正在运行的 MiPlay/游戏。
+- **后续修正（2026-12-08 晚）**：云端参数并不足以让实际 DXMT 路径绕过 WDFLDR；用户在三款 WineForge 游戏中用社区兼容 `mhypbase.dll` 替换后成功启动。云端参数保留，但本节的“修复”结论以兼容 DLL 替换为准。
+
+## 2026-12-07 窗口身份验证、图标缓存失效与 WineForge 焦点对齐
+
+- 诊断：窗口/全屏优化按 Wine 版本分叉。CrossOver 驱动含游戏名/图标 branding、首帧与内存诊断；WineForge 驱动只有无边框补丁，`MIPLAY_GUI_GAME_NAME`/`MIPLAY_GUI_GAME_ICON` 从未被读取，最小化 Dock 缩略图和图标圆角处理也只在 CrossOver。无边框整屏同样只在 WineForge 且要求刘海屏；CrossOver 仍走原生全屏 Space。清单新增 `windowRegistration.providesGameIdentity`（WineForge 为 `false`），Swift 只在驱动支持时下发名称/图标，避免死配置。
+- 图标身份：`prepareAppBundle` 与 `prepareGameWindowBundle` 的 `CFBundleVersion`/`CFBundleShortVersionString` 改为图标内容 + 游戏名的 SHA-256 派生值（`GameIconAssets.bundleVersion`）。bundle 路径与标识稳定，版本变化才能让 LaunchServices/程序坞丢弃旧图标。图标分成两份：主界面继续用 `display.icon` 原始方图（`GameIcons/<GameType>.icns`）；游戏 `.app`（Dock/Finder）另取官方 `display.shortcut`（多尺寸 ICO，256×256，回退 `display.icon`）完整放进 macOS 标准圆角网格（1024 画布、824 内容、R=185，不再额外放大），缓存到 `GameIcons/Dock/v2/<GameType>.icns`。`GameAppRegistration` 的 bundle 图标改用 `dockResolvedURL`，`LibraryViewModel` 仍用 `resolvedURL`。
+- 运行时验证：新增 `ApplicationLauncher.gameWindowIdentity(for:)`（按 `dev.miplay.game.<Game>.window` 查询运行中的应用）与 `GameLaunchSession.startWindowIdentityProbe`。游戏进程启动后最多轮询 30 秒记录 `launch.game_window_identity`（命中带 bundle/pid/active，超时记录缺失），不改变启动结果；新增日志字段白名单。用于确认 loader 是否真的让 Wine 进程进入了签名 `GameWindow.app`。
+- WineForge 焦点对齐：新增 `Tools/WineWindow/focus-reconcile.patch`（CrossOver 与 WineForge 共用），在 `windowDidResignKey` 和 `applicationDidBecomeActive` 后，仅当签名游戏窗口进程活跃且当前没有 key window 时，把最前面的游戏窗口重新设为 key，让 Wine 补发焦点；真正切到别的应用时 `NSApp.active` 为假，不会被抢回。`build_wineforge_driver.sh` 在无边框补丁之后、`build_driver.sh` 在既有补丁之后应用该补丁。
+- 构建与验证：用官方 WineForge 0.6.0.9 DMG 还原原版 runtime（`ntdll.so`/`win32u.so`/`wine`/`winemac.so` 哈希与清单一致），按带补丁流程重建 `winemac.so`（438592 → 438608 字节，SHA-256 `4c7dcd6e…` → `c9896f19…`），导出/依赖校验通过。Swift Debug arm64 构建通过；636 项测试 1 项失败，失败项为既有 WIP 的 `testPerGameDLLSelectionKeepsOfficialPreflightAndRestoresAfterRemoval`（`PreLaunchValidator` + `GameLaunchDLLReplacement`，与本次改动无关），新增和调整的窗口身份与图标版本测试全部通过。
+- 待办与实机：CrossOver 驱动尚未应用同一焦点对齐；无边框仅刘海屏生效；CrossOver 尚无边框；焦点对齐必须在真实游戏中复测后再判断收益。
+
+## 2026-12-02 绝区零 3.4 语音分包缺失导致无法启动与修复
+
+- 用户完成 3.4.0 更新后无法启动，完整性检查报告 58 个 Cn 语音 pck 缺失，修复又报“本地与官方清单不匹配”。检查发现 3.4.0 官方分支把每个语音包拆成独立音频分类（matching_field 为 zh-cn-10100、zh-cn-10101 等，共 58 个），而 SophonMetadataClient 只选择 matching_field 恰好等于 zh-cn 的分类，漏掉了这些分包。
+- 由此产生的连锁反应：更新清单只包含汇总的 Audio_Chinese_pkg_version，不包含各 pck；差分删除清单把旧 pck 当作已移除而删除；完成后 Audio_Chinese_pkg_version 仍列出这些文件，完整性检查判定缺失；修复时官方清单也被同样的过滤漏掉，所以无法下载缺失文件。
+- 修复方式是仅对 CATEGORY_TYPE_AUDIO 接受“语言代码 + 数值后缀”的分类；仍排除 en-us-10100、zh-cn-extra 等非当前语言或非数值字段。资源类型分类和完整清单语义保持不变。
+- 已用修复后的构建对真实安装执行一次修复：58 个文件、2,615,345,086 字节下载完成；随后完整性校验 13,636/13,636 文件通过，0 缺失、0 损坏，新增文件按需重新计算 2.6 GB。修复耗时约 23 分钟，主要受官方 CDN 下载速度限制（约 1.8 MB/s），不是本地校验开销。
+- 新增音频子分类归属回归测试，覆盖 zh-cn、zh-cn-10100、en-us-10100、zh-cn-extra 和空后缀；构建与相关 Sophon 更新/修复测试通过。真实修复未改动其他游戏或配置。
+
+## 2026-12-02 分批安装性能：逐文件全量落盘与重复校验
+
+- 用户实测 3.3.0→3.4.0 共 1461 个操作、目标内容约 5.8 GB，分批安装阶段约 33 分钟只完成 348 个文件后仍然很慢；官方启动器同版本通常 6–7 分钟。对运行中的 MiPlay 进程采样 3 秒，更新线程约七成样本停在 TaskScheduler.phase → commit → PersistenceStore.updateAppData → JSONEncoder 编码、写盘和回读校验，而不是文件内容处理。
+- 旧进度文本包含“已安装 x/y 个文件”，文件号一变就被视为阶段变化，于是每个文件都写一次完整 AppData（当时约 7.4 MB，其中游戏书签约 4 MB），并附加编码后解码、JSON 合法性检查、备份复制和写后读回校验。官方启动器按批次更新进度，不会逐文件重写应用状态。
+- 现在同一阶段的数字计数不再触发落盘：游戏安装/更新进度最多每 5 秒或阶段语义变化时落盘一次；进度 tick 跳过写后读回、JSON 合法性和备份复制，阶段变化与终态仍完整校验。终态任务历史只保留最近 500 条，减少持续增长的状态体积。
+- 提交单个文件时原本会对暂存新文件和旧文件各重复做多次全量 MD5：安装循环校验一次、提交前再校验一次、旧文件移入备份前再校验一次，差分还会在应用前后各读一次旧源。现在循环内把已校验文件的元数据戳传入提交，重命名只改变 ctime，因此用忽略 ctime 的内容戳即可证明内容未变；差分应用后也以旧源元数据比对替代第二次全量读取。运行时释放不再需要的旧源不再对其重新计算 MD5。
+- 缓存清理和旧源释放原先每个文件都对已完成操作做一次线性扫描，其中待处理对象查找还退化为 O(n²)。现在每 8 个文件执行一次清理，待处理差分对象先建立索引；崩溃恢复的独立提交仍立即持久化日志。
+- 提交热路径不再为每个文件写两次 journal：循环内保留提交前的写入意图，完成记录由下一个文件的写前日志带出；若在此窗口内崩溃，恢复逻辑会依据 activeIndex 核对已发布目标并补齐计数。恢复入口仍会立即保存完成记录。
+- 定向回归：7 项分批安装/恢复/空间压力、6 项调度持久化与新增收据复用测试全部通过；全量测试结果见构建输出。真实 3.4.0 更新需在停止旧构建、改用本次构建后续装后复测实际耗时。
+
+## 2026-12-02 绝区零更新扫描与完整性校验提速
+
+- 现场日志显示绝区零 3.3.0→3.4.0 的正式更新任务在 16 分钟内只产生扫描进度 tick，随后被用户暂停；同一目录的完整性校验已有 12,964/12,971 个文件命中收据，只有 7 个文件状态不一致。更新前的预扫描仍是单线程逐文件读取，并且每个“已检查 x/y 个文件”的计数变化都会触发一次全量 AppData 落盘（写后再读校验），因此界面进度长时间停在同一阶段。
+- 更新后的最终校验原本重新对全部 12,892 个目标文件和约 91 GB 内容做 MD5，进度只按每 50 个文件推进；这是“进度最后卡住”的主要来源之一。手动完整性检查还会强制 forceFullScan，即使没有变化也重读全量文件。
+- InstalledPackageIntegrityVerifier 新增只读的已安装证据：读取当前 config.ini、全部 *_pkg_version 及上次成功收据，用 lstat 元数据确认文件未变，并据此复用已安装清单 MD5。更新预扫描、差分源选择、最终校验和更新收据播种共用该证据；只有真正新增、损坏或元数据变化的文件才读取内容。
+- 更新预扫描改为按卷共享读取窗口的并行扫描；最终校验优先使用安装时记录的元数据戳，其次使用已安装收据，最后才回退 MD5。更新完成后以本次实际验证过的文件戳播种新版本收据，避免下次启动或手动校验再次全量读取。
+- 手动完整性检查不再强制全扫，仍以“清单摘要 + 文件元数据”绑定收据；文件元数据变化时照常重新计算。
+- 进度落盘节流改为忽略描述中的数字计数：同一阶段内每 1 秒最多落盘一次，阶段语义变化仍立即落盘；task.phase 日志新增 phaseDescription，后续可直接看到扫描/校验阶段文本。
+- 定向回归：新增更新预扫描复用收据（文件设为不可读仍成功）、播种收据后完整性校验 0 哈希 3 命中；另运行 9 项 Sophon 更新/校验与 6 项调度/完整性回归，全部通过。Debug arm64 构建成功。真实 3.3.0→3.4.0 更新仍需在用户环境重试确认下载、安装与提交耗时；本轮未改动真实游戏文件。
+
+## 2026-11-19 按游戏复用启动兼容 DLL
+
+- 三款游戏的「游戏详情」均提供「兼容 DLL」导入／移除入口，只接受用户提供的 x64 `mhypbase.dll`。各游戏独立选择，导入副本按 SHA-256 保存在 `GameCompatibility/<game>/imports`，不随应用分发 DLL。
+- 启动先恢复上次未完成的替换，再执行官方文件完整性校验。校验通过后按当前 `pkg_version` 的大小和 MD5 确认原文件，创建按内容哈希区分的官方备份，保存恢复记录，最后原子替换。游戏更新后重新绑定当前官方文件，无需硬编码游戏版本。
+- 替换期间持有安装目录的独占锁。正常退出、启动失败和取消后，先确认游戏 Wine 环境已停止，再恢复官方 DLL。异常中断的记录可在恢复会话或下次启动时继续处理；移除或更换导入选择不会删除待恢复记录及官方备份。
+- 恢复记录按游戏和安装目录分别保存，不覆盖无法识别的文件。旧绝区零 3.3.0 配置在已知哈希匹配时自动迁移，其余游戏需分别导入。设置说明沿用延迟悬停提示，新增文本覆盖中英日韩法。
+- 13 项定向回归通过，包含三游戏在外置 exFAT 临时目录中的校验／替换／恢复、旧配置迁移、跨版本备份和六种启动退出／取消／失败场景。真实 DLL 仅复制到临时夹具，Wine 使用本地测试脚本；未启动真实游戏，外置盘测试目录已清理。
+- 最终 Debug arm64 构建及全量测试通过，508 项中 493 项通过、15 项按环境条件跳过、0 失败；日志 `/tmp/miplay-reusable-dll-full.log`。未配置兼容 DLL 的普通启动和退出路径也通过既有回归。
+
+## 2026-11-14 原神退出死锁与绝区零 MSYNC 启动失败
+
+- 用户确认原神全屏窗口已可跨桌面拖动。现场保留的原神进程在 `output_log.txt` 中已执行 `QuitApplication`、`OnApplicationQuit` 与 shutdown，游戏窗口已消失，但 Windows 主线程仍等待；后台 helper 正在正常等待仍存活的游戏进程。
+- 此现象与 Wine Bug 59178 的退出线程池死锁吻合。回移上游 [e0e8166](https://github.com/wine-mirror/wine/commit/e0e8166da602c823b5039933de8a907461d09be2)：进入 DLL shutdown 后，不再等待已被结束的线程池回调。随包资源、固定源码构建方法、ABI 检查和隔离探针见 [Tools/WineExit](../../Tools/WineExit/README.md)。不依赖游戏窗口数量判断退出。
+- 补丁只在原版 PE `ntdll.dll` 和 Unix `ntdll.so` 哈希同时匹配当前固定 Wine 版本时部署到独立 runtime，纳入现有备份／恢复事务；不覆盖 prefix 的 ntdll，也不替换 Unix ntdll。启动日志新增 `wineExitModuleApplied`。已核对全部 1463 项导出与 516 项系统调用桩。
+- 独立 runtime／prefix 的合成程序稳定复现原版 DLL detach 永久等待；补丁版完成清理并退出。普通线程池等待、wineboot、cmd 与恢复原版后的启动均通过。此验证不替代真实游戏下一轮退出测试。
+- 绝区零连续重试失败，最新日志为 `msync_init Failed bootstrap_look_up ... msync`。之前在 prefix drain 和图形部署之后执行 WebView 注册表命令，会重新拉起不带 `WINEMSYNC` 的 utility server；游戏随后启用 MSYNC 并复用该 server，初始化失败。
+- 将 WebView 与崩铁 NV 注册表准备统一移到最终 prefix drain 之前。此后直到游戏启动不再运行 Wine 工具，避免重新创建同步模式不匹配的 server。崩铁图形组件完整性检查继续在部署后执行，缺少必需组件仍阻止启动。
+- 独立 stock Wine／prefix 的 MSYNC 对照通过：无 `WINEMSYNC` 的持久 server 与注册表查询成功，随后启用 `WINEMSYNC=1` 的 cmd 退出码为 1；仅关闭该 prefix 的 server 后，相同 cmd 退出码为 0，日志显示 MSYNC Mach port 初始化成功。测试最后已清理临时环境。
+- Debug arm64 构建与 12 项定向回归通过，覆盖三游戏准备顺序、注册表／drain 失败阻断、原版 PE 和 Unix 双哈希门槛、DXMT／GPTK 重复部署与恢复，以及日志字段导出。测试使用独立派生目录、临时 runtime 和 prefix，未改变现场的游戏环境。
+
+## 2026-11-14 移除原神与星穹铁道的帧率解锁
+
+- 根据用户要求，删除通用设置的解锁帧率入口、ViewModel 修改接口、全局 `fpsUnlock` 字段及原神／星穹铁道的 `fps_unlock` 性能选项定义。
+- 核查发现此前开关尚未接入实际解锁工具，启动参数和环境变量中没有解帧操作。旧配置中的全局字段在解码时忽略，每游戏 DTO 在读写时移除，无法通过历史启用状态恢复选项。
+- 保留其他性能设置与游戏原生帧率选项。LSFG 属于单独的插帧设置，其配置继续保留。
+- Debug arm64 构建及 7 项定向回归通过，覆盖历史启用配置、读写清理、拒绝重新启用、其他设置持久化和 LSFG 配置保留。
+
+## 2026-11-14 游戏退出、Dock 身份与全屏窗口
+
+- 游戏启动 bundle 改为 `LSUIElement` 后台代理，实际持有窗口的 Wine 进程负责可见游戏图标。辅助进程继续监督会话；原神通过 Steam 存根创建的脱离父子链进程也需要被监督，不能只把 helper `exec` 成 Wine。
+- 隔离 LaunchServices 实测中，握手拿到后台 helper PID，`NSWorkspace` 则返回实际窗口的 Wine PID；运行应用列表中只有后者为 `.regular`，最终写入 `exit:0`。原生监督回归覆盖脱离父进程后的退出 0／7，以及同名不同文件、不同 loader 的拒绝匹配，四项通过。
+- `GameLauncher` 只接受当前隔离 runtime 的 loader、同用户、本次启动之后创建且映射了目标 PE 文件 inode 的游戏进程。确认已观察到的游戏退出并经过短暂重启缓冲后，关闭该 prefix 的 wineserver；未观察到游戏时保留原有等待路径。通过 kqueue 收集脱离父子链的游戏退出状态。
+- prefix 关闭后，额外清理同用户、同隔离 loader、工作目录位于该 prefix、已被 launchd 收养的 `winedevice.exe`。发信号前复核进程创建时间，避免误杀复用 PID 或其他游戏的 Wine。
+- 直接进程路径的日志收尾改为非阻塞读取已排队的数据，避免残留设备进程持有 stdout/stderr 导致退出等待无法完成。
+- 随包提供 [Wine 窗口补丁](../../Tools/WineWindow/README.md)，让普通无边框全屏窗口保持正常层级，通过 AppKit 隐藏菜单栏和 Dock。部署前核对固定 Wine 原驱动哈希，复用图形部署日志完成备份、退出还原和异常恢复；日志字段为 `wineWindowDriverApplied`。DXMT、GPTK 共用此路径。
+- 启动前统一写入 `AllowImmovableWindows=n` 与 `CursorClippingLocksWindows=n`，解除最大化／ClipCursor 状态下 Wine 对原生窗口移动的限制；不关闭鼠标范围限制。两项是固定兼容策略，复用现有注册表差异检查，不增加设置开关或每次重复写入。
+- 原版与补丁版的隔离窗口测试已确认：全屏窗口边界不变，层级从 26 降到 0，普通窗口仍为 0；实际游戏在调度中心跨桌面拖动尚需实机验证。此改动没有为游戏创建 macOS 原生全屏 Space。
+- 首轮定向 Swift 回归 16 项中 14 项通过，覆盖日志管道、大输出、取消／超时、驱动哈希门禁、DXMT／GPTK 部署和恢复。两项未修改的 Wine 下载调度测试仍超过固定 5 秒等待：模拟下载 32 个分块在当前主机上每块约 0.18～0.24 秒；首项在断言后完成。未将整套测试标记为通过。
+- 定稿后重新构建 Debug arm64，最终 11 项启动／设置回归全部通过，含握手授权、异常退出码、Wine 子进程等待、运行环境过滤、后台 bundle、窗口策略、管道后代和真实固定驱动的部署／恢复。
+- 再单独运行上述两项下载调度测试，仍触发相同 5 秒超时；保留原测试与超时设置，作为既有测试问题记录。构建产物中的 `GameLauncher`、`winemac.so` 已与仓库资源逐字节核对一致。
+- 新建临时 prefix 的 Steam／鼠标锁定探针卡在 Wine 输入设备及 PlugPlay 服务初始化，未进入测试 PE；因此不据此声称已验证真实游戏退出或拖动。已清理临时 Wine 副本，真实游戏需在重新构建后复测。
+
 ## 2026-10-07 退出原因误判修正（Codex）
 
 - 用户反馈：闪退与手动强制退出均显示反作弊不兼容。新增 GameExitDiagnostic 统一诊断，先判断真实信号或未知状态；驱动名必须和明确加载失败证据同条出现才显示可能的兼容问题。
@@ -84,7 +234,7 @@ Xcode 运行 MiPlay 时会注入 `MTL_DEBUG_LAYER=1`（Metal API Validation）�
 
 ### 5. 启动器 .app 官方图标
 
-- 新增 `GameIconProvider`（Infrastructure）：从 HoYoPlay（hyp-connect）官方接口 `getGames` 取图标 PNG（国服 `launcher_id=jGHBHlcOq1`、国际服 `VYTpXlbWo8`；按安装目录 `config.ini` 的 `uapc` 字段判定区服，原神额外回退到 `YuanShen.exe`），用 `sips` + `iconutil` 转 `.icns` 缓存到 `RuntimeAssets/GameIcons/<GameType>.icns`。
+- 新增 `GameIconProvider`（Infrastructure）：从 HoYoPlay（hyp-connect）官方接口 `getGames` 优先取 `display.shortcut` 的官方快捷方式 ICO（256×256，回退 `display.icon`；国服 `launcher_id=jGHBHlcOq1`、国际服 `VYTpXlbWo8`；按安装目录 `config.ini` 的 `uapc` 字段判定区服，原神额外回退到 `YuanShen.exe`），统一画进 macOS 标准圆角网格（1024 画布、824 内容、R=185、1.16 居中取景），再用 `sips` + `iconutil` 转 `.icns` 缓存到 `RuntimeAssets/GameIcons/v2/<GameType>.icns`。
 - `LaunchCompatibilityEnvironment.prepareAppBundle` 把缓存图标挂进 bundle（`CFBundleIconFile=AppIcon` + `Contents/Resources/AppIcon.icns`）；没有缓存时不写该键，保持无图标形态并在下次启动重试。
 - 应用启动时并行获取（不阻塞运行时准备）。实测：原神/绝区零各生成 1024×1024 `.icns`（日志 `icon.provisioned`，来源 PNG 17.5KB / 17.0KB）。
 - `LogWriter` 模块 allowlist 新增 `GameIconProvider`。
@@ -209,7 +359,7 @@ Codex 的退出诊断修正（`Docs/06-review/review-exit-diagnosis-2026-10-07.m
 - **通用设置区顺序**：「游戏运行」置顶，「语言」「更新」下移到其后（顺序：游戏运行 → 语言 → 更新 → 目录）。
 - **Wine 设置页「来源」显示仓库地址**：原来写死为「官方 GitHub」，现在显示 `https://github.com/yaagl/anime-game-wine`（可点击用浏览器打开）。地址来源为 `BuiltInWineVersions.officialSource.repositoryWebURL`（新增字段，唯一来源），并用 `testSourceRepositoryWebURLMatchesAPIEndpoint` 锁定它与下载用的 `apiEndpoint` 指向同一仓库（同一 host + 路径包含关系）。
 - **主界面侧栏改用官方游戏图标**：`GameSelectionRailView` 新增 `iconURLs: [GameType: URL]`，有缓存图标时用 56×56 圆角（R=16）图标渲染（选中描边加亮、hover/选中缩放），缺失时回退到原 SF Symbol + 黑玻璃面板；状态圆点与设置入口不变。
-- **图标补齐由 `LibraryViewModel` 驱动**（原先在 `MiPlayApp` 的启动 Task 里、依赖直接读 AppData）：`refreshGameIcons()` 为三款游戏都补齐缓存（未定位时按国服取图，与 `GameIconProvider` 兜底一致），`refreshGameIconURLs()` 只读本地缓存并更新 `gameIconURLs`。调用时机：启动准备（与 Wine/素材并行、不阻塞）、`locateGame`/`addGame` 之后（定位后立即生效，不必等下次启动）。图标仍缓存到应用数据目录 `RuntimeAssets/GameIcons/<GameType>.icns`，与打包游戏 `.app` 共用。
+- **图标补齐由 `LibraryViewModel` 驱动**（原先在 `MiPlayApp` 的启动 Task 里、依赖直接读 AppData）：`refreshGameIcons()` 为三款游戏都补齐缓存（未定位时按国服取图，与 `GameIconProvider` 兜底一致），`refreshGameIconURLs()` 只读本地缓存并更新 `gameIconURLs`。调用时机：启动准备（与 Wine/素材并行、不阻塞）、`locateGame`/`addGame` 之后（定位后立即生效，不必等下次启动）。主界面方图缓存到 `RuntimeAssets/GameIcons/<GameType>.icns`，Dock 圆角图缓存到 `RuntimeAssets/GameIcons/Dock/<GameType>.icns`，两者都由 `GameIconProvider` 一次补齐。
 - **验证**：`testCachedGameIconURLsListsOnlyExistingIcons`（临时目录 + 只认已存在文件）；离屏渲染截图 `QAArtifacts/GameIcons-20261008/rail-with-icons.png`（官方图标与回退两条路径并排）。`xcodebuild test` 135 tests / 0 failures。
 - **窗口焦点导致玻璃降级：已解决（保留液态玻璃）**（2026-10-08 起，2026-10-10 验证）：打开设置窗口后主窗口失去焦点，`.glassEffect` 会降级为暗淡毛玻璃。逐像素实测（`QAArtifacts/WindowFocusGlass-20261008`）：`.glassEffect(.clear…)`/`NSGlassEffectView(.clear)` 在该状态下与聚焦态平均差 18.46、最大 182；`NSVisualEffectView(.active)` 稳定但会失去液态玻璃。**决定保留液态玻璃**（用户指令："liquid glass 的视觉效果不可替代"）。现方案：`AppDelegate` 在设置窗口成为 main 时调用 `mainWindow.makeMain()` 让主窗口保留 **main**（设置窗口只持有 key）。2026-10-10 用几何精确探针复测：非 key **但保留 main** 时与聚焦态逐像素平均差 **0.00**、最大 **0**；既非 key 也非 main 时为 18.46/182 → 证明外观由 **main** 决定、key 只决定键盘输入，方案成立。此前改用 `NSVisualEffectView` 的替代实现已回退。
 - **设置打开瞬间的玻璃闪烁修复**（2026-11-07）：上条旧方案验证的是稳定状态，`didBecomeMain` 后异步 `makeMain()` 仍会产生短暂失活。设置改为 SwiftUI `UtilityWindow`，以原生 `NSPanel` 接收 key、始终不接管 main；移除异步夺回 main 的观察器。工具栏、菜单和 ⌘, 统一通过 `openWindow` 打开设置；保留当前 Space 激活、点击主窗口关闭设置、普通窗口层级和切出应用时仍显示设置。独立窗口实测记录到 `SwiftUI.AppKitPanel` 的 `canBecomeMain=false`、`canBecomeKey=true`，输入文本后主窗口 `main=true/key=false`、设置 `main=false/key=true`。保留原生 `.glassEffect`，不使用视觉替代；`appearsActive` / `materialActiveAppearance` 的试验未提供可靠的玻璃控制证据，未纳入实现。构建及 14 项相关测试通过。此次保证设置切换过程中不丢失 main；整个应用失活时仍遵循系统行为。验证产物：`/tmp/MiPlay-GlassPanel-20261107-tests.xcresult`、`/tmp/MiPlay-GlassFocus-20261107/utility-probe/events.jsonl`。
@@ -570,8 +720,9 @@ Executed 98 tests, with 0 failures
   theme 资源身份与版本，不包含 `selectedBackgroundGroupID` 或 hover 预览态。
 - 只有已持久化指纹与当前 API 集合不一致时才执行 diff 清理：删除不再属于当前集合的组，
   或资源身份已变化的组缓存；未变化组保留。指纹缺失/读取失败时不执行破坏性清理。
-- 用户切换背景组、hover 预览、预览失败/取消都不删除任何分组缓存；AppData 中旧的
-  `lastCachedBackgroundIds` 继续作为兼容诊断字段，不再作为选择或缓存失效依据。
+- `lastCachedBackgroundIds` 用于启动时恢复上次显示的本地素材。远程背景选择和缓存失效仍由 API 集合决定。
+- 背景检查在后台运行，主界面不等待下载或转码。新图片可用后立即切换，随后可切到已转码的视频；当前素材需要清理时，先保留可显示的本地副本，以便下载失败后继续使用。
+- 背景热切换在新图片解码完成或新视频首帧可显示后开始。旧画面保留在下层，约 0.22 秒淡入新画面后才移除旧层；减少动态效果开启时直接切换静图。
 
 ### I-2/I-3 背景 hover 预览与圆点
 
@@ -768,3 +919,75 @@ The Release verification above is an unsigned arm64 build/test run. A separate D
 ## 2026-10-09 背景几何局部回退
 
 恢复 BackgroundView 的固定 1280 × 688pt frame，移除新增 clipped。背景/视频/theme 的 -16pt 偏移是用户基于 720 总高度、隐藏 titlebar 和 688 内容区居中关系测得的补偿，保持不变。不得将该值作为无依据的装饰偏移清理。此回退仅涉及背景布局，详见 [原生 UI 审查修订](../03-ui/ui-native-review-2026-10-09.md)。
+
+## 2026-11-20 崩铁首帧恢复网络
+
+崩铁启动的临时断网窗口采用首个 Metal drawable 实际呈现信号来决定恢复时机。用户录像观察到绝区零的非黑首帧比 Metal HUD 出现迟约 0.7–0.8 秒，因此曾将最初的 1 秒延迟调整为 2 秒，为黑屏到 Logo 的过渡留出余量；该观察尚未在崩铁上验证。随后考虑网络服务恢复后本身需要重连，当前默认试用 0 秒延迟。DXMT 与 GPTK 共用 Wine 的 `WineMetalLayer`；通过 `addPresentedHandler:` 和有效的 `presentedTime` 记录首帧，不依赖 Metal HUD，不以获取 drawable 代替呈现成功。信号只由当前游戏的实际 PE 进程产生，并通过每次启动独立的临时路径传递。
+
+独立的网络辅助进程验证首帧标记后按策略请求恢复：默认立即请求恢复，有正延迟时开始一次性倒计时，后续帧不重置计时。没有有效信号时仍在确认断网后最多 30 秒请求恢复；取消或启动失败时立即请求恢复。恢复只重新启用本次禁用的网络服务。这里检测的是首次显示帧，不能判断帧内是否已经出现 Logo；与游戏 Logo 的实际时间关系需实机复测。
+
+原生隔离测试覆盖未呈现/丢弃帧、重复回调、信号写入失败重试，以及首帧延迟恢复、异常标记忽略、取消和超时恢复。测试后端不操作真实网络服务。
+
+首次接入验证：Xcode 全套 516 项中 501 项通过、15 项跳过、0 失败；网络辅助隔离测试 12 项、GameLauncher 测试 6 项及首帧测试 5 项（含真实原生 Metal 窗口）均通过。构建产物内的 Wine 窗口组件和启动器与源码资源一致，App 与原生组件通过严格签名验证。本轮未启动真实游戏或断开系统网络。
+
+延迟调整为 2 秒后：网络辅助 12 项隔离测试、Swift 网络窗口 4 项测试再次通过，Xcode 构建及 App 严格签名验证通过；授权提示的中英日韩法文本已同步更新。
+
+### 可复用断网启动组件
+
+断网启动由 `GameLaunchNetworkWindow` 统一负责，不绑定游戏名称、启动器路线或替换 DLL。`LaunchCompatibilityEnvironment.GameLaunchProfile.networkWindow` 选择策略：`nil` 表示无需断网，`.standard` 为最多 30 秒、收到首帧信号后立即请求恢复（0 秒延迟），也可配置 `Policy(maximumDurationSeconds: 45, firstFrameDelaySeconds: 1.5)`。目前仅崩铁使用 `.standard`；新游戏只需在启动配置中选择策略，会话无需新增游戏类型判断。
+
+组件封装系统授权、每次启动独立的控制目录、首帧环境变量和幂等停止请求。原生辅助接受 `--duration` 与 `--first-frame-delay`，总时限与首帧延迟各自有上限，取较早的恢复时点；授权提示随游戏名称和策略生成。取消、启动失败、游戏退出均请求恢复，App 异常退出后仍由独立辅助进程兜底。控制目录的清理时间跟随最大断网时长，避免自定义长时限时提前移除信号路径。
+
+授权等待期间取消时立即写入停止标记。迟到获准的辅助进程在新事务及禁用服务前检查停止请求，避免取消后短暂断网，同时仍恢复先前崩溃遗留的网络事务。原生命令行解析也会拒绝缺值参数，避免空指针崩溃。
+
+抽取后验证：Xcode 全套 520 项中 505 项通过、15 项跳过、0 失败，包含 8 项通用窗口测试、游戏配置和崩铁会话恢复；原生辅助 18 项隔离测试通过，覆盖自定义延迟、总时限优先、参数边界及取消时未尝试禁用网络。未执行真实断网或启动实际游戏。
+
+考虑到重新启用网络服务后还需要重连，默认首帧延迟现调整为 0 秒试用：收到有效呈现信号后立即请求恢复，不再额外等待；没有首帧信号仍最多断网 30 秒。Swift 策略与原生辅助均允许零延迟，负值及非有限值继续拒绝；原先的正延迟仍可按游戏策略配置。
+
+零延迟验证：19 项原生隔离测试、10 项相关 Swift 测试全部通过；App 构建和严格签名验证通过，打包的辅助组件确认接受零延迟。未实际断网或启动游戏。
+
+### 修复代理 TUN 环境下的离线确认
+
+14:32 与 14:33 的崩铁启动记录中，Wine 准备完成后网络辅助等待约 8 秒并报告 `prepare failed`，随后 `restored completed`；没有新的游戏进程创建记录，游戏启动日志仍是此前正常退出的会话。退出码 1 来自网络辅助授权命令，原先被错误归因为游戏异常退出，和首帧后的零延迟恢复没有直接关系。
+
+只读诊断发现，旧的公共 IP Reachability 判据经代理 TUN 虚拟路由仍显示可达，而 Network.framework 的全局路径监测识别的是实际 Wi-Fi 出口。离线确认现改用工作进程内的 `nw_path_monitor`，只有路径明确为 `unsatisfied` 且本次原启用的 SC 网络服务均已禁用才放行；未知、有可用路径或需要建立连接的状态不视为离线。继续保留 8 秒确认期限及失败回滚，并记录失败阶段、路径状态和服务禁用状态，避免仅有含混的退出码。
+
+网络准备失败以独立的 `PreparationError` 传递，用户提示与 `launch.network_window` 失败事件明确指出网络准备阶段；日志仅保留退出码等结构化证据，不传播授权命令的原始输出。取消、文件恢复和首帧零延迟策略保持原有行为。
+
+验证：24 项原生隔离测试通过；Xcode 全套 521 项中 506 项通过、15 项跳过、0 失败，包含网络辅助退出码 1 的归因、无实际游戏进程创建、日志字段以及启动文件恢复。App 与辅助组件严格签名验证通过，打包的辅助组件确认链接新的路径监测 API。仅执行只读网络诊断与隔离测试，未实际断网或启动游戏；当前代理环境下的真实启动需要重新构建后复测。
+
+### 崩铁 DualSense 视角持续上转的兼容配置
+
+运行中的崩铁在手柄平放、摇杆松开时持续向上转视角，用户断开手柄后停止，重连后恢复正常。异常期间通过非独占 IOHID 采集 10 秒原始输入：621 个 0x31 报告，右摇杆 Y 为 129–130，陀螺仪偏移很小。游戏使用 InControl 1.8.8 的 DirectInput，异常前为 USB 触觉桥接的 15 按钮设备，重连后是原始蓝牙的 14 按钮设备。通过已连接的 Wine server socket 执行仅查询的临时探针，确认恢复后的 HID/DirectInput 右摇杆居中，四个 XInput 槽位均未连接。没有向游戏或手柄发送输出，也没有关闭或重启游戏及 Wine 服务。
+
+初始异常的 Windows 侧输入值未保留，无法把具体故障直接归因于某个轴的转换；重连还绕过了桥接，因此恢复不能证明桥接本身已正常。采用已观察正常的兼容路径：`GameLaunchProfile.supportsNativeDualSenseHaptics` 对崩铁为 false，对原神和绝区零为 true。部署层在禁用时不会安装 USB 触觉桥接或占用全局蓝牙写入锁，继续使用常规 Wine 音频输出修复；崩铁保持原生 Sony 蓝牙输入，但暂不启用 MiPlay 的原生触觉桥接。修改仅影响后续启动，不替换运行中游戏的模块。
+
+另记录一个独立的热插拔隐患：`bt_pad_stop` 不释放设备 flock，锁直到最终 `bt_pad_destroy` 才释放；PnP 销毁异步，快速重连可能撞到旧锁后永久回退原始蓝牙路径。本轮未修改该锁机制，避免在尚未确认首次输入问题时掩盖模式切换。
+
+验证：构建、严格签名检查与 3 项针对性测试通过。以固定 Wine 原始模块的临时副本实测部署，确认崩铁策略关闭时不申请桥接、不替换 WineBus、仍部署普通音频修复；启用时 DXMT/GPTK 的匹配模块部署及恢复继续通过。游戏 PID 5039 与原有 Wine server 进程全程保持运行；没有更新运行中的实际模块，兼容配置从下一次启动生效。
+
+### 崩铁教学三角形按键的 DirectInput 兼容修复
+
+用户重建后，崩铁以 14 按钮原始蓝牙路径识别手柄并可切换输入模式，但教学界面要求三角形时无法继续；浏览器网页的手柄测试正常。网页只证明 macOS 输入正常，不能证明 Wine 的 DirectInput 按键映射和报告持续更新。
+
+本次启动日志出现 `dinput_device_get_property Unknown property <guid-0x0010>`，对应 `DIPROP_GETPORTDISPLAYNAME`。微软规定有效请求应返回 `S_FALSE`，此 Wine 版本却把它当作不支持的属性。[Microsoft GetProperty 文档](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ee417908(v=vs.85)) 明确列出该返回约定；[Proton #9900](https://github.com/ValveSoftware/Proton/issues/9900) 也记录了崩铁 InControl 的独立 DirectInput 映射差异与此属性有关。补丁保留属性头、大小及范围验证，修正返回契约。
+
+另一个输入报告链路问题来自 WineBus：成功的 Feature/Output 请求会关闭设备级蓝牙基础报告转换，之后原始 `0x31` 可能不再转为 DirectInput 使用的基础 `0x01`。修复放在 DirectInput 的读取缓冲中，仅匹配 Sony DualSense/Edge、完整 78 字节蓝牙 `0x31`、基础报告 ID 为 1 的设备，重排基础摇杆、扳机和按键后用原报告长度解码；已为 `0x01`、USB 64 字节、其它设备和短包不转换。原始 HID 其它客户端继续收到原始报告，不更改全局报告、输出或传感器数据。该链路与症状吻合，实际教学按键仍须实机复测。
+
+输入模块通过独立 `wineInputModuleURL` 部署，崩铁的 `requiresDInputCompatibility` 开启，与 `supportsNativeDualSenseHaptics` 分离。原神现有设备查找模块优先复用同一文件，避免重复部署。仅在原版 DLL 指纹匹配时应用，继续沿用部署日志和退出恢复机制；当前运行中的游戏不替换模块。
+
+验证：9 项 ASan/UBSan 输入报告与属性隔离测试通过；新 PE 的架构、5 个导出/序号和导入范围检查通过，仅 `dinput8.dll` 资源更新，其它触觉模块哈希不变。Xcode 全套 521 项中 509 项通过、12 项跳过、0 失败；App 严格签名和打包 DLL 哈希检查通过。
+
+额外使用临时 Wine 探针连接现有服务器，对旧／新 DLL 的共享属性入口做实际 ABI 对照：合法属性查询从 `DIERR_UNSUPPORTED` 变为 `S_FALSE`，错误结构大小为 `DIERR_INVALIDPARAM`，非设备范围继续 `DIERR_UNSUPPORTED`。探针仅创建系统鼠标元数据对象，没有 Acquire、读取输入或发送事件；当时手柄已断开，不能将此验证当成 Sony 三角形的实机确认。私有诊断副本仅更改 DOS stub 的 Wine builtin 标记以允许临时 native 加载，PE 头和所有节、导入／导出均未改变，实际构建资源保持原字节。游戏 PID 9201、原有服务器和正在运行环境的原版输入 DLL 均保留；修复需重新构建并在下次游戏启动时生效。
+
+用户准备好后，在同一旧版会话中完成两轮 10 秒非独占只读按键采样。第一轮原始 `0x31` Triangle 变化 87 次，DirectInput 同样 87 次（按下样本分别 163/164，读取先后造成一个样本差）；第二轮两者均 58 次变化、114 个按下样本。所有读取错误计数为 0，XInput 四槽均未连接，基础 `0x01` 缓存仍全零。用户确认教学仍卡住，因此当前会话的三角形已到达独立 DirectInput 消费者，不能将本次教学故障归因于按钮未传入 Wine 或当前 DI 全局断流；基础缓存陈旧也不能替代队列读取结论。现有证据进一步将排查边界收窄到游戏的 InControl 映射／消费环节，而具体游戏内分支尚未实测。当前进程仍映射 SHA `9833bd…6869c` 的原版 `dinput8.dll`，未加载新修复，需重启后验证教学。
+
+### DualSense 桥接与音频补丁的加载时序（2026-12-09）
+
+现场日志显示偶发的 `nativeDualSenseBridgeUnavailable`：蓝牙触觉桥接由 `native-dualsense.lock` 的 `flock` 独占，原实现只尝试一次，`flock` 失败（上一会话仍在 prefix 关闭/恢复，或快速重开）就立即回退到常规音频，同时也不部署 Genshin 的 `dinput8.dll` 设备查找模块。为了让补丁在任何时序下都加载，做了三处调整：
+
+1. 在 `GraphicsRuntimeDeployment.stage` 之前预留桥接，`NativeDualSenseSession.acquireWithRetry` 每 200 毫秒重试、最多 25 次（约 5 秒）再回退，避免一次瞬时争用就静默失去触觉。
+2. `nativeDualSenseApplied` 拆出 `nativeDualSenseArtifactsReady`：四个 haptics 模块是否齐全与锁是否取得分别记录。`reasonCode` 区分 `nativeDualSenseBridgeApplied`、`nativeDualSenseBridgeBusy`、`nativeDualSenseArtifactsUnavailable`、`nativeDualSenseDisabledByGameProfile`，并新增 `launch.dualsense_bridge`（重试后仍 busy）。
+3. 游戏进程退出确认后立即 `releaseNativeDualSenseSession()`，不再等 prefix 清理完成；紧接着的重开可以在清理继续的同时重新取得桥接。常规音频补丁始终加载，与桥接结果无关。
+
+改动仅影响启动准备与退出释放，不改变已编译的触觉/音频模块，也不需要替换运行中游戏的模块。需要重开 MiPlay 后生效。

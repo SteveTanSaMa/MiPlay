@@ -1,0 +1,82 @@
+diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -411,7 +411,7 @@
+ 
+ /* Reports 0x33 (the first, which sets the pad's audio up) and 0x32: 64 frames
+  * of 3 kHz signed 8-bit stereo. */
+-static void bt_pcm(struct bt_pad *pad, unsigned int index, const signed char samples[128])
++static IOReturn bt_pcm(struct bt_pad *pad, unsigned int index, const signed char samples[128])
+ {
+     BYTE report[206] = {0};
+     UINT size, offset;
+@@ -442,8 +442,7 @@
+         size = 142;
+     }
+     memcpy(report + offset, samples, 128);
+-    if (bt_write(pad, report, size) == kIOReturnSuccess && !index && pad->debug)
+-        fprintf(stderr, "DualSense Bluetooth PCM haptics sent format and first samples\n");
++    return bt_write(pad, report, size);
+ }
+ 
+ static void *bt_receiver(void *arg)
+@@ -508,8 +507,11 @@
+     const double pcm_period = 64.0 / 3000, streaming_gap = 1.0 / (65 - 3000.0 / 64);
+     thread_time_constraint_policy_data_t policy;
+     BYTE payload[47];
+-    signed char samples[128];
+-    BOOL streaming = FALSE, audio, control;
++    enum { format_retries = 2 };
++    signed char samples[128], first_samples[128];
++    BOOL streaming = FALSE, format_announced = FALSE, audio, control;
++    unsigned int format_failures = 0;
++    UInt64 next_format = 0, format_failure_log_at = 0;
+     unsigned int index = 0, i, n, control_retries = 0;
+     UInt64 now, next_pcm = 0, next_control = 0, wake_at;
+ 
+@@ -553,6 +555,8 @@
+             bt_control(pad, NULL, TRUE, NULL);
+             streaming = TRUE;
+             index = 0;
++            format_failures = 0;
++            next_format = 0;
+             next_pcm = mach_absolute_time() + bt_ticks(0.030);
+         }
+         if (streaming && mach_absolute_time() >= next_pcm)
+@@ -569,7 +573,35 @@
+                 pad->fifo_count--;
+             }
+             pthread_mutex_unlock(&pad->lock);
+-            bt_pcm(pad, index++, samples);
++            now = mach_absolute_time();
++            if (index) bt_pcm(pad, index++, samples);
++            else if (audio && now >= next_format)
++            {
++                IOReturn status;
++                /* Keep a short initial pulse across transient failures. Beyond two
++                 * retries use current samples; keep draining the real-time FIFO. */
++                if (!format_failures) memcpy(first_samples, samples, sizeof(first_samples));
++                status = bt_pcm(pad, 0, format_failures <= format_retries ? first_samples : samples);
++                if (status == kIOReturnSuccess)
++                {
++                    index = 1;
++                    if (!format_announced)
++                        fprintf(stderr, "MiPlay: DualSense host_pid=%d event=hid_pcm_format_sent\n", getpid());
++                    format_announced = TRUE;
++                }
++                else
++                {
++                    if (format_failures <= format_retries) format_failures++;
++                    if (format_failures > format_retries) next_format = now + bt_ticks(0.1);
++                    if (!format_failure_log_at || now - format_failure_log_at >= bt_ticks(30))
++                    {
++                        fprintf(stderr, "MiPlay: DualSense host_pid=%d event=hid_pcm_format_failed status=0x%08x\n",
++                                getpid(), (unsigned int)status);
++                        format_failure_log_at = now;
++                        format_announced = FALSE;
++                    }
++                }
++            }
+             next_pcm += bt_ticks(pcm_period);
+             if (!audio)
+             {

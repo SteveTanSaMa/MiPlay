@@ -47,7 +47,7 @@ public actor PersistenceStore {
                 result: "completed",
                 messageCode: "persistence.initial_data"
             )
-            return AppDataLoadResult(data: AppData(), state: .initialData)
+            return AppDataLoadResult(data: AppData(wineRuntimeVariant: .preferred(in: baseURL)), state: .initialData)
         }
 
         let rawData: Data
@@ -157,7 +157,7 @@ public actor PersistenceStore {
         return data
     }
 
-    public func writeAppData(_ data: AppData) throws {
+    public func writeAppData(_ data: AppData, verify: Bool = true, preserveBackup: Bool = true) throws {
         if let injectedWriteFailure {
             recordPersistenceEvent(
                 eventName: "persistence.write",
@@ -172,8 +172,11 @@ public actor PersistenceStore {
             throw StoreError.unsupportedSchema(data.schemaVersion)
         }
         let url = try allowedURL(for: "AppData")
-        let encoded = try encode(data)
-        try atomicWrite(encoded, to: url, preserveBackup: fileManager.fileExists(atPath: url.path))
+        let encoded = try encode(data, validate: verify)
+        try atomicWrite(encoded, to: url,
+                        preserveBackup: preserveBackup && fileManager.fileExists(atPath: url.path),
+                        validateJSON: verify)
+        guard verify else { return }
         do {
             _ = try decodeAppData(at: url)
             recordPersistenceEvent(
@@ -201,11 +204,13 @@ public actor PersistenceStore {
     /// callers using them separately can still overwrite each other's fields.
     @discardableResult
     public func updateAppData(
+        verify: Bool = true,
+        preserveBackup: Bool = true,
         _ update: @Sendable (inout AppData) throws -> Void
     ) throws -> AppData {
         var data = try readAppData()
         try update(&data)
-        try writeAppData(data)
+        try writeAppData(data, verify: verify, preserveBackup: preserveBackup)
         return data
     }
 
@@ -303,6 +308,37 @@ public actor PersistenceStore {
         return try decodeAppData(at: url)
     }
 
+    /// Retains the most recent corrupt snapshots and removes stale atomic-write
+    /// temporaries. Diagnostic copies are never authoritative, so this is safe
+    /// at startup; the canonical file and its `.bak` are never touched.
+    @discardableResult
+    public func pruneDiagnostics(keepCorruptFiles: Int = 1) -> Int {
+        guard keepCorruptFiles >= 0 else { return 0 }
+        var removed = 0
+        let entries: [URL]
+        do {
+            entries = try fileManager.contentsOfDirectory(
+                at: baseURL, includingPropertiesForKeys: [.contentModificationDateKey])
+        } catch { return 0 }
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("AppData.") else { continue }
+            guard name.hasSuffix(".tmp") || name.hasSuffix(".bak.tmp") || name.hasSuffix(".restore.tmp") else { continue }
+            if (try? fileManager.removeItem(at: url)) != nil { removed += 1 }
+        }
+        let corrupt = entries
+            .filter { $0.lastPathComponent.hasPrefix("AppData.corrupt.") && $0.pathExtension == "json" }
+            .sorted { lhs, rhs in
+                let left = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let right = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return left > right
+            }
+        for url in corrupt.dropFirst(keepCorruptFiles) {
+            if (try? fileManager.removeItem(at: url)) != nil { removed += 1 }
+        }
+        return removed
+    }
+
     // MARK: - Narrow generic compatibility API
 
     public func write<T: Codable>(_ value: T, to filename: String) throws {
@@ -334,8 +370,8 @@ public actor PersistenceStore {
         catch { throw StoreError.writeFailed(error.localizedDescription) }
     }
 
-    public func exists(_ filename: String) -> Bool {
-        (try? allowedURL(for: filename)).map { fileManager.fileExists(atPath: $0.path) } ?? false
+    public nonisolated func exists(_ filename: String) -> Bool {
+        (try? allowedURL(for: filename)).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
     }
 
     public func createBackup(_ filename: String) throws {
@@ -358,7 +394,7 @@ public actor PersistenceStore {
 
     // MARK: - File primitives
 
-    private func allowedURL(for filename: String) throws -> URL {
+    private nonisolated func allowedURL(for filename: String) throws -> URL {
         guard filename == "AppData" else {
             throw StoreError.writeFailed(L10n.text("不允许的持久化文件名: %@", String(describing: filename)))
         }
@@ -375,9 +411,10 @@ public actor PersistenceStore {
 
     private func backupURL(for url: URL) -> URL { url.appendingPathExtension("bak") }
 
-    private func encode(_ value: AppData) throws -> Data {
+    private func encode(_ value: AppData, validate: Bool = true) throws -> Data {
         do {
             let data = try encoder.encode(value)
+            guard validate else { return data }
             let decoded = try decoder.decode(AppData.self, from: data)
             guard decoded.schemaVersion == AppData.currentSchemaVersion else {
                 throw StoreError.unsupportedSchema(decoded.schemaVersion)
@@ -399,13 +436,15 @@ public actor PersistenceStore {
         catch { throw StoreError.decodingFailed(error.localizedDescription) }
     }
 
-    private func atomicWrite(_ data: Data, to url: URL, preserveBackup: Bool) throws {
+    private func atomicWrite(_ data: Data, to url: URL, preserveBackup: Bool, validateJSON: Bool = true) throws {
         try ensureDirectoryExists(at: baseURL)
         let temporary = baseURL.appendingPathComponent("AppData.\(UUID().uuidString).tmp")
         do {
             try data.write(to: temporary, options: [.atomic])
-            guard JSONSerialization.isValidJSONObject(try JSONSerialization.jsonObject(with: data)) else {
-                throw StoreError.dataCorrupted(L10n.text("编码结果不是有效 JSON"))
+            if validateJSON {
+                guard JSONSerialization.isValidJSONObject(try JSONSerialization.jsonObject(with: data)) else {
+                    throw StoreError.dataCorrupted(L10n.text("编码结果不是有效 JSON"))
+                }
             }
             if preserveBackup, fileManager.fileExists(atPath: url.path) { try createBackup("AppData") }
             if fileManager.fileExists(atPath: url.path) { _ = try fileManager.replaceItemAt(url, withItemAt: temporary) }

@@ -22,8 +22,10 @@ public final class SettingsViewModel {
     let availableLanguages = L10n.languages
     /// Wine 就绪状态
     private(set) var wineStatus: WineStatusText = .unknown
-    private var experimentalWineStatuses: [WineRuntimeVariant: WineStatusText] = [:]
     private(set) var wineRuntimeVariant: WineRuntimeVariant = .stable
+    /// Global Wine version list: install state, not a per-game selection.
+    private(set) var wineVersionRows: [WineVersionInfo] = []
+    var firstRunWineSelection: WineRuntimeVariant?
     private var wineRuntimeSaveTask: Task<Void, Never>?
     private var wineRuntimeMaintenanceTask: Task<Void, Never>?
     private var wineRuntimeSaveRevision = UUID()
@@ -53,6 +55,13 @@ public final class SettingsViewModel {
     /// 游戏列表（用于管理）
     private(set) var managedGames: [Game] = []
     /// Imported launch compatibility files are selected independently for each game.
+    private(set) var compatibilityDLLSelections: [GameType: GameDLLReplacementStore.Selection] = [:]
+    private(set) var compatibilityDLLOperations: Set<GameType> = []
+    private var compatibilityDLLRevisions: [GameType: UUID] = [:]
+    /// Optional one-time root helper that removes the per-launch admin prompt
+    /// for HSR's offline window.
+    private(set) var passwordlessNetworkHelperStatus: PasswordlessNetworkHelper.Status = .notInstalled
+    private(set) var passwordlessNetworkHelperInstalling = false
     /// 错误信息
     private(set) var errorMessage: String?
     let toastCenter = ToastCenter()
@@ -79,7 +88,11 @@ public final class SettingsViewModel {
     private(set) var performanceOptions: [String: [PerformanceOption]] = [:]
     /// 影响游戏运行的应用级设置（Metal HUD、Retina、左 Command）。
     /// 对照 YAAGL 的全局开关；保存后在下一次启动游戏时生效。
-    private(set) var gameEnvironmentSettings = GameEnvironmentSettings()
+    private var loadedGameEnvironmentSettings: GameEnvironmentSettings?
+    var hasLoadedGameEnvironmentSettings: Bool { loadedGameEnvironmentSettings != nil }
+    var gameEnvironmentSettings: GameEnvironmentSettings {
+        loadedGameEnvironmentSettings ?? GameEnvironmentSettings()
+    }
     /// Saved launch requests, kept separate from runtime frame-generation status.
     private(set) var lsfgSettingsByGame: [String: LSFGSettings] = [:]
     private(set) var lsfgComponentInstalled = false
@@ -103,7 +116,9 @@ public final class SettingsViewModel {
     private var cachedGraphicsComponentStore: GraphicsComponentStore?
     private let graphicsComponentImporter = GraphicsComponentImporter()
     private let bundledDXMTDirectory: URL?
+    private let bundledGPTKDirectory: URL?
     private(set) var bundledDXMTComponent: GraphicsComponentStore.Component?
+    private(set) var bundledGPTKComponent: GraphicsComponentStore.Component?
     private(set) var dxmtReleases: [DXMTRelease] = []
     private(set) var isLoadingDXMTReleases = false
     private(set) var dxmtReleaseError: String?
@@ -128,7 +143,7 @@ public final class SettingsViewModel {
     }
     /// 游戏内容下载任务与瞬时网络进度（每游戏）。
     private(set) var gameDownloadTasks: [String: ScheduledTask] = [:]
-    private(set) var gameDownloadProgress: [String: TaskProgress] = [:]
+    private(set) var clientConversionTasks: [String: ScheduledTask] = [:]
     private var gameDownloadSubmissions: Set<String> = []
 
     /// 刷新 Wine 状态
@@ -157,21 +172,49 @@ public final class SettingsViewModel {
             wineStatus = .error(detail)
             winePath = ""
         }
+        wineVersionRows = await wineVersionManager.getAvailableVersions()
+    }
+
+    /// Refreshes only the version list without re-resolving readiness.
+    public func refreshWineVersionList() async {
+        wineVersionRows = await wineVersionManager.getAvailableVersions()
+    }
+
+    /// Deletes one installed runtime; readiness is re-resolved afterwards.
+    public func deleteWineVersion(_ tagName: String) async {
+        do {
+            try await wineVersionManager.deleteVersion(tagName: tagName)
+            await refreshWineVersionList()
+            await refreshWineState()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Downloads an approved catalog entry without changing the selection.
+    public func downloadWineVersion(_ tagName: String) async {
+        await setupWineRuntime(tagName: tagName)
     }
 
     /// Enqueues the one fixed WineRuntimeSetup task. The UI never supplies a
     /// version tag, source, URL or per-game target.
     public func setupWineRuntime() async {
+        await setupWineRuntime(tagName: WineVersionManager.fixedRuntimeTag)
+    }
+
+    /// Enqueues setup for one approved catalog entry. The scheduler owns the
+    /// download and pair transaction; the UI only supplies the identity.
+    public func setupWineRuntime(tagName: String) async {
         do {
             let receipt = try await taskScheduler.enqueueReceipt(
                 type: .wineRuntimeSetup,
                 gameId: nil,
-                context: ["runtimeIdentity": WineVersionManager.fixedRuntimeTag]
+                context: ["runtimeIdentity": tagName]
             )
             let task = try await taskScheduler.taskSnapshot(id: receipt.taskID)
             wineDownloadTask = task
             activeWineDownloadTag = task.state == .pending || task.state == .running
-                ? WineVersionManager.fixedRuntimeTag
+                ? tagName
                 : nil
             wineRecoveryDetail = nil
         } catch {
@@ -218,16 +261,106 @@ public final class SettingsViewModel {
 
     public func isDownloadingGame(for gameID: String) -> Bool {
         gameDownloadSubmissions.contains(gameID) || GameDownloadPresentation.isActive(gameDownloadTasks[gameID])
+            || GameDownloadPresentation.isActive(clientConversionTasks[gameID])
+    }
+
+    func canStartClientConversion(for game: Game) -> Bool {
+        [.installed, .updateAvailable, .launchFailed].contains(game.state)
+            && game.location?.scope == .readWrite && game.location?.bookmarkData?.isEmpty == false
+            && canSubmitClientConversion(for: game.id) && clientConversionSource(for: game) != nil
+    }
+
+    func clientConversionSource(for game: Game) -> GameClientRegion? {
+        if game.type.canConvertClient(to: game.clientRegion) { return game.clientRegion }
+        guard game.clientRegion == .unknown, game.type.canConvertClient(to: .cn), let location = game.location,
+              let access = try? fileSystemRepository.acquireSecurityScopedAccess(location) else { return nil }
+        defer { access.stop() }
+        let evidence = GameClientRegion.inspect(game.type, at: access.url)
+        return evidence.region == .unknown && evidence.allowsMainlandConfirmation ? .cn : nil
+    }
+
+    func canResumeClientConversion(for gameID: String) -> Bool {
+        guard let task = clientConversionTasks[gameID],
+              task.state == .cancelled || task.state == .failed,
+              let game = managedGames.first(where: { $0.id == gameID }),
+              let location = game.location, location.scope == .readWrite,
+              [.installed, .updateAvailable, .launchFailed, .gameUpdating].contains(game.state),
+              game.state != .gameUpdating || needsClientConversionRecovery(for: game),
+              canSubmitClientConversion(for: gameID),
+              let access = try? fileSystemRepository.acquireSecurityScopedAccess(location) else { return false }
+        defer { access.stop() }
+        return GameFileSystemRepository.matchesUpdateDownloadTarget(task.context, location: location, using: fileSystemRepository)
+    }
+
+    func canReauthorizeClientConversion(for gameID: String) -> Bool {
+        guard let task = clientConversionTasks[gameID], let game = managedGames.first(where: { $0.id == gameID }),
+              task.state == .cancelled || task.state == .failed,
+              needsClientConversionRecovery(for: game),
+              canSubmitClientConversion(for: gameID) else { return false }
+        return GameDownloadPresentation.canReauthorizeDirectory(for: game, task: task)
+    }
+
+    private func canSubmitClientConversion(for gameID: String) -> Bool {
+        !isDownloadingGame(for: gameID) && !isCheckingVersion(for: gameID) && !isVerifyingFiles(for: gameID)
+    }
+
+    private func needsClientConversionRecovery(for game: Game) -> Bool {
+        guard game.state == .gameUpdating, let conversion = clientConversionTasks[game.id],
+              GameDownloadPresentation.hasUnfinishedClientConversion(conversion) else { return false }
+        guard let download = gameDownloadTasks[game.id], download.type == .gameUpdate else { return true }
+        return conversion.createdAt >= download.createdAt
+    }
+
+    func startClientConversion(for game: Game, to region: GameClientRegion, confirmedMainland: Bool) async {
+        guard let source = clientConversionSource(for: game), source != region, game.type.canConvertClient(to: region),
+              confirmedMainland == (game.clientRegion == .unknown), canStartClientConversion(for: game),
+              gameDownloadSubmissions.insert(game.id).inserted else { return }
+        defer { gameDownloadSubmissions.remove(game.id) }
+        do {
+            let receipt = try await taskScheduler.enqueueClientConversion(game: game, to: region, confirmedMainland: confirmedMainland)
+            await projectGameDownload(try await taskScheduler.taskSnapshot(id: receipt.taskID))
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func resumeClientConversion(for gameID: String, selectedDirectory: URL? = nil) async {
+        let canResume = selectedDirectory == nil ? canResumeClientConversion(for: gameID) : canReauthorizeClientConversion(for: gameID)
+        guard canResume, let task = clientConversionTasks[gameID],
+              gameDownloadSubmissions.insert(gameID).inserted else { return }
+        defer { gameDownloadSubmissions.remove(gameID) }
+        do {
+            var context = task.context
+            if let selectedDirectory {
+                try await gameRegistry.reauthorizePendingGame(id: gameID, selectedURL: selectedDirectory)
+                guard let bookmark = await gameRegistry.getGame(by: gameID)?.location?.bookmarkData else {
+                    throw GameRegistry.RegistrationError.permissionRequired(L10n.text("游戏目录没有写入授权"))
+                }
+                let token = bookmark.base64EncodedString()
+                context["updateLocationBookmark"] = token
+                if context["confirmedMainland"] == "true" { context["confirmedLocationBookmark"] = token }
+                managedGames = await gameRegistry.getAllGames()
+            }
+            let receipt = try await taskScheduler.enqueueReceipt(type: .gameUpdate, gameId: gameID, context: context)
+            await projectGameDownload(try await taskScheduler.taskSnapshot(id: receipt.taskID))
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func pauseClientConversion(for gameID: String) async {
+        guard let task = clientConversionTasks[gameID], GameDownloadPresentation.canPause(task) else { return }
+        do {
+            try await taskScheduler.cancel(taskId: task.id)
+        } catch { errorMessage = error.localizedDescription }
     }
 
     public func canUpdateGame(for gameID: String) -> Bool {
         guard let game = managedGames.first(where: { $0.id == gameID }),
+              !needsClientConversionRecovery(for: game),
               !isDownloadingGame(for: gameID), !isCheckingVersion(for: gameID), !isVerifyingFiles(for: gameID) else { return false }
         return GameDownloadPresentation.canSubmitUpdate(for: game, task: gameDownloadTasks[gameID])
     }
 
     public func recoverGameFiles(for gameID: String) async {
         guard let game = await gameRegistry.getGame(by: gameID), game.state == .gameUpdating,
+              !needsClientConversionRecovery(for: game),
               !isDownloadingGame(for: gameID), !isCheckingVersion(for: gameID), !isVerifyingFiles(for: gameID) else { return }
         gameDownloadSubmissions.insert(gameID)
         defer { gameDownloadSubmissions.remove(gameID) }
@@ -239,6 +372,7 @@ public final class SettingsViewModel {
 
     public func canResumeGameDownload(for gameID: String) -> Bool {
         guard let game = managedGames.first(where: { $0.id == gameID }),
+              !needsClientConversionRecovery(for: game),
               !isDownloadingGame(for: gameID), !isCheckingVersion(for: gameID), !isVerifyingFiles(for: gameID) else { return false }
         return GameDownloadPresentation.canResume(gameDownloadTasks[gameID], for: game, using: fileSystemRepository)
     }
@@ -267,7 +401,6 @@ public final class SettingsViewModel {
                                                                             confirmationBookmark: confirmedLocationBookmark, repository: fileSystemRepository)
             }
             let receipt = try await taskScheduler.enqueueReceipt(type: previous.type, gameId: gameID, context: context)
-            gameDownloadProgress.removeValue(forKey: gameID)
             await projectGameDownload(try await taskScheduler.taskSnapshot(id: receipt.taskID))
         } catch {
             errorMessage = error.localizedDescription
@@ -275,16 +408,17 @@ public final class SettingsViewModel {
     }
 
     /// 仅把用户实际选择的目录书签交给调度器；裸路径不构成写入授权。
-    public func installGame(type: GameType, selectedURL: URL) async {
+    public func installGame(type: GameType, selectedURL: URL, region: GameClientRegion = .cn) async {
         let gameID = type.rawValue
-        guard !isDownloadingGame(for: gameID) else { return }
+        guard !isDownloadingGame(for: gameID), region != .unknown,
+              type.contentCapabilities(for: region).sophonInstall else { return }
         gameDownloadSubmissions.insert(gameID)
         defer { gameDownloadSubmissions.remove(gameID) }
-        guard selectedURL.startAccessingSecurityScopedResource() else {
+        guard let selectedAccess = SecurityScopedURLAccess(url: selectedURL) else {
             errorMessage = L10n.text("无法取得所选安装目录的访问权限，请重新选择目录。")
             return
         }
-        defer { selectedURL.stopAccessingSecurityScopedResource() }
+        defer { selectedAccess.stop() }
         do {
             let location = try fileSystemRepository.makeGameLocation(gameID: gameID, for: selectedURL, scope: .readWrite)
             guard let bookmark = location.bookmarkData else {
@@ -293,9 +427,9 @@ public final class SettingsViewModel {
             let receipt = try await taskScheduler.enqueueReceipt(
                 type: .gameInstall,
                 gameId: gameID,
-                context: ["installBookmark": bookmark.base64EncodedString(), "installPath": selectedURL.path]
+                context: ["installBookmark": bookmark.base64EncodedString(), "installPath": selectedURL.path,
+                          ScheduledTask.sophonRegionContextKey: region.rawValue]
             )
-            gameDownloadProgress.removeValue(forKey: gameID)
             await projectGameDownload(try await taskScheduler.taskSnapshot(id: receipt.taskID))
         } catch {
             errorMessage = error.localizedDescription
@@ -305,7 +439,7 @@ public final class SettingsViewModel {
     public func updateGame(for gameID: String, confirmedMainland: Bool = false, confirmedLocationBookmark: Data? = nil) async {
         guard canUpdateGame(for: gameID), let game = await gameRegistry.getGame(by: gameID),
               !isDownloadingGame(for: gameID) else {
-            errorMessage = L10n.text("请先检查更新并确认这是已授权的国服官方客户端。")
+            errorMessage = L10n.text("请先检查更新并确认游戏目录已授权，且客户端区服可识别。")
             return
         }
         guard GameDownloadPresentation.mainlandEligibility(for: game) != .requiresConfirmation || confirmedMainland else {
@@ -324,7 +458,6 @@ public final class SettingsViewModel {
                 type: .gameUpdate, gameId: gameID,
                 context: context
             )
-            gameDownloadProgress.removeValue(forKey: gameID)
             await projectGameDownload(try await taskScheduler.taskSnapshot(id: receipt.taskID))
         } catch {
             errorMessage = error.localizedDescription
@@ -364,6 +497,7 @@ public final class SettingsViewModel {
         performanceOptionManager: PerformanceOptionManager,
         backgroundMediaService: BackgroundMediaService? = nil,
         bundledDXMTDirectory: URL? = nil,
+        bundledGPTKDirectory: URL? = nil,
         screenshotDirectoryOpener: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) }
     ) {
         self.systemDetector = systemDetector
@@ -376,6 +510,8 @@ public final class SettingsViewModel {
         self.screenshotDirectoryOpener = screenshotDirectoryOpener
         self.bundledDXMTDirectory = bundledDXMTDirectory
             ?? LaunchCompatibilityEnvironment.bundledAssetRootURL()?.appendingPathComponent("dxmt", isDirectory: true)
+        self.bundledGPTKDirectory = bundledGPTKDirectory
+            ?? LaunchCompatibilityEnvironment.bundledAssetRootURL()?.appendingPathComponent("gptk", isDirectory: true)
     }
 
     /// Apply a changed background retention preference to active cache work.
@@ -384,6 +520,14 @@ public final class SettingsViewModel {
     }
 
     // MARK: - Initialization
+
+    func loadGameEnvironmentSettingsIfNeeded() async {
+        guard !Task.isCancelled, loadedGameEnvironmentSettings == nil else { return }
+        let settings = await wineVersionManager.gameEnvironmentSettings()
+        // Either startup or the settings window can finish the first read.
+        guard !Task.isCancelled, loadedGameEnvironmentSettings == nil else { return }
+        loadedGameEnvironmentSettings = settings
+    }
 
     /// 加载设置
     // Source: QA Report → F-001 — Wine 状态接入 UI
@@ -409,6 +553,9 @@ public final class SettingsViewModel {
     }
 
     private func reloadSettings() async {
+        await loadGameEnvironmentSettingsIfNeeded()
+        guard !Task.isCancelled else { return }
+
         systemVersion = systemDetector.getOSVersion()
         chipName = systemDetector.getChipName()
         modelIdentifier = systemDetector.getModelIdentifier()
@@ -417,6 +564,9 @@ public final class SettingsViewModel {
         let games = await gameRegistry.getAllGames()
         guard !Task.isCancelled else { return }
         managedGames = games
+        await loadCompatibilityDLLSelections()
+        refreshPasswordlessNetworkHelperStatus()
+        guard !Task.isCancelled else { return }
 
         // 检测 Wine（统一通过 WineVersionManager）
         await refreshWineState()
@@ -436,12 +586,107 @@ public final class SettingsViewModel {
         await restoreGameDownloadProjections()
         guard !Task.isCancelled else { return }
         await loadPerformanceOptions()
-        let environment = await wineVersionManager.gameEnvironmentSettings()
         guard !Task.isCancelled else { return }
-        gameEnvironmentSettings = environment
         await loadGraphicsSettings()
         guard !Task.isCancelled else { return }
         await loadLSFGSettings()
+    }
+
+    // MARK: - Per-game launch compatibility DLLs
+
+    private func loadCompatibilityDLLSelections() async {
+        let revisions = compatibilityDLLRevisions
+        let support = await fileSystemRepository.appSupportDirectory()
+        guard !Task.isCancelled else { return }
+        do {
+            let results = try await Self.readCompatibilityDLLSelections(support: support)
+            try Task.checkCancellation()
+            for (type, result) in results where !compatibilityDLLOperations.contains(type)
+                && compatibilityDLLRevisions[type] == revisions[type] {
+                switch result {
+                case .success(let selection): compatibilityDLLSelections[type] = selection
+                case .failure(is CancellationError): break
+                case .failure(let error): errorMessage = error.localizedDescription
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @concurrent private static func readCompatibilityDLLSelections(support: URL) async throws
+        -> [GameType: Result<GameDLLReplacementStore.Selection?, any Error>] {
+        let store = GameDLLReplacementStore(support: support)
+        var results: [GameType: Result<GameDLLReplacementStore.Selection?, any Error>] = [:]
+        for type in GameType.allCases {
+            try Task.checkCancellation()
+            results[type] = Result { try store.selection(for: type) }
+        }
+        return results
+    }
+
+    func canManageCompatibilityDLL(for type: GameType) -> Bool {
+        let game = managedGames.first { $0.type == type }
+        let id = game?.id ?? type.rawValue
+        return !compatibilityDLLOperations.contains(type)
+            && !isDownloadingGame(for: id) && !isVerifyingFiles(for: id)
+            && game?.state != .running && game?.state != .launching && game?.state != .gameUpdating
+    }
+
+    func refreshPasswordlessNetworkHelperStatus() {
+        passwordlessNetworkHelperStatus = PasswordlessNetworkHelper.status()
+    }
+
+    func installPasswordlessNetworkHelper() async {
+        guard !passwordlessNetworkHelperInstalling else { return }
+        passwordlessNetworkHelperInstalling = true
+        defer { passwordlessNetworkHelperInstalling = false }
+        do {
+            passwordlessNetworkHelperStatus = try await PasswordlessNetworkHelper.install(using: ProcessManager())
+        } catch {
+            errorMessage = error.localizedDescription
+            refreshPasswordlessNetworkHelperStatus()
+        }
+    }
+
+    func importCompatibilityDLL(from url: URL, for type: GameType) async {
+        guard canManageCompatibilityDLL(for: type) else { return }
+        compatibilityDLLRevisions[type] = UUID()
+        compatibilityDLLOperations.insert(type)
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessing { url.stopAccessingSecurityScopedResource() }
+            compatibilityDLLOperations.remove(type)
+        }
+        do {
+            let support = await fileSystemRepository.appSupportDirectory()
+            let store = GameDLLReplacementStore(support: support)
+            compatibilityDLLSelections[type] = try await store.importLibrary(from: url, for: type)
+            // Importing a compatibility DLL is the user's opt-in for the
+            // community workaround; mirror the early builds and arm it now.
+            let gameID = managedGames.first { $0.type == type }?.id ?? type.rawValue
+            applyCompatibilityDLLReplacement(true, for: gameID)
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func removeCompatibilityDLL(for type: GameType) async {
+        guard canManageCompatibilityDLL(for: type) else { return }
+        compatibilityDLLRevisions[type] = UUID()
+        compatibilityDLLOperations.insert(type)
+        defer { compatibilityDLLOperations.remove(type) }
+        do {
+            let support = await fileSystemRepository.appSupportDirectory()
+            try GameDLLReplacementStore(support: support).removeSelection(for: type)
+            compatibilityDLLSelections[type] = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     // MARK: - Graphics backend requests (each game, next launch)
@@ -471,9 +716,6 @@ public final class SettingsViewModel {
             try Task.checkCancellation()
             wineRuntimeVariant = data.wineRuntimeVariant
             graphicsSettingsByGame = data.perGameSettings.mapValues { GraphicsLaunchSettings($0) }
-            if wineRuntimeVariant.isExperimental {
-                await refreshExperimentalWineStatus(for: wineRuntimeVariant)
-            }
         } catch is CancellationError {
             return
         } catch {
@@ -502,6 +744,10 @@ public final class SettingsViewModel {
             if let bundled = bundledDXMTDirectory {
                 bundledDXMTComponent = try await store.ensureBundledDXMTAvailable(bundledDirectory: bundled)
                 _ = try await store.prepareDXMT(bundledDirectory: bundled)
+            }
+            if bundledGPTKComponent == nil, let bundled = bundledGPTKDirectory,
+               FileManager.default.fileExists(atPath: bundled.path) {
+                bundledGPTKComponent = try await store.ensureBundledGPTKAvailable(bundledDirectory: bundled)
             }
         } catch is CancellationError {
             return
@@ -662,7 +908,9 @@ public final class SettingsViewModel {
     func applyGraphicsBackend(_ backend: GraphicsBackend, for gameID: String) {
         let previous = displayedGraphicsSettings(for: gameID)
         guard !previous.useDirectX12, backend != previous.backend else { return }
-        displayGraphicsSettings(GraphicsLaunchSettings(backend: backend), for: gameID)
+        var updated = previous
+        updated.backend = backend
+        displayGraphicsSettings(updated, for: gameID)
         saveGraphicsSettings(for: gameID, previous: previous) { settings in
             settings.graphicsBackend = settings.useDirectX12 ? .gptk : backend
         }
@@ -671,27 +919,118 @@ public final class SettingsViewModel {
     func applyDirectX12(_ enabled: Bool, for gameID: String) {
         let previous = displayedGraphicsSettings(for: gameID)
         guard enabled != previous.useDirectX12 else { return }
-        displayGraphicsSettings(GraphicsLaunchSettings(backend: .gptk, useDirectX12: enabled), for: gameID)
+        var updated = previous
+        updated.backend = .gptk
+        updated.useDirectX12 = enabled
+        displayGraphicsSettings(updated, for: gameID)
         saveGraphicsSettings(for: gameID, previous: previous) { settings in
             settings.useDirectX12 = enabled
             settings.graphicsBackend = .gptk
         }
     }
 
+    func compatibilityOverrides(for gameID: String) -> GameCompatibilityOverrides {
+        displayedGraphicsSettings(for: gameID).compatibilityOverrides
+    }
+
+    func applyCompatibility(_ option: GameCompatibilityOption, enabled: Bool, gameType: GameType, for gameID: String) {
+        guard let recommended = LaunchCompatibilityEnvironment.profile(for: gameType).recommendation(option) else { return }
+        let previous = displayedGraphicsSettings(for: gameID)
+        var updated = previous
+        let override = enabled == recommended ? nil : enabled
+        updated.compatibilityOverrides[option] = override
+        displayGraphicsSettings(updated, for: gameID)
+        saveGraphicsSettings(for: gameID, previous: previous) { settings in
+            settings.compatibilityOverrides[option] = override
+        }
+    }
+
+    func applyRecommendedCompatibility(for gameID: String) {
+        let previous = displayedGraphicsSettings(for: gameID)
+        var updated = previous
+        updated.compatibilityOverrides = previous.compatibilityOverrides.recommendedKeepingTranslator
+        updated.compatibilityDLLReplacementEnabled = true
+        displayGraphicsSettings(updated, for: gameID)
+        saveGraphicsSettings(for: gameID, previous: previous) { settings in
+            settings.compatibilityOverrides = settings.compatibilityOverrides.recommendedKeepingTranslator
+            settings.compatibilityDLLReplacementEnabled = true
+        }
+    }
+
+    func compatibilityDLLReplacementEnabled(for gameID: String) -> Bool {
+        displayedGraphicsSettings(for: gameID).compatibilityDLLReplacementEnabled
+    }
+
+    func applyCompatibilityDLLReplacement(_ enabled: Bool, for gameID: String) {
+        let previous = displayedGraphicsSettings(for: gameID)
+        guard enabled != previous.compatibilityDLLReplacementEnabled else { return }
+        var updated = previous
+        updated.compatibilityDLLReplacementEnabled = enabled
+        displayGraphicsSettings(updated, for: gameID)
+        saveGraphicsSettings(for: gameID, previous: previous) { settings in
+            settings.compatibilityDLLReplacementEnabled = enabled
+        }
+    }
+
+    /// Wine setup edits a draft so browsing the available versions does not
+    /// change launch preferences or start runtime maintenance.
+    func loadFirstRunWineSelection() async throws {
+        guard firstRunWineSelection == nil else { return }
+        let store = gameRegistry.persistenceStore
+        await GraphicsSettingsPersistence.flush(store: store, gameID: nil)
+        let saved = try await store.readAppData().wineRuntimeVariant
+        try Task.checkCancellation()
+        guard firstRunWineSelection == nil else { return }
+        wineRuntimeVariant = saved
+        firstRunWineSelection = saved
+    }
+
+    /// Startup reads the committed selection. Verify the same choice before
+    /// authorizing a download, including when a previous save failed.
+    func confirmFirstRunWineSelection() async throws {
+        guard let requested = firstRunWineSelection, requested.isSelectable, requested.isAvailable() else {
+            throw WineVersionManager.VersionManagerError.sourceInvalid(L10n.text("请选择可用的 Wine 版本"))
+        }
+        let store = gameRegistry.persistenceStore
+        await GraphicsSettingsPersistence.flush(store: store, gameID: nil)
+        try Task.checkCancellation()
+        try await store.updateAppData { data in
+            data.wineRuntimeVariant = requested
+        }
+        let saved = try await store.readAppData()
+        try Task.checkCancellation()
+        guard saved.wineRuntimeVariant == requested, firstRunWineSelection == requested else {
+            throw WineVersionManager.VersionManagerError.persistenceFailed(L10n.text("Wine 版本选择未保存，请重试"))
+        }
+        wineRuntimeVariant = requested
+        await wineVersionManager.applyPersistedSelection(requested)
+    }
+
     func applyWineRuntimeVariant(_ variant: WineRuntimeVariant) {
         guard variant.isSelectable, variant.isAvailable(), wineRuntimeVariant != variant else { return }
         let previous = wineRuntimeVariant
         wineRuntimeVariant = variant
+        wineVersionRows = wineVersionRows.map { row in
+            var updated = row
+            updated.isSelected = row.tagName == variant.runtimeTag
+            return updated
+        }
         let revision = UUID()
         wineRuntimeSaveRevision = revision
         let store = gameRegistry.persistenceStore
         wineRuntimeSaveTask = GraphicsSettingsPersistence.enqueue(store: store, gameID: nil) { [weak self] in
             do {
                 try await store.updateAppData { $0.wineRuntimeVariant = variant }
+                await self?.wineVersionManager.applyPersistedSelection(variant)
             } catch {
                 let saved = try? await store.readAppData()
                 if let self, self.wineRuntimeSaveRevision == revision {
                     self.wineRuntimeVariant = saved?.wineRuntimeVariant ?? previous
+                    self.wineVersionRows = self.wineVersionRows.map { row in
+                        var updated = row
+                        updated.isSelected = row.tagName == self.wineRuntimeVariant.runtimeTag
+                        return updated
+                    }
                     self.errorMessage = error.localizedDescription
                 }
             }
@@ -703,36 +1042,14 @@ public final class SettingsViewModel {
             await previousMaintenance?.value
             await save?.value
             guard let self, !Task.isCancelled, self.wineRuntimeVariant == variant else { return }
-            if variant.isExperimental {
-                self.experimentalWineStatuses[variant] = .preparing
-                do {
-                    try await self.wineVersionManager.warmRuntimeFromColdStorage(for: variant)
-                    await self.refreshExperimentalWineStatus(for: variant)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    self.experimentalWineStatuses[variant] = .error(error.localizedDescription)
-                }
-            }
             guard !Task.isCancelled else { return }
-            await self.wineVersionManager.pruneInactiveRuntimes()
+            await self.refreshWineState()
+            await self.wineVersionManager.maintainWineStorage()
         }
     }
 
     func wineStatus(for variant: WineRuntimeVariant) -> WineStatusText {
-        variant.isExperimental ? experimentalWineStatuses[variant, default: .unknown] : wineStatus
-    }
-
-    private func refreshExperimentalWineStatus(for variant: WineRuntimeVariant) async {
-        do {
-            let runtime = try await wineVersionManager.validatedExperimentalRuntime(for: variant)
-            guard !Task.isCancelled else { return }
-            experimentalWineStatuses[variant] = runtime == nil ? .notDownloaded : .ready(version: variant.descriptor.displayName)
-        } catch {
-            guard !Task.isCancelled else { return }
-            experimentalWineStatuses[variant] = .error(error.localizedDescription)
-        }
+        wineStatus
     }
 
     /// Merge each edit with the committed preferences and reconcile only the latest revision.
@@ -829,6 +1146,7 @@ public final class SettingsViewModel {
         do {
             try await LSFGResources.importShaderPackage(from: url)
             await refreshLSFGResourceStatus(publishingCommittedSelection: true)
+            toastCenter.show(L10n.text("组件已导入"), detail: "LSFG", kind: .success)
         } catch is CancellationError {
             return
         } catch {
@@ -853,6 +1171,7 @@ public final class SettingsViewModel {
     /// Update immediately for Toggle bindings, then serialize writes per game.
     /// Each transaction changes only LSFG so unrelated game facts are retained.
     func applyLSFGSettingsChange(for gameID: String, _ mutate: (inout LSFGSettings) -> Void) {
+        guard wineRuntimeVariant == .stable else { return }
         let previous = lsfgSettings(for: gameID)
         var updated = previous
         mutate(&updated)
@@ -903,6 +1222,14 @@ public final class SettingsViewModel {
         updateGameEnvironmentSettings { $0.metalHUD = isEnabled }
     }
 
+    func applyMetalHUDPreset(_ preset: MetalHUDPreset) {
+        updateGameEnvironmentSettings { $0.metalHUDPreset = preset }
+    }
+
+    public func applyImmersiveWindow(_ enabled: Bool) {
+        updateGameEnvironmentSettings { $0.immersiveWindow = enabled }
+    }
+
     public func applyDLSSCompatibility(_ isEnabled: Bool) {
         updateGameEnvironmentSettings { $0.dlssCompatibility = isEnabled }
     }
@@ -920,11 +1247,11 @@ public final class SettingsViewModel {
     /// 同步更新内存状态（`Toggle` 的 setter 返回后立刻读到新值，开关不回弹），
     /// 持久化转后台；失败回滚并报错。与 `applyPerformanceOptionChange` 同一模式。
     private func updateGameEnvironmentSettings(_ mutate: (inout GameEnvironmentSettings) -> Void) {
-        var updated = gameEnvironmentSettings
+        guard let previous = loadedGameEnvironmentSettings else { return }
+        var updated = previous
         mutate(&updated)
-        guard updated != gameEnvironmentSettings else { return }
-        let previous = gameEnvironmentSettings
-        gameEnvironmentSettings = updated
+        guard updated != previous else { return }
+        loadedGameEnvironmentSettings = updated
         // 显式捕获 manager：`[weak self]` 下不能隐式访问 self 的成员。
         Task { [weak self, wineVersionManager] in
             do {
@@ -932,8 +1259,8 @@ public final class SettingsViewModel {
             } catch {
                 guard let self else { return }
                 // 只有当前值仍是本次写入的值时才回滚，避免覆盖后续修改。
-                if self.gameEnvironmentSettings == updated {
-                    self.gameEnvironmentSettings = previous
+                if self.loadedGameEnvironmentSettings == updated {
+                    self.loadedGameEnvironmentSettings = previous
                 }
                 self.errorMessage = error.localizedDescription
             }
@@ -960,22 +1287,35 @@ public final class SettingsViewModel {
     private func restoreGameDownloadProjections() async {
         let tasks = await taskScheduler.allTaskSnapshots().sorted { $0.createdAt < $1.createdAt }
         for task in tasks where task.type == .gameInstall || task.type == .gameUpdate || task.type == .gamePredownload {
-            guard let gameID = task.gameId,
-                  GameDownloadPresentation.shouldProject(task, replacing: gameDownloadTasks[gameID]) else { continue }
+            guard let gameID = task.gameId, shouldProjectGameDownload(task, for: gameID) else { continue }
+            recordGameDownload(task, for: gameID)
+        }
+    }
+
+    private func shouldProjectGameDownload(_ task: ScheduledTask, for gameID: String) -> Bool {
+        let previous = task.isClientConversion ? clientConversionTasks[gameID] : gameDownloadTasks[gameID]
+        return GameDownloadPresentation.shouldProject(task, replacing: previous)
+    }
+
+    private func recordGameDownload(_ task: ScheduledTask, for gameID: String) {
+        if task.isClientConversion {
+            clientConversionTasks[gameID] = task
+        } else {
             gameDownloadTasks[gameID] = task
         }
     }
 
     private func projectGameDownload(_ task: ScheduledTask) async {
-        guard let gameID = task.gameId else { return }
-        guard GameDownloadPresentation.shouldProject(task, replacing: gameDownloadTasks[gameID]) else { return }
-        gameDownloadTasks[gameID] = task
+        guard let gameID = task.gameId, shouldProjectGameDownload(task, for: gameID) else { return }
+        recordGameDownload(task, for: gameID)
         guard !GameDownloadPresentation.isActive(task) else { return }
-        gameDownloadProgress.removeValue(forKey: gameID)
         managedGames = await gameRegistry.getAllGames()
         if task.state == .completed,
-           !GameDownloadPresentation.resultConfirmed(for: task, game: managedGames.first(where: { $0.id == gameID })) {
-            errorMessage = L10n.text("游戏下载任务已结束，但安装版本与目录尚未确认。")
+           !GameDownloadPresentation.resultConfirmed(for: task, game: managedGames.first(where: { $0.id == gameID }),
+                                                     using: fileSystemRepository) {
+            errorMessage = L10n.text(task.isClientConversion
+                ? "区服切换任务已结束，但目标区服与安装目录尚未确认。"
+                : "游戏下载任务已结束，但安装版本与目录尚未确认。")
         }
     }
 
@@ -1076,15 +1416,6 @@ public final class SettingsViewModel {
 
     private func consume(_ progress: TaskProgress) async {
         guard let task = try? await taskScheduler.taskSnapshot(id: progress.taskId) else { return }
-        if task.type == .gameInstall || task.type == .gameUpdate || task.type == .gamePredownload {
-            guard let gameID = task.gameId,
-                  GameDownloadPresentation.shouldProject(task, replacing: gameDownloadTasks[gameID]) else { return }
-            if GameDownloadPresentation.isActive(task), progress.phase == L10n.text(task.phaseDescription) {
-                gameDownloadProgress[gameID] = progress
-            }
-            await projectGameDownload(task)
-            return
-        }
         if task.type == .versionCheck || task.type == .gameRepair || task.type == .integrityVerification {
             await projectVersionCheck(task)
             return
@@ -1130,6 +1461,7 @@ public final class SettingsViewModel {
             let reportsResult = !GameDownloadPresentation.isActive(task) && integrityFeedbackTasks.remove(task.id) != nil
             if reportsResult, task.type == .integrityVerification, let game,
                let evidence = integrityEvidence(for: task, game: game),
+               game.clientRegion != .channel,
                game.type.definition.contentCapabilities.sophonInstall,
                [.installed, .launchFailed, .updateAvailable].contains(game.state),
                !evidence.repairPaths(for: game).isEmpty {
@@ -1236,7 +1568,7 @@ public final class SettingsViewModel {
         wineDownloadTask = task
         switch task.state {
         case .pending, .running:
-            activeWineDownloadTag = WineVersionManager.fixedRuntimeTag
+            activeWineDownloadTag = task.context["runtimeIdentity"] ?? WineVersionManager.fixedRuntimeTag
             downloadProgress = WineDownloadProgress(
                 phase: task.phaseDescription,
                 progress: task.progress,
@@ -1245,7 +1577,7 @@ public final class SettingsViewModel {
                 speed: download?.speed ?? previous?.speed
             )
         case .completed:
-            guard task.outcome == "runtimePairReady" || task.outcome == "wineInstalled" else {
+            guard ["runtimePairReady", "wineInstalled", "experimentalRuntimeReady"].contains(task.outcome ?? "") else {
                 wineRecoveryDetail = "Wine 任务缺少已安装结果"
                 errorMessage = wineRecoveryRequired
                 activeWineDownloadTag = nil
@@ -1433,12 +1765,15 @@ public final class SettingsViewModel {
     }
 
     private func enqueueIntegrityRepair(for gameID: String, selectedDirectory: URL?) async throws {
+        if await gameRegistry.getGame(by: gameID)?.clientRegion == .channel {
+            throw TaskScheduler.SchedulerError.invalidRequest(L10n.text("请通过对应的 B 服启动器修复文件"))
+        }
         var context: [String: String] = [:]
         if let url = selectedDirectory {
-            guard url.startAccessingSecurityScopedResource() else {
+            guard let selectedAccess = SecurityScopedURLAccess(url: url) else {
                 throw GameRegistry.RegistrationError.permissionRequired(L10n.text("游戏目录没有写入授权"))
             }
-            defer { url.stopAccessingSecurityScopedResource() }
+            defer { selectedAccess.stop() }
             let location = try fileSystemRepository.makeGameLocation(gameID: gameID, for: url, scope: .readWrite)
             context["repairWriteBookmark"] = location.bookmarkData?.base64EncodedString()
         }
@@ -1490,14 +1825,15 @@ public final class SettingsViewModel {
             try Task.checkCancellation()
             let access = try fileSystemRepository.acquireSecurityScopedAccess(location)
             defer { access.stop() }
-            let screenshots = access.url.appendingPathComponent("ScreenShot", isDirectory: true)
+            let directoryName = game.type.definition.screenshotDirectoryName
+            let screenshots = access.url.appendingPathComponent(directoryName, isDirectory: true)
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: screenshots.path, isDirectory: &isDirectory) else {
                 toastCenter.show(L10n.text("截图目录尚未生成，请先在游戏内保存截图。"))
                 return
             }
             guard isDirectory.boolValue else {
-                errorMessage = L10n.text("无法打开截图目录：ScreenShot 路径不是文件夹。")
+                errorMessage = L10n.text("无法打开截图目录：%@ 路径不是文件夹。", directoryName)
                 return
             }
             if access.resolvedLocation.requiresPersistenceUpdate(from: location) {

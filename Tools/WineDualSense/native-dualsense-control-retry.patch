@@ -1,0 +1,233 @@
+diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -9,6 +9,9 @@
+     _Atomic BOOL quit;
+     BYTE pending[47];  /* bytes 1-47 of the game's USB output report 0x02, merged */
+     BYTE motors[2];    /* the game's last rumble values, right and left */
++    unsigned int control_retries;
++    BOOL control_failure_reported;
++    UInt64 rumble_queued_log_at, rumble_sent_log_at, control_failure_log_at;
+     BYTE seq;
+     int sock, lock_fd;
+     char path[104];
+@@ -49,6 +52,22 @@
+     {38, 0x02, 41, 1},  /* lightbar setup */
+ };
+ 
++/* Two additional attempts, using the writer's normal control cadence. */
++enum { BT_CONTROL_MAX_RETRIES = 2 };
++
++static void bt_merge_control(BYTE newer[47], const BYTE older[47])
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(bt_fields); i++)
++    {
++        BYTE flag = bt_fields[i].flag, mask = bt_fields[i].mask & older[flag] & ~newer[flag];
++        if (!mask) continue;
++        newer[flag] |= mask;
++        memcpy(newer + bt_fields[i].offset, older + bt_fields[i].offset, bt_fields[i].length);
++    }
++}
++
+ static mach_timebase_info_data_t bt_timebase;
+ static pthread_once_t bt_timebase_once = PTHREAD_ONCE_INIT;
+ 
+@@ -74,28 +93,25 @@
+     semaphore_timedwait(pad->wake, (mach_timespec_t){(unsigned int)(nanos / 1000000000), (clock_res_t)(nanos % 1000000000)});
+ }
+ 
+-static BOOL bt_write(struct bt_pad *pad, BYTE *report, UINT size)
++static IOReturn bt_write(struct bt_pad *pad, BYTE *report, UINT size)
+ {
+     UINT32 crc = bt_crc32(0xa2, report, size - 4);
++    IOReturn status;
+     int i;
+ 
+     for (i = 0; i < 4; i++) report[size - 4 + i] = crc >> (8 * i);
+-    if (!IOHIDDeviceSetReport(pad->device, kIOHIDReportTypeOutput, report[0], report, size))
+-    {
+-        pad->write_failed = FALSE;
+-        return TRUE;
+-    }
++    status = IOHIDDeviceSetReport(pad->device, kIOHIDReportTypeOutput, report[0], report, size);
+     /* The writer is a native pthread and cannot use Wine's logger. */
+-    if (pad->debug && !pad->write_failed)
++    if (status != kIOReturnSuccess && pad->debug && !pad->write_failed)
+         fprintf(stderr, "DualSense Bluetooth output 0x%02x failed\n", report[0]);
+-    pad->write_failed = TRUE;
+-    return FALSE;
++    pad->write_failed = status != kIOReturnSuccess;
++    return status;
+ }
+ 
+ /* Report 0x31. In audio mode the rumble bits are the writer's to clear, so that
+  * a game's rumble or reset command cannot stop the haptics; out of it the pad
+  * rumbles with the game's last motor values. */
+-static void bt_control(struct bt_pad *pad, const BYTE *payload, BOOL audio)
++static IOReturn bt_control(struct bt_pad *pad, const BYTE *payload, BOOL audio, BOOL *rumbling)
+ {
+     BYTE report[78] = {0x31};
+ 
+@@ -116,7 +132,52 @@
+         pthread_mutex_unlock(&pad->lock);
+     }
+     report[41] &= ~4;
+-    bt_write(pad, report, sizeof(report));
++    if (rumbling) *rumbling = report[5] || report[6];
++    return bt_write(pad, report, sizeof(report));
++}
++
++static void bt_send_control(struct bt_pad *pad, const BYTE *payload, BOOL audio, unsigned int retries)
++{
++    BOOL rumbling;
++    IOReturn status = bt_control(pad, payload, audio, &rumbling);
++    UInt64 now = mach_absolute_time();
++
++    if (status == kIOReturnSuccess)
++    {
++        if (pad->control_failure_reported ||
++            (rumbling && (!pad->rumble_sent_log_at || now - pad->rumble_sent_log_at >= bt_ticks(30))))
++        {
++            fprintf(stderr, "MiPlay: DualSense host_pid=%d event=hid_control_sent recovered=%u rumbling=%u retries=%u\n",
++                    getpid(), (unsigned int)pad->control_failure_reported, (unsigned int)rumbling, retries);
++            pad->control_failure_reported = FALSE;
++            if (rumbling) pad->rumble_sent_log_at = now;
++        }
++        return;
++    }
++
++    if (!pad->control_failure_log_at || now - pad->control_failure_log_at >= bt_ticks(30))
++    {
++        fprintf(stderr, "MiPlay: DualSense host_pid=%d event=hid_control_write_failed status=0x%08x rumbling=%u retries=%u\n",
++                getpid(), (unsigned int)status, (unsigned int)rumbling, retries);
++        pad->control_failure_log_at = now;
++        pad->control_failure_reported = TRUE;
++    }
++    if (retries >= BT_CONTROL_MAX_RETRIES) return;
++
++    pthread_mutex_lock(&pad->lock);
++    if (pad->dirty)
++    {
++        /* Preserve fields the new report did not replace. Motor values come
++         * from pad->motors on each send, including a newer stop command. */
++        bt_merge_control(pad->pending, payload);
++    }
++    else
++    {
++        memcpy(pad->pending, payload, sizeof(pad->pending));
++        pad->control_retries = retries + 1;
++        pad->dirty = TRUE;
++    }
++    pthread_mutex_unlock(&pad->lock);
+ }
+ 
+ /* Reports 0x33 (the first, which sets the pad's audio up) and 0x32: 64 frames
+@@ -152,7 +213,7 @@
+         size = 142;
+     }
+     memcpy(report + offset, samples, 128);
+-    if (bt_write(pad, report, size) && !index && pad->debug)
++    if (bt_write(pad, report, size) == kIOReturnSuccess && !index && pad->debug)
+         fprintf(stderr, "DualSense Bluetooth PCM haptics sent format and first samples\n");
+ }
+ 
+@@ -201,7 +262,7 @@
+     BYTE payload[47];
+     signed char samples[128];
+     BOOL streaming = FALSE, audio, control;
+-    unsigned int index = 0, i, n;
++    unsigned int index = 0, i, n, control_retries = 0;
+     UInt64 now, next_pcm = 0, next_control = 0, wake_at;
+ 
+     policy.period = (uint32_t)bt_ticks(pcm_period);
+@@ -213,8 +274,8 @@
+ 
+     while (!pad->quit)
+     {
++        pthread_mutex_lock(&pad->lock);
+         now = mach_absolute_time();
+-        pthread_mutex_lock(&pad->lock);
+         if (now - pad->input_at > bt_ticks(0.5))
+         {
+             pthread_mutex_unlock(&pad->lock);
+@@ -228,19 +289,20 @@
+         if ((control = pad->dirty && now >= next_control))
+         {
+             memcpy(payload, pad->pending, sizeof(payload));
++            control_retries = pad->control_retries;
+             pad->dirty = FALSE;
+         }
+         pthread_mutex_unlock(&pad->lock);
+ 
+         if (control)
+         {
+-            bt_control(pad, payload, audio || streaming);
++            bt_send_control(pad, payload, audio || streaming, control_retries);
+             next_control = mach_absolute_time() + bt_ticks(audio || streaming ? streaming_gap : 0.016);
+         }
+         if (audio && !streaming)
+         {
+             if (pad->debug) fprintf(stderr, "Starting DualSense Bluetooth PCM haptics\n");
+-            bt_control(pad, NULL, TRUE);
++            bt_control(pad, NULL, TRUE, NULL);
+             streaming = TRUE;
+             index = 0;
+             next_pcm = mach_absolute_time() + bt_ticks(0.030);
+@@ -265,7 +327,7 @@
+             {
+                 /* Let the silent tail reach the actuators, then rumble again. */
+                 mach_wait_until(mach_absolute_time() + bt_ticks(0.030));
+-                bt_control(pad, NULL, FALSE);
++                bt_control(pad, NULL, FALSE, NULL);
+                 if (pad->debug) fprintf(stderr, "Stopped DualSense Bluetooth PCM haptics\n");
+                 streaming = FALSE;
+             }
+@@ -288,32 +350,35 @@
+ {
+     const BYTE *update = usb + 1;
+     BYTE merged[47];
+-    unsigned int i;
++    BOOL log_rumble = FALSE;
+ 
+     pthread_mutex_lock(&pad->lock);
+     memcpy(merged, update, sizeof(merged));
+-    if (pad->dirty)
+-    {
+-        for (i = 0; i < ARRAY_SIZE(bt_fields); i++)
+-        {
+-            BYTE flag = bt_fields[i].flag, mask = bt_fields[i].mask & pad->pending[flag] & ~update[flag];
+-            if (!mask) continue;
+-            merged[flag] |= mask;
+-            memcpy(merged + bt_fields[i].offset, pad->pending + bt_fields[i].offset, bt_fields[i].length);
+-        }
+-    }
++    if (pad->dirty) bt_merge_control(merged, pad->pending);
+     /* 0x02 on its own preserves the motor values. Games often use it
+      * while updating their lights and triggers. */
+     if ((update[0] & 1) || (update[38] & 4))
+     {
+         pad->motors[0] = update[2];
+         pad->motors[1] = update[3];
++        if (pad->motors[0] || pad->motors[1])
++        {
++            UInt64 now = mach_absolute_time();
++            if (!pad->rumble_queued_log_at || now - pad->rumble_queued_log_at >= bt_ticks(30))
++            {
++                pad->rumble_queued_log_at = now;
++                log_rumble = TRUE;
++            }
++        }
+     }
+     else if (!(update[0] & 2)) pad->motors[0] = pad->motors[1] = 0;
+     memcpy(pad->pending, merged, sizeof(merged));
++    pad->control_retries = 0;
+     pad->dirty = TRUE;
+     pthread_mutex_unlock(&pad->lock);
+     semaphore_signal(pad->wake);
++    if (log_rumble)
++        fprintf(stderr, "MiPlay: DualSense host_pid=%d event=hid_rumble_queued\n", getpid());
+ }
+ 
+ /* A winedevice crash can leave its socket inode behind. Serialize reclaims by

@@ -15,8 +15,8 @@ import UniformTypeIdentifiers
 
 /// 设置窗口内容。由 UtilityWindow 承载，接收键盘焦点但不接管主窗口身份。
 struct SettingsWindowScene: View {
+    let iconURLs: [GameType: URL]
     let settingsViewModel: SettingsViewModel
-    let gameIconURLs: [GameType: URL]
     let registerWindow: (NSWindow) -> Void
     @State private var selectedSidebarItem: SettingsSidebarItem = .general
     @State private var integrityAuthorization: SettingsViewModel.IntegrityRepairAuthorizationRequest?
@@ -24,21 +24,21 @@ struct SettingsWindowScene: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            SettingsSidebar(selection: $selectedSidebarItem, gameIconURLs: gameIconURLs)
-                .frame(width: 240)
+            SettingsSidebar(iconURLs: iconURLs, selection: $selectedSidebarItem)
+                .frame(width: 224)
 
             SettingsDetailView(
                 settingsViewModel: settingsViewModel,
                 selectedItem: selectedSidebarItem
             )
-            .frame(width: 560)
+            .frame(maxWidth: .infinity)
             .frame(maxHeight: .infinity, alignment: .topLeading)
         }
+        .background(SettingsPalette.canvas)
         .task { await settingsViewModel.loadSettings() }
-        // Expand the flexible panes before fixing the content size, so the
-        // unified titlebar's safe area does not leave an empty bottom strip.
+        // Draw through the native buttons' safe area while keeping the complete panel 800 × 500.
         .ignoresSafeArea(.container, edges: .top)
-        .frame(width: 800, height: 448)
+        .frame(width: SettingsWindowChrome.contentSize.width, height: SettingsWindowChrome.contentSize.height)
         .background(SettingsWindowChrome())
         .background(SettingsWindowPositioner())
         // 用户指令：点击主窗口时要能关闭设置窗口 —— 这里把本窗口注册给 AppDelegate。
@@ -54,6 +54,8 @@ struct SettingsWindowScene: View {
         .toastPresenter(settingsViewModel.toastCenter, alignment: .bottomTrailing,
                         insets: EdgeInsets(top: 0, leading: 0, bottom: 18, trailing: 18))
         .background { integrityAuthorizationPicker }
+        .toolbar(removing: .title)
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .environment(\.locale, L10n.locale)
     }
 
@@ -90,65 +92,115 @@ struct SettingsWindowScene: View {
 
 // MARK: - Sidebar
 
-/// A single floating surface replaces the split view's edge-to-edge sidebar
-/// and divider. The inset and corner radius follow the supplied macOS design.
 private struct SettingsSidebar: View {
+    let iconURLs: [GameType: URL]
     @Binding var selection: SettingsSidebarItem
-    let gameIconURLs: [GameType: URL]
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @FocusState private var focusedItem: SettingsSidebarItem?
+
+    private let appItems: [SettingsSidebarItem] = [.general, .graphicsComponents, .wineEnvironment]
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Native traffic lights are positioned above this empty drag area.
+        VStack(alignment: .leading, spacing: 0) {
             Color.clear
-                .frame(height: 42)
+                .frame(height: 54)
                 .contentShape(Rectangle())
                 .gesture(WindowDragGesture())
                 .allowsWindowActivationEvents(true)
                 .accessibilityHidden(true)
 
-            List(selection: $selection) {
-                Section(L10n.text("应用")) {
-                    sidebarRow(.general)
-                    sidebarRow(.graphicsComponents)
-                    sidebarRow(.wineEnvironment)
-                }
-                Section(L10n.text("游戏")) {
-                    ForEach(SettingsSidebarItem.gameItems, id: \.self) { item in
-                        sidebarRow(item)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    heading("应用")
+                    VStack(spacing: 2) {
+                        ForEach(appItems, id: \.self) { item in row(item, height: 35) }
                     }
+                    .padding(.top, 3)
+
+                    heading("游戏").padding(.top, 16)
+                    VStack(spacing: 0) {
+                        ForEach(SettingsSidebarItem.gameItems, id: \.self) { item in row(item, height: 40) }
+                    }
+                    .padding(.top, 2)
+
+                    Divider().padding(.horizontal, 10).padding(.vertical, 9)
+                    row(.about, height: 35)
                 }
-                Section {
-                    sidebarRow(.about)
-                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 12)
             }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-            .contentMargins(.top, 0, for: .scrollContent)
-            .focusEffectDisabled()
+            .scrollBounceBehavior(.basedOnSize)
+            .accessibilityElement(children: .contain)
             .accessibilityLabel(L10n.text("设置分类"))
         }
-        .clipShape(RoundedRectangle(cornerRadius: 18))
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
-        .padding(8)
+        .onMoveCommand { direction in
+            guard let focusedItem, direction == .up || direction == .down else { return }
+            let items = appItems + SettingsSidebarItem.gameItems + [.about]
+            guard let index = items.firstIndex(of: focusedItem) else { return }
+            let next = index + (direction == .up ? -1 : 1)
+            guard items.indices.contains(next) else { return }
+            selection = items[next]
+            self.focusedItem = items[next]
+        }
+        .background {
+            // Match the native settings panel's outer corners.
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(LinearGradient(stops: [
+                    .init(color: SettingsPalette.sidebarTop, location: 0),
+                    .init(color: SettingsPalette.sidebarMiddle, location: 0.52),
+                    .init(color: SettingsPalette.sidebarBottom, location: 1)
+                ], startPoint: .top, endPoint: .bottom))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.24 : 0.09), radius: 9, y: 5)
+        }
+        .padding(.leading, SettingsWindowChrome.sidebarInset)
+        .padding(.trailing, 8)
+        .padding(.vertical, SettingsWindowChrome.sidebarInset)
     }
 
-    private func sidebarRow(_ item: SettingsSidebarItem) -> some View {
-        Label {
-            Text(item.sidebarTitle)
-        } icon: {
-            if let gameType = item.gameType {
-                GameIconImage(gameType: gameType, cachedURL: gameIconURLs[gameType])
-                    .scaledToFit()
-                    .frame(width: 16, height: 16)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-            } else if let systemIcon = item.systemIcon {
-                Image(systemName: systemIcon)
+    private func heading(_ key: String) -> some View {
+        Text(L10n.text(key))
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(contrast == .increased ? Color.primary : SettingsPalette.sidebarHeader)
+            .frame(minHeight: 15)
+            .padding(.leading, 10)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func row(_ item: SettingsSidebarItem, height: CGFloat) -> some View {
+        let selected = selection == item
+        return Button { selection = item } label: {
+            HStack(spacing: 8) {
+                Group {
+                    if let game = item.gameType {
+                        GameIconImage(gameType: game, cachedURL: iconURLs[game])
+                            .scaledToFill()
+                            .frame(width: 26, height: 26)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    } else {
+                        Image(item.iconAsset)
+                            .renderingMode(.original)
+                            .colorMultiply(colorScheme == .dark ? .white : Color(white: 0.56))
+                    }
+                }
+                .frame(width: 26, height: 26)
+                .accessibilityHidden(true)
+                Text(item.sidebarTitle)
+                    .font(.body.weight(selected ? .medium : .regular))
+                    .foregroundStyle(contrast == .increased ? Color.primary :
+                                        (selected ? SettingsPalette.selectedLabel : SettingsPalette.sidebarLabel))
+                    .lineLimit(1)
             }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+            .background(selected ? SettingsPalette.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
-        .font(.system(size: 13))
-        .padding(.vertical, 3)
-        .listRowSeparator(.hidden)
-        .tag(item)
+        .buttonStyle(.plain)
+        .focused($focusedItem, equals: item)
+        .help(item.title)
+        .accessibilityLabel(Text(item.title))
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -162,13 +214,16 @@ enum SettingsSidebarItem: Hashable {
     /// Only games explicitly included in the built-in catalog appear here.
     static var gameItems: [SettingsSidebarItem] { GameType.allCases.map(Self.game) }
 
-    var systemIcon: String? {
+    var iconAsset: String {
         switch self {
-        case .general: return "gearshape"
-        case .graphicsComponents: return "cpu"
-        case .game: return nil
-        case .wineEnvironment: return "wineglass"
-        case .about: return "info.circle"
+        case .general: "SettingsGeneral"
+        case .graphicsComponents: "SettingsGraphics"
+        case .wineEnvironment: "SettingsWine"
+        case .about: "SettingsAbout"
+        case .game(.genshinImpact): "SettingsGenshin"
+        case .game(.honkaiStarRail): "SettingsStarRail"
+        case .game(.zenlessZoneZero): "SettingsZenless"
+        case .game(.petitPlanet): "SettingsPetitPlanet"
         }
     }
 
@@ -205,12 +260,17 @@ struct SettingsDetailView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(selectedItem.title)
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 18, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
-                .padding(.horizontal, 20)
-                .padding(.top, 16)
+                .foregroundStyle(SettingsPalette.label)
+                .frame(height: 24)
+                .padding(.horizontal, 24)
+                .padding(.top, 18)
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .gesture(WindowDragGesture())
+                .allowsWindowActivationEvents(true)
 
             detailContent
                 .id(selectedItem)

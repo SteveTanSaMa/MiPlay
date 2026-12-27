@@ -117,9 +117,9 @@ public struct BuiltInWineVersions {
         return [
             WineVersionSource(
                 tagName: fixedTag,
-                displayName: L10n.text("MiPlay Wine 11.0-1（已签名）"),
+                displayName: L10n.text("Wine 11.22 x86_64（WineForge）"),
                 githubReleaseURL: WineRuntimeDescriptor.stable.source.releaseAPIURL,
-                assetNameFilter: "osx64",
+                assetNameFilter: "dmg",
                 description: L10n.text("MiPlay 托管的签名 Wine 运行时；上游发布标识保留为 %@", String(describing: fixedTag))
             ),
         ]

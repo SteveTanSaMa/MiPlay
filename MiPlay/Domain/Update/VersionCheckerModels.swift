@@ -49,8 +49,7 @@ extension VersionChecker {
         case unmapped
     }
 
-    /// Raw config.ini evidence. The field name is retained verbatim after
-    /// whitespace normalization; no channel/cps meaning is inferred.
+    /// Configuration evidence with canonical General section and field names.
     public struct ConfigIniField: Codable, Sendable, Equatable {
         public let section: String
         public let key: String
@@ -149,6 +148,8 @@ extension VersionChecker {
         public let updateAvailable: Bool
         public let localEvidence: LocalEvidence
         public let conflictDetails: [String]
+        let checkedLocation: GameLocation?
+        let detectedRegion: GameClientRegion
 
         public static let unknown = VersionCheckResult(
             outcome: .unknown,
@@ -164,7 +165,9 @@ extension VersionChecker {
             latestVersion: String?,
             updateAvailable: Bool,
             localEvidence: LocalEvidence = .empty,
-            conflictDetails: [String] = []
+            conflictDetails: [String] = [],
+            checkedLocation: GameLocation? = nil,
+            detectedRegion: GameClientRegion = .unknown
         ) {
             self.outcome = outcome ?? (updateAvailable ? .updateAvailable : .current)
             self.currentVersion = currentVersion
@@ -172,6 +175,8 @@ extension VersionChecker {
             self.updateAvailable = updateAvailable
             self.localEvidence = localEvidence
             self.conflictDetails = conflictDetails
+            self.checkedLocation = checkedLocation
+            self.detectedRegion = detectedRegion
         }
     }
 }

@@ -681,7 +681,7 @@ index 8143208..5e087ff 100644
  
  static CRITICAL_SECTION g_notif_lock;
  static CRITICAL_SECTION_DEBUG g_notif_lock_debug =
-@@ -1273,6 +1501,54 @@ static CRITICAL_SECTION_DEBUG g_notif_lock_debug =
+@@ -1273,6 +1501,60 @@ static CRITICAL_SECTION_DEBUG g_notif_lock_debug =
  };
  static CRITICAL_SECTION g_notif_lock = { &g_notif_lock_debug, -1, 0, 0, 0, 0 };
  
@@ -721,7 +721,13 @@ index 8143208..5e087ff 100644
 +        {
 +            for (i = 0; i < count; ++i)
 +            {
-+                if (change->added) IMMNotificationClient_OnDeviceAdded(clients[i], id);
++                if (change->added)
++                {
++                    miplay_log_dualsense_endpoint(change->device, 0, "notification_added", "sent", S_OK);
++                    IMMNotificationClient_OnDeviceAdded(clients[i], id);
++                }
++                miplay_log_dualsense_endpoint(change->device, 0, "notification_state",
++                        change->state == DEVICE_STATE_ACTIVE ? "active" : "not_present", S_OK);
 +                IMMNotificationClient_OnDeviceStateChanged(clients[i], id, change->state);
 +            }
 +            CoTaskMemFree(id);
@@ -736,7 +742,7 @@ index 8143208..5e087ff 100644
  static void notify_clients(EDataFlow flow, ERole role, const WCHAR *id)
  {
      struct NotificationClientWrapper *wrapper;
-@@ -1347,12 +1623,26 @@ static BOOL notify_if_changed(EDataFlow flow, ERole role, HKEY key,
+@@ -1347,12 +1629,26 @@ static BOOL notify_if_changed(EDataFlow flow, ERole role, HKEY key,
      return TRUE;
  }
  
@@ -766,7 +772,7 @@ index 8143208..5e087ff 100644
  
      SetThreadDescription(GetCurrentThread(), L"wine_mmdevapi_notification");
  
-@@ -1360,11 +1650,12 @@ static DWORD WINAPI notif_thread_proc(void *user)
+@@ -1360,11 +1656,12 @@ static DWORD WINAPI notif_thread_proc(void *user)
      lstrcatW(reg_key, L"\\");
      lstrcatW(reg_key, drvs.module_name);
  
@@ -783,7 +789,7 @@ index 8143208..5e087ff 100644
  
      size = sizeof(out_name);
      if(RegQueryValueExW(key, L"DefaultOutput", 0, NULL, (BYTE*)out_name, &size) != ERROR_SUCCESS)
-@@ -1382,17 +1673,49 @@ static DWORD WINAPI notif_thread_proc(void *user)
+@@ -1382,17 +1679,49 @@ static DWORD WINAPI notif_thread_proc(void *user)
      if(RegQueryValueExW(key, L"DefaultVoiceInput", 0, NULL, (BYTE*)vin_name, &size) != ERROR_SUCCESS)
          vin_name[0] = 0;
  
@@ -841,7 +847,7 @@ index 8143208..5e087ff 100644
          notify_if_changed(eRender, eConsole, key, L"DefaultOutput",
                  out_name, &MMDevice_def_play->IMMDevice_iface);
          notify_if_changed(eRender, eCommunications, key, L"DefaultVoiceOutput",
-@@ -1405,11 +1728,17 @@ static DWORD WINAPI notif_thread_proc(void *user)
+@@ -1405,11 +1734,17 @@ static DWORD WINAPI notif_thread_proc(void *user)
          LeaveCriticalSection(&g_notif_lock);
      }
  
@@ -864,10 +870,11 @@ index 8143208..5e087ff 100644
  }
  
  static HRESULT WINAPI MMDevEnum_RegisterEndpointNotificationCallback(IMMDeviceEnumerator *iface, IMMNotificationClient *client)
-@@ -1431,11 +1760,24 @@ static HRESULT WINAPI MMDevEnum_RegisterEndpointNotificationCallback(IMMDeviceEn
+@@ -1431,11 +1766,25 @@ static HRESULT WINAPI MMDevEnum_RegisterEndpointNotificationCallback(IMMDeviceEn
      EnterCriticalSection(&g_notif_lock);
  
      list_add_tail(&g_notif_clients, &wrapper->entry);
++    MESSAGE("MiPlay: DualSense phase=notification_registered win_pid=%lu\n", GetCurrentProcessId());
 +    InterlockedIncrement(&miplay_subscribers);
  
 -    if(!g_notif_thread){
@@ -892,7 +899,7 @@ index 8143208..5e087ff 100644
      }
  
      LeaveCriticalSection(&g_notif_lock);
-@@ -1447,6 +1789,7 @@ static HRESULT WINAPI MMDevEnum_UnregisterEndpointNotificationCallback(IMMDevice
+@@ -1447,6 +1796,7 @@ static HRESULT WINAPI MMDevEnum_UnregisterEndpointNotificationCallback(IMMDevice
  {
      MMDevEnumImpl *This = impl_from_IMMDeviceEnumerator(iface);
      struct NotificationClientWrapper *wrapper;
@@ -900,7 +907,7 @@ index 8143208..5e087ff 100644
  
      TRACE("(%p)->(%p)\n", This, client);
  
-@@ -1459,6 +1802,17 @@ static HRESULT WINAPI MMDevEnum_UnregisterEndpointNotificationCallback(IMMDevice
+@@ -1459,6 +1809,17 @@ static HRESULT WINAPI MMDevEnum_UnregisterEndpointNotificationCallback(IMMDevice
          if(wrapper->client == client){
              list_remove(&wrapper->entry);
              free(wrapper);
@@ -918,7 +925,7 @@ index 8143208..5e087ff 100644
              LeaveCriticalSection(&g_notif_lock);
              return S_OK;
          }
-@@ -1608,7 +1962,9 @@ static HRESULT WINAPI MMDevPropStore_GetAt(IPropertyStore *iface, DWORD prop, PR
+@@ -1608,7 +1969,9 @@ static HRESULT WINAPI MMDevPropStore_GetAt(IPropertyStore *iface, DWORD prop, PR
  static HRESULT WINAPI MMDevPropStore_GetValue(IPropertyStore *iface, REFPROPERTYKEY key, PROPVARIANT *pv)
  {
      MMDevPropStore *This = impl_from_IPropertyStore(iface);
@@ -928,7 +935,7 @@ index 8143208..5e087ff 100644
      TRACE("(%p)->(\"%s,%lu\", %p)\n", This, key ? debugstr_guid(&key->fmtid) : NULL, key ? key->pid : 0, pv);
  
      if (!key || !pv)
-@@ -1628,7 +1984,32 @@ static HRESULT WINAPI MMDevPropStore_GetValue(IPropertyStore *iface, REFPROPERTY
+@@ -1628,7 +1991,32 @@ static HRESULT WINAPI MMDevPropStore_GetValue(IPropertyStore *iface, REFPROPERTY
          return S_OK;
      }
  

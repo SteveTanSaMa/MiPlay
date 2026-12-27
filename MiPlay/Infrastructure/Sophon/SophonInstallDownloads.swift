@@ -180,7 +180,8 @@ extension SophonInstaller {
             }
         }
 
-        func writeReady(_ indices: [Int], fileIndex: Int, state: SophonDownloadFile, finishing: Bool) async throws {
+        func writeReady(_ indices: [Int], fileIndex: Int, state: SophonDownloadFile,
+                        finishing: Bool) async throws {
             guard !indices.isEmpty else { return }
             try await spaceCheck?(pendingWrite)
             let writer = try state.writer ?? openResumeFile(state.dataURL, writing: true)
@@ -253,9 +254,10 @@ extension SophonInstaller {
             }
         }
 
-        await report(plan?.deferredBytes ?? 0)
-        do {
-            try await withThrowingTaskGroup(of: SophonDownloadedChunk.self) { group in
+        // Only the task group's consumer accesses the mutable download state.
+        return try await withThrowingTaskGroup(of: SophonDownloadedChunk.self, returning: Set<String>.self) { group in
+            await report(plan?.deferredBytes ?? 0)
+            do {
                 for (fileIndex, entry) in (plan?.pending ?? needs).enumerated() {
                     try Task.checkCancellation()
                     let (file, category) = entry
@@ -297,21 +299,25 @@ extension SophonInstaller {
                 while let result = try await group.next() {
                     try await consume(result)
                 }
+            } catch {
+                // Stop and join network tasks before saving the resume state.
+                group.cancelAll()
+                try? await group.waitForAll()
+
+                // Persist the already written part of the last checkpoint batch
+                // on cancellation or a different file's download failure.
+                var checkpointError: Error?
+                if error is CancellationError {
+                    do { try await drainReady(finishing: false) } catch { checkpointError = error }
+                }
+                for state in active.values {
+                    defer { try? state.writer?.close() }
+                    do { try state.flush(to: cache) } catch { checkpointError = error }
+                }
+                throw checkpointError ?? error
             }
-        } catch {
-            // Persist the already written part of the last checkpoint batch
-            // on cancellation or a different file's download failure.
-            var checkpointError: Error?
-            if error is CancellationError {
-                do { try await drainReady(finishing: false) } catch { checkpointError = error }
-            }
-            for state in active.values {
-                defer { try? state.writer?.close() }
-                do { try state.flush(to: cache) } catch { checkpointError = error }
-            }
-            throw checkpointError ?? error
+            return keys
         }
-        return keys
     }
 
     nonisolated private static func downloadMemory(for chunk: SophonChunk) -> UInt64 {

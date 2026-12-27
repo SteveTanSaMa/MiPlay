@@ -20,6 +20,12 @@ import XCTest
               {"id": "future_graphics_option", "isEnabled": false, "value": "keep-exact-value"}
             ],
             "HonkaiStarRail": [{"id": "fps_unlock", "isEnabled": true}]
+          },
+          "perGameSettings": {
+            "GenshinImpact": {
+              "gameID": "GenshinImpact",
+              "lsfg": {"enabled": true, "multiplier": 2, "targetFPS": 120}
+            }
           }
         }
         """#.utf8)
@@ -35,6 +41,8 @@ import XCTest
         XCTAssertEqual(settings.environmentVariables, ["MTL_HUD_ENABLED": "1"])
         XCTAssertEqual(settings.registryValues["RetinaMode"], "n")
         XCTAssertEqual(settings.registryValues["LeftCommandIsCtrl"], "y")
+        XCTAssertEqual(data.perGameSettings[GameType.genshinImpact.rawValue]?.lsfg,
+                       LSFGSettings(enabled: true, multiplier: 2, targetFPS: 120))
         XCTAssertFalse(data.performanceOptions.values.flatMap { $0 }.contains { $0.id == "fps_unlock" })
 
         let encoded = try JSONEncoder().encode(data)

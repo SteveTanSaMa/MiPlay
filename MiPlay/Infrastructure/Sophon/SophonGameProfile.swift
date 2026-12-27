@@ -4,13 +4,34 @@ import Foundation
 /// explicitly provide its own markers; a new game cannot inherit another
 /// title's layout merely because it uses Sophon.
 nonisolated enum SophonGameProfile {
-    static func audioResources(for game: GameType) -> [(String, String, String)] {
+    static func gameID(for game: GameType, region: GameClientRegion) throws -> String {
+        guard let id = game.officialGameID(for: region) else {
+            throw SophonProtocolError.unsupported("此游戏暂不支持该客户端的 Sophon 下载")
+        }
+        return id
+    }
+
+    static func executable(for game: GameType, region: GameClientRegion) -> String {
+        game.executableName(for: region)
+    }
+
+    static func downloadEndpoint(_ method: String, region: GameClientRegion) -> URLComponents {
+        let host = region == .global ? "sg-public-api.hoyoverse.com" : "api-takumi.mihoyo.com"
+        var endpoint = URLComponents()
+        endpoint.scheme = "https"
+        endpoint.host = host
+        endpoint.path = "/downloader/sophon_chunk/api/\(method)"
+        return endpoint
+    }
+
+    static func audioResources(for game: GameType, region: GameClientRegion = .cn) -> [(String, String, String)] {
         switch game {
         case .genshinImpact:
-            return [("zh-cn", "Chinese", "YuanShen_Data/StreamingAssets/AudioAssets/Chinese"),
-                    ("en-us", "English(US)", "YuanShen_Data/StreamingAssets/AudioAssets/English(US)"),
-                    ("ja-jp", "Japanese", "YuanShen_Data/StreamingAssets/AudioAssets/Japanese"),
-                    ("ko-kr", "Korean", "YuanShen_Data/StreamingAssets/AudioAssets/Korean")]
+            let data = region == .global ? "GenshinImpact_Data" : "YuanShen_Data"
+            let voices = [("zh-cn", "Chinese"), ("en-us", "English(US)"), ("ja-jp", "Japanese"), ("ko-kr", "Korean")]
+            return voices.map { language, name in
+                (language, name, "\(data)/StreamingAssets/AudioAssets/\(name)")
+            }
         case .honkaiStarRail:
             return [("zh-cn", "Chinese", "StarRail_Data/Persistent/Audio/AudioPackage/Windows/Chinese(PRC)"),
                     ("en-us", "English(US)", "StarRail_Data/Persistent/Audio/AudioPackage/Windows/English"),
@@ -21,6 +42,7 @@ nonisolated enum SophonGameProfile {
                     ("en-us", "English(US)", "ZenlessZoneZero_Data/StreamingAssets/Audio/Windows/Full/En"),
                     ("ja-jp", "Japanese", "ZenlessZoneZero_Data/StreamingAssets/Audio/Windows/Full/Jp"),
                     ("ko-kr", "Korean", "ZenlessZoneZero_Data/StreamingAssets/Audio/Windows/Full/Kr")]
+        case .petitPlanet: return []
         }
     }
 }

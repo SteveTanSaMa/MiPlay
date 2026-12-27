@@ -51,7 +51,7 @@ import XCTest
             let session = try await provider.acquireGameEnvironment(gameID: "custom-zzz", runtime: source)
             let prefix = try await provider.prepareGamePrefix(runtime: session.runtime, lease: session.lease)
             let overrides = try String(contentsOf: prefix.url.appendingPathComponent("bootstrap-overrides"), encoding: .utf8)
-            XCTAssertEqual(overrides.contains("mscoree,mshtml=d"), variant == .wine1122X86_64)
+            XCTAssertEqual(overrides.contains("mscoree,mshtml=d"), !variant.usesARM64Graphics)
             try await provider.releaseGamePrefixLease(session.lease)
         }
     }
@@ -70,19 +70,24 @@ import XCTest
         let support = try temporarySupport()
         defer { try? FileManager.default.removeItem(at: support) }
         let x86 = try WineGameEnvironmentStorage.roots(support: support, gameID: "ZenlessZoneZero", variant: descriptor.variant)
-        for other in [WineRuntimeVariant.stable, .wine1122ARM64] {
+        // `.stable` is this same WineForge variant now; compare only against
+        // the isolated experimental layout that remains for the ARM64 alpha.
+        for other in [WineRuntimeVariant.wine1122ARM64] {
             let roots = try WineGameEnvironmentStorage.roots(support: support, gameID: "ZenlessZoneZero", variant: other)
             XCTAssertEqual(x86.lock, roots.lock)
             XCTAssertNotEqual(x86.generations, roots.generations)
         }
     }
 
-    func testRetiredARM64ReleaseIsStillRecognizedForRecovery() throws {
+    func testARM64ReleaseIsSelectableAndPinned() throws {
         let variant = WineRuntimeVariant.wine1122ARM64
         XCTAssertEqual(variant.runtimeTag, "wine-11-22-alpha1")
         XCTAssertEqual(variant.descriptor.assetSize, 106_382_964)
         XCTAssertEqual(variant.descriptor.assetSHA256, "45480533a1b4bb7cbf6d1dc2ae05dee4546b2e655dd064b661621c3efd506ba1")
-        XCTAssertEqual(WineRuntimeVariant.selectableCases, [.stable, .wine1122X86_64])
+        XCTAssertEqual(WineRuntimeVariant.stable, .wine1122X86_64)
+        XCTAssertTrue(WineRuntimeVariant.selectableCases.contains(.stable))
+        XCTAssertTrue(variant.isSelectable)
+        XCTAssertTrue(variant.isExperimental)
         XCTAssertEqual(WineRuntimeDescriptor.approved(tag: variant.runtimeTag)?.variant, variant)
         XCTAssertNil(WineRuntimeDescriptor.approved(tag: "wine-11-22-alpha2"))
         XCTAssertEqual(WineRuntimeVariant.stable.runtimeTag, WineVersionManager.fixedRuntimeTag)
@@ -140,191 +145,49 @@ import XCTest
         _ = lease
     }
 
-    func testProviderSupportsNewWineAcrossGamesAndRejectsSharedExperimentalWineboot() async throws {
-        try XCTSkipUnless(WineRuntimeVariant.wine1122X86_64.isAvailable())
-        let support = try temporarySupport()
-        defer { try? FileManager.default.removeItem(at: support) }
-        let source = try runtime(support: support, variant: .wine1122X86_64)
-        let files = GameFileSystemRepository(appSupportDirectory: support)
-        let first = WineRuntimeProvider(processManager: ProcessManager(), fileSystemRepository: files)
-        let second = WineRuntimeProvider(processManager: ProcessManager(), fileSystemRepository: files)
-        do {
-            _ = try await first.prepareSharedPrefix(runtime: source)
-            XCTFail("Experimental Wine must never initialize the stable shared seed")
-        } catch WineRuntimeProvider.WineError.environmentNotReady { }
-        let environment = try await first.acquireGameEnvironment(gameID: "custom-zzz", runtime: source)
-        let genshin = try await second.acquireGameEnvironment(gameID: GameType.genshinImpact.rawValue, runtime: source)
-        let starRail = try await second.acquireGameEnvironment(gameID: GameType.honkaiStarRail.rawValue, runtime: source)
-        XCTAssertEqual(genshin.runtime.tagName, source.tagName)
-        XCTAssertEqual(starRail.runtime.tagName, source.tagName)
-        XCTAssertNotEqual(genshin.lease.prefix.url, starRail.lease.prefix.url)
-        XCTAssertNotEqual(environment.lease.prefix.url, genshin.lease.prefix.url)
-        try await second.releaseGamePrefixLease(genshin.lease)
-        try await second.releaseGamePrefixLease(starRail.lease)
-        do {
-            _ = try await second.acquireExistingGameEnvironment(gameID: "custom-zzz", variant: .stable)
-            XCTFail("Switching variant must retain the same game lock")
-        } catch WineRuntimeProvider.WineError.prefixBusy { }
-        _ = try await first.prepareGamePrefix(runtime: environment.runtime, lease: environment.lease)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: support.appendingPathComponent("WinePrefixes/shared").path))
-        try await first.releaseGamePrefixLease(environment.lease)
-        let existing = try await second.acquireExistingGameEnvironment(gameID: "custom-zzz", variant: .wine1122X86_64)
-        let again = try XCTUnwrap(existing)
-        XCTAssertEqual(again.runtime, environment.runtime)
-        try await second.releaseGamePrefixLease(again.lease)
-    }
-
-    func testInactiveWineForgePruningPreservesPrefixAndRestoresSameGeneration() async throws {
-        let variant = WineRuntimeVariant.wine1122X86_64
-        try XCTSkipUnless(variant.isAvailable())
-        let support = try temporarySupport()
-        defer { try? FileManager.default.removeItem(at: support) }
-        let source = try runtime(support: support, variant: variant)
-        let store = PersistenceStore(baseURL: support)
-        try await store.writeAppData(AppData(wineRuntimeVariant: variant))
-        let provider = WineRuntimeProvider(processManager: ProcessManager(),
-            fileSystemRepository: GameFileSystemRepository(appSupportDirectory: support), persistenceStore: store)
-        let gameID = GameType.zenlessZoneZero.rawValue
-        let leased = try await provider.acquireGameEnvironment(gameID: gameID, runtime: source)
-        let prefix = try await provider.prepareGamePrefix(runtime: leased.runtime, lease: leased.lease)
-        let settings = prefix.url.appendingPathComponent("game-settings.json")
-        let settingsData = Data(#"{"resolution":"3456x2234"}"#.utf8)
-        try settingsData.write(to: settings)
-        let ino = try FileManager.default.attributesOfItem(atPath: prefix.url.path)[.systemFileNumber] as? NSNumber
-
-        let selected = await provider.pruneInactiveRuntime(for: variant.descriptor, recoveryArchiveAvailable: { true })
-        XCTAssertFalse(selected)
-        try await store.updateAppData { $0.wineRuntimeVariant = .stable }
-        let locked = await provider.pruneInactiveRuntime(for: variant.descriptor, recoveryArchiveAvailable: { true })
-        XCTAssertFalse(locked, "A running game's own lease protects its runtime")
-        try await provider.releaseGamePrefixLease(leased.lease)
-
-        do {
-            let lease = try await WineRuntimeColdStorage.acquireUse(for: variant.descriptor, support: support)
-            defer { withExtendedLifetime(lease) {} }
-            let pending = await provider.pruneInactiveRuntime(for: variant.descriptor, recoveryArchiveAvailable: { true })
-            XCTAssertFalse(pending, "Source resolution must block cold pruning until game lease acquisition")
+    func testPinnedAssetDefaultIsAcceptedByCatalogValidation() throws {
+        let json = #"""
+        {
+          "schemaVersion": 1,
+          "defaultTag": "wineforge-test",
+          "defaultTagsByFamily": {"wineforge": "wineforge-test"},
+          "distributions": {
+            "wineforge-test": {
+              "family": "wineforge",
+              "selectionID": "wineForgeTest",
+              "displayName": "WineForge Test",
+              "selectable": true,
+              "nativeArchitecture": "x86_64",
+              "source": {
+                "id": "wineForgeGitHub",
+                "repository": "Alien4042x/WineForge",
+                "releaseTag": "0.6.0.9",
+                "strategy": "pinnedAsset",
+                "redirectHosts": ["objects.githubusercontent.com"]
+              },
+              "asset": {
+                "name": "WineForge.dmg",
+                "size": 1,
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "archive": {
+                "kind": "diskImage",
+                "appPath": "WineForge.app",
+                "enginePath": "Contents/Resources/Engine/WineForgeCore",
+                "teamID": "58HZ49VDDX"
+              },
+              "supportsColdStorage": false
+            }
+          }
         }
-        let experiment = variant.descriptor.experimentRoot(support: support)
-        let staging = experiment.appendingPathComponent(".staging")
-        let abandoned = staging.appendingPathComponent(UUID().uuidString.lowercased())
-        let unknown = staging.appendingPathComponent("keep")
-        let alias = staging.appendingPathComponent(UUID().uuidString.lowercased())
-        try FileManager.default.createDirectory(at: abandoned, withIntermediateDirectories: true)
-        try settingsData.write(to: unknown)
-        try FileManager.default.createSymbolicLink(atPath: alias.path, withDestinationPath: prefix.url.path)
-        let noArchive = await provider.pruneInactiveRuntime(for: variant.descriptor, recoveryArchiveAvailable: { false })
-        XCTAssertFalse(noArchive)
-        XCTAssertFalse(WineGameEnvironmentStorage.exists(abandoned))
-        XCTAssertTrue(WineGameEnvironmentStorage.exists(alias))
-        XCTAssertEqual(try Data(contentsOf: unknown), settingsData)
-        let executable = experiment.appendingPathComponent("lifecycle-test-sleeper")
-        let sleeperSource = support.appendingPathComponent("lifecycle-test-sleeper.c")
-        try Data("""
-            #include <unistd.h>
-            int main(void) {
-                char byte;
-                return read(STDIN_FILENO, &byte, 1) < 0;
-            }
-            """.utf8).write(to: sleeperSource)
-        let tools = ProcessManager()
-        _ = try await tools.launchAndWait(executablePath: "/usr/bin/xcrun",
-            arguments: ["clang", sleeperSource.path, "-o", executable.path], timeout: 20)
-        _ = try await tools.launchAndWait(executablePath: "/usr/bin/codesign",
-            arguments: ["--force", "--sign", "-", executable.path], timeout: 20)
-        do {
-            let orphan = Process()
-            let hold = Pipe()
-            orphan.executableURL = executable
-            orphan.standardInput = hold
-            try orphan.run()
-            defer {
-                try? hold.fileHandleForWriting.close()
-                if orphan.isRunning { orphan.terminate() }
-                orphan.waitUntilExit()
-            }
-            for _ in 0..<20 {
-                if try WineRuntimeColdStorage.hasLiveExecutable(in: experiment) { break }
-                try await Task.sleep(for: .milliseconds(25))
-            }
-            guard orphan.isRunning, try WineRuntimeColdStorage.hasLiveExecutable(in: experiment) else {
-                return XCTFail("The signed fixture must be running before testing the live-process guard")
-            }
-            let processActive = await provider.pruneInactiveRuntime(for: variant.descriptor, recoveryArchiveAvailable: { true })
-            XCTAssertTrue(orphan.isRunning, "The fixture must remain alive while maintenance checks it")
-            XCTAssertFalse(processActive, "A surviving executable must protect the runtime even without a game lease")
-        }
-        try FileManager.default.removeItem(at: executable)
-
-        let pendingRecovery = RecoveryRecord(kind: "processExit", gameID: gameID, phase: "restore",
-                                             detail: "protect isolated fixture")
-        try await store.updateAppData { $0.recoveryRecords.append(pendingRecovery) }
-        let needsRecovery = await provider.pruneInactiveRuntime(for: variant.descriptor, recoveryArchiveAvailable: { true })
-        XCTAssertFalse(needsRecovery)
-        try await store.updateAppData { $0.recoveryRecords.removeAll() }
-
-        let generations = try WineGameEnvironmentStorage.coldStorageGenerations(for: variant.descriptor, support: support)
-        let generation = try XCTUnwrap(generations.first)
-        XCTAssertEqual(try WineGameEnvironmentStorage.fingerprint(runtime: leased.runtime.rootURL), generation.manifest.sourceFingerprint)
-        XCTAssertFalse(try WineRuntimeColdStorage.hasLiveExecutable(in: experiment))
-        let pruned = await provider.pruneInactiveRuntime(for: variant.descriptor, recoveryArchiveAvailable: { true })
-        guard pruned else { return XCTFail("A verified recoverable and idle runtime should go cold") }
-        XCTAssertFalse(WineGameEnvironmentStorage.exists(source.rootURL))
-        XCTAssertFalse(WineGameEnvironmentStorage.exists(leased.runtime.rootURL))
-        XCTAssertNil(try WineGameEnvironmentStorage.snapshot(support: support, gameID: gameID, variant: variant))
-        let savedPrefixURL = try await provider.gamePrefixURL(gameID: gameID, variant: variant)
-        XCTAssertEqual(savedPrefixURL, prefix.url)
-        XCTAssertEqual(try Data(contentsOf: settings), settingsData)
-        try await provider.confirmGameStoppedForUpdate(gameID: gameID)
-
-        // Re-materialize a byte-identical independently published source. The
-        // codec/official archive selection is verified by separate tests.
-        let restoredSource = try runtime(support: support, variant: variant)
-        let restored = try await provider.acquireGameEnvironment(gameID: gameID, runtime: restoredSource)
-        XCTAssertEqual(restored.runtime, leased.runtime)
-        XCTAssertEqual(restored.prefix.url, prefix.url)
-        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: prefix.url.path)[.systemFileNumber] as? NSNumber, ino)
-        XCTAssertEqual(try Data(contentsOf: settings), settingsData)
-        try await provider.releaseGamePrefixLease(restored.lease)
+        """#
+        let decoded = try WineDistributionCatalog.decode(Data(json.utf8))
+        XCTAssertEqual(decoded.defaultTag, "wineforge-test")
+        XCTAssertEqual(decoded.distributions["wineforge-test"]?.selectionID, "wineForgeTest")
     }
 
-    func testApprovedDifferentialDependentsPinTheirBaselines() throws {
-        let url = try XCTUnwrap(Bundle.main.url(forResource: "wine-distributions", withExtension: "json",
-                                                subdirectory: "RuntimeAssets"))
-        var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-        var distributions = try XCTUnwrap(catalog["distributions"] as? [String: [String: Any]])
-        let stableTag = WineRuntimeDescriptor.stable.tag
-        let forgeTag = WineRuntimeDescriptor.wine1122X86_64.tag
-        let laterTag = "wineforge-future"
-        var later = try XCTUnwrap(distributions[forgeTag])
-        later["selectionID"] = laterTag
-        later["differential"] = [
-            "baselineTag": forgeTag, "name": "future.cdc.zst", "size": 1,
-            "sha256": String(repeating: "0", count: 64)
-        ]
-        distributions[laterTag] = later
-        catalog["distributions"] = distributions
 
-        let chain = try WineDistributionCatalog.decode(JSONSerialization.data(withJSONObject: catalog))
-        XCTAssertTrue(chain.isDifferentialBaseline(tag: stableTag))
-        XCTAssertTrue(chain.isDifferentialBaseline(tag: forgeTag))
-        XCTAssertFalse(chain.isDifferentialBaseline(tag: laterTag))
-
-        var forge = try XCTUnwrap(distributions[forgeTag])
-        var differential = try XCTUnwrap(forge["differential"] as? [String: Any])
-        differential["baselineTag"] = laterTag
-        forge["differential"] = differential
-        distributions[forgeTag] = forge
-        catalog["distributions"] = distributions
-        XCTAssertThrowsError(try WineDistributionCatalog.decode(JSONSerialization.data(withJSONObject: catalog)))
-
-        // The actual registry keeps the current version reclaimable until a
-        // release with a pinned differential that reads it is added.
-        XCTAssertTrue(WineRuntimeArchive.isBaseline(.stable))
-        XCTAssertFalse(WineRuntimeArchive.isBaseline(.wine1122X86_64))
-    }
-
-    func testRetiredARM64EnvironmentCanBeRecoveredButNotLaunched() async throws {
+    func testARM64EnvironmentCanBeLaunchedAndRecovered() async throws {
         let support = try temporarySupport()
         defer { try? FileManager.default.removeItem(at: support) }
         let source = try runtime(support: support, variant: .wine1122ARM64)
@@ -337,119 +200,56 @@ import XCTest
             sourceStamp: WineGameEnvironmentStorage.stamp(runtime: source.rootURL), previous: nil,
             sharedPrefix: support.appendingPathComponent("legacy-prefix")
         )
-        do {
-            _ = try await provider.acquireGameEnvironment(gameID: gameID, runtime: source)
-            XCTFail("Retired ARM64 may only participate in recovery")
-        } catch WineRuntimeProvider.WineError.environmentNotReady { }
+        try XCTSkipUnless(WineRuntimeVariant.wine1122ARM64.isAvailable())
+        let active = try await provider.acquireGameEnvironment(gameID: gameID, runtime: source)
+        XCTAssertEqual(active.runtime.rootURL, legacy.snapshot.runtime.rootURL)
+        try await provider.releaseGamePrefixLease(active.lease)
         let snapshots = try await provider.gameEnvironmentSnapshots(gameID: gameID)
         XCTAssertEqual(snapshots, [legacy.snapshot])
         let existing = try await provider.acquireExistingGameEnvironment(gameID: gameID, variant: .wine1122ARM64)
         let recovery = try XCTUnwrap(existing)
         try await provider.confirmGamePrefixStopped(runtime: recovery.runtime, lease: recovery.lease)
-        do {
-            _ = try await provider.prepareGamePrefix(runtime: recovery.runtime, lease: recovery.lease)
-            XCTFail("The recovery lease must not bootstrap an ARM64 prefix")
-        } catch WineRuntimeProvider.WineError.environmentNotReady { }
+        XCTAssertEqual(recovery.runtime.rootURL, active.runtime.rootURL)
         try await provider.releaseGamePrefixLease(recovery.lease)
     }
 
-    func testWrongLocalArchiveFailsWithoutPublishingOrTouchingStableFiles() async throws {
+
+}
+
+extension WineExperimentalRuntimeTests {
+    func testSharedSeedRestoresInPlaceAndKeepsPrivateChanges() throws {
+        typealias Storage = WineGameEnvironmentStorage
         let support = try temporarySupport()
         defer { try? FileManager.default.removeItem(at: support) }
-        let stable = try runtime(support: support, variant: .stable)
-        let stableBytes = try Data(contentsOf: stable.binaryURL)
-        let archive = support.appendingPathComponent("untrusted.dmg")
-        try Data("wrong archive".utf8).write(to: archive)
-        let files = GameFileSystemRepository(appSupportDirectory: support)
-        let process = ProcessManager()
-        let provider = WineRuntimeProvider(processManager: process, fileSystemRepository: files)
-        let downloader = WineVersionDownloader(networkProvider: NetworkDownloadProvider(), fileSystemRepository: files,
-                                               processManager: process, logWriter: LogWriter(fileSystemRepository: files))
-        let manager = WineExperimentalRuntimeManager(downloader: downloader, fileSystemRepository: files, wineRuntimeProvider: provider)
-        do {
-            _ = try await manager.install(variant: .wine1122X86_64, verifiedArchive: archive)
-            XCTFail("A caller's verification claim must not bypass the pinned archive identity")
-        } catch WineVersionDownloader.DownloaderError.integrityCheckFailed { }
-        let installed = try await manager.validatedRuntime(for: .wine1122X86_64)
-        XCTAssertNil(installed)
-        XCTAssertEqual(try Data(contentsOf: stable.binaryURL), stableBytes)
-        XCTAssertEqual(try String(contentsOf: archive, encoding: .utf8), "wrong archive")
-        let staging = WineRuntimeVariant.wine1122X86_64.descriptor.experimentRoot(support: support).appendingPathComponent(".staging")
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: staging.path).isEmpty)
-    }
-    func testRuntimeInstallWaitingOnAnotherLaunchCanBeCancelled() async throws {
-        let support = try temporarySupport()
-        defer { try? FileManager.default.removeItem(at: support) }
-        let experiment = WineRuntimeDescriptor.wine1122X86_64.experimentRoot(support: support)
-        try FileManager.default.createDirectory(at: experiment, withIntermediateDirectories: true)
-        let lock = open(experiment.appendingPathComponent(".installation.lock").path, O_CREAT | O_RDWR, 0o600)
-        guard lock >= 0 else { return XCTFail("Unable to create installation lock fixture") }
-        defer { close(lock) }
-        XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
-        let files = GameFileSystemRepository(appSupportDirectory: support)
-        let process = ProcessManager()
-        let provider = WineRuntimeProvider(processManager: process, fileSystemRepository: files)
-        let downloader = WineVersionDownloader(networkProvider: NetworkDownloadProvider(), fileSystemRepository: files,
-                                               processManager: process, logWriter: LogWriter(fileSystemRepository: files))
-        let manager = WineExperimentalRuntimeManager(downloader: downloader, fileSystemRepository: files, wineRuntimeProvider: provider)
-        let pending = Task {
-            try await manager.install(variant: .wine1122X86_64, verifiedArchive: support.appendingPathComponent("unused.dmg"))
+        for variant in WineRuntimeVariant.selectableCases where variant.usesCXPreview || !variant.isExperimental {
+            XCTAssertTrue(variant.descriptor.supportsColdStorage)
+            let source = try runtime(support: support, variant: variant)
+            let stamp = try Storage.stamp(runtime: source.rootURL)
+            let hash = try Storage.fingerprint(runtime: source.rootURL)
+            let id = "A-" + variant.runtimeTag
+            func publish(_ name: String) throws -> Storage.Stored {
+                try Storage.publish(support: support, gameID: name, sourceRuntime: source,
+                    fingerprint: hash, sourceStamp: stamp, previous: nil,
+                    sharedPrefix: support.appendingPathComponent("shared"))
+            }
+            let a = try publish(id)
+            let b = try publish("B-" + variant.runtimeTag)
+            let preferences = a.snapshot.prefix.url.appendingPathComponent("user.reg")
+            try Data("private".utf8).write(to: preferences)
+            let extra = b.snapshot.runtime.rootURL.appendingPathComponent("local.dll")
+            try Data("custom".utf8).write(to: extra)
+            XCTAssertFalse(try Storage.reclaimIdleRuntime(support: support, gameID: b.manifest.gameID,
+                variant: variant, expectedGeneration: b.generationURL))
+            XCTAssertTrue(try Storage.reclaimIdleRuntime(support: support, gameID: id,
+                variant: variant, expectedGeneration: a.generationURL))
+            XCTAssertFalse(Storage.exists(a.snapshot.runtime.rootURL))
+            XCTAssertTrue(Storage.exists(extra))
+            let restored = try XCTUnwrap(Storage.restoreColdRuntime(for: variant.descriptor,
+                support: support, gameID: id, source: source, sourceStamp: stamp))
+            XCTAssertEqual(restored.snapshot, a.snapshot)
+            XCTAssertEqual(try Data(contentsOf: preferences), Data("private".utf8))
+            XCTAssertFalse(Storage.exists(restored.snapshot.runtime.rootURL.appendingPathComponent("local.dll")))
+            XCTAssertEqual(try Storage.fingerprint(runtime: source.rootURL), hash)
         }
-        try await Task.sleep(for: .milliseconds(200))
-        pending.cancel()
-        do {
-            _ = try await pending.value
-            XCTFail("The waiting install must not create a source")
-        } catch is CancellationError { }
-        let installed = try await manager.validatedRuntime(for: .wine1122X86_64)
-        XCTAssertNil(installed)
     }
-
-    func testExperimentalStagingAndDownloaderAcceptOnlyTheExactPinnedAsset() throws {
-        let support = try temporarySupport()
-        defer { try? FileManager.default.removeItem(at: support) }
-        let descriptor = WineRuntimeVariant.wine1122X86_64.descriptor
-        let root = descriptor.experimentRoot(support: support).appendingPathComponent(".staging")
-        XCTAssertNoThrow(try WineVersionDownloader.ManagedStaging(rootURL: root, directoryURL: root.appendingPathComponent("fixture/runtime")))
-        let unknown = support.appendingPathComponent("WineExperiments/unapproved/.staging")
-        XCTAssertThrowsError(try WineVersionDownloader.ManagedStaging(rootURL: unknown, directoryURL: unknown.appendingPathComponent("fixture")))
-        let files = GameFileSystemRepository(appSupportDirectory: support)
-        let downloader = WineVersionDownloader(networkProvider: NetworkDownloadProvider(), fileSystemRepository: files,
-                                               processManager: ProcessManager(), logWriter: LogWriter(fileSystemRepository: files))
-        XCTAssertNoThrow(try downloader.validateApprovedAsset(descriptor.approvedAsset))
-        XCTAssertThrowsError(try downloader.validateApprovedAsset(WineRuntimeVariant.wine1122ARM64.descriptor.approvedAsset))
-        let unpinned = WineVersionDownloader.ApprovedAsset(
-            sourceID: descriptor.approvedAsset.sourceID, tagName: descriptor.tag, url: descriptor.assetURL,
-            assetName: descriptor.assetName, fileSize: descriptor.assetSize, expectedSHA256: nil)
-        XCTAssertThrowsError(try downloader.validateApprovedAsset(unpinned))
-    }
-
-    func testPinnedArchiveInstallationIsSourceOnlyAndIdempotentWhenProvided() async throws {
-        guard let path = ProcessInfo.processInfo.environment["MIPLAY_TEST_WINEFORGE_DMG"] else {
-            throw XCTSkip("Set MIPLAY_TEST_WINEFORGE_DMG to the verified official archive for the local integration check")
-        }
-        let support = try temporarySupport()
-        defer { try? FileManager.default.removeItem(at: support) }
-        let files = GameFileSystemRepository(appSupportDirectory: support)
-        let process = ProcessManager()
-        let provider = WineRuntimeProvider(processManager: process, fileSystemRepository: files)
-        let downloader = WineVersionDownloader(networkProvider: NetworkDownloadProvider(), fileSystemRepository: files,
-                                               processManager: process, logWriter: LogWriter(fileSystemRepository: files))
-        let manager = WineExperimentalRuntimeManager(downloader: downloader, fileSystemRepository: files, wineRuntimeProvider: provider)
-        let archive = URL(fileURLWithPath: path)
-        async let firstInstall = manager.install(variant: .wine1122X86_64, verifiedArchive: archive)
-        async let secondInstall = manager.install(variant: .wine1122X86_64, verifiedArchive: archive)
-        let (first, second) = try await (firstInstall, secondInstall)
-        XCTAssertEqual(first, second)
-        let descriptor = WineRuntimeDescriptor.wine1122X86_64
-        XCTAssertEqual(first.rootURL, descriptor.sourceRoot(support: support))
-        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: first.binaryURL.path))
-        let cache = try XCTUnwrap(WineRuntimeArchive.official(for: descriptor, support: support))
-        XCTAssertEqual(cache.lastPathComponent, "WineForge-11.22-official.dmg")
-        XCTAssertTrue(try WineRuntimeArchive.canRestore(for: descriptor, support: support))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: support.appendingPathComponent("WineVersions").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: support.appendingPathComponent("WinePrefixes").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: support.appendingPathComponent("WineEnvironments").path))
-    }
-
 }

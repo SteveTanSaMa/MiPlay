@@ -1,0 +1,57 @@
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -792,6 +792,11 @@
+     struct flush_shm_surface_params params;
+ 
+     TRACE( "surface %p, dirty %s\n", surface, wine_dbgstr_rect( dirty ) );
++
++    /* A child of a window in another process has to send the pixels to
++     * its parent. During a position/shape change we can still own USER.
++     * Leave the damage pending for the next unlocked message-loop flush. */
++    if (user_lock_owned()) return FALSE;
+ 
+     params.section = HandleToLong( surface->section );
+     params.hwnd = HandleToLong( surface->header.hwnd );
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -337,18 +337,24 @@
+ void user_lock(void)
+ {
+     pthread_mutex_lock( &user_mutex );
+-    if (!user_lock_rec++) user_lock_thread = GetCurrentThreadId();
++    if (!user_lock_rec++) __atomic_store_n( &user_lock_thread, GetCurrentThreadId(), __ATOMIC_RELAXED );
+ }
+ 
+ void user_unlock(void)
+ {
+-    if (!--user_lock_rec) user_lock_thread = 0;
++    if (!--user_lock_rec) __atomic_store_n( &user_lock_thread, 0, __ATOMIC_RELAXED );
+     pthread_mutex_unlock( &user_mutex );
+ }
+ 
++BOOL user_lock_owned(void)
++{
++    /* Only compare ownership. Never acquire USER while holding a surface. */
++    return __atomic_load_n( &user_lock_thread, __ATOMIC_RELAXED ) == GetCurrentThreadId();
++}
++
+ void user_check_not_lock(void)
+ {
+-    if (user_lock_thread == GetCurrentThreadId())
++    if (user_lock_owned())
+     {
+         ERR( "BUG: holding USER lock\n" );
+         assert( 0 );
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -209,6 +209,7 @@
+ extern void reset_monitor_update_serial(void);
+ extern void user_lock(void);
+ extern void user_unlock(void);
++extern BOOL user_lock_owned(void);
+ extern void user_check_not_lock(void);
+ extern BOOL get_gpu_uuid_from_luid( const LUID *luid, GUID *uuid );
+ extern BOOL get_gpu_info_from_uuid( const GUID *uuid, LUID *luid, UINT32 *node_mask, char *name );

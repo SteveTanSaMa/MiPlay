@@ -44,9 +44,23 @@ struct PrimaryActionButton: View {
 
     var body: some View {
         Button(action: action) {
-            LauncherActionLabel(title: state.label, symbol: actionSymbol)
+            if case .inProgress = state {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    let phase = detail ?? ""
+                    Text(verbatim: phase.isEmpty ? state.label : phase)
+                        .font(.headline)
+                        .monospacedDigit()
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .minimumScaleFactor(0.85)
+                }
+                .padding(.horizontal, 10)
+            } else {
+                LauncherActionLabel(title: state.label, symbol: actionSymbol)
+            }
         }
-        .buttonStyle(LauncherGlassButtonStyle(size: size))
+        .buttonStyle(LauncherGlassButtonStyle(size: size, busy: state.isLoading))
         .focusEffectDisabled()
         .foregroundStyle(.primary)
         .disabled(!state.isEnabled)

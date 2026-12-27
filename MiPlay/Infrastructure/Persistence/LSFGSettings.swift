@@ -45,9 +45,9 @@ nonisolated public struct LSFGSettings: Codable, Sendable, Equatable {
 
         public var errorDescription: String? {
             switch self {
-            case .multiplier: return "LSFG 插帧倍率应为 2、3 或 4。"
-            case .flowScale: return "LSFG 光流分辨率应在 25% 至 100% 之间。"
-            case .targetFPS: return "LSFG 目标帧率应在 1 至 1000 FPS 之间。"
+            case .multiplier: return L10n.text("LSFG 插帧倍率应为 2、3 或 4。")
+            case .flowScale: return L10n.text("LSFG 光流分辨率应在 25% 至 100% 之间。")
+            case .targetFPS: return L10n.text("LSFG 目标帧率应在 1 至 1000 FPS 之间。")
             }
         }
     }

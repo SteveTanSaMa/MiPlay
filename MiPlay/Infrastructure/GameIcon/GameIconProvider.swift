@@ -3,14 +3,18 @@
 //  MiPlay
 //
 
+import CoreGraphics
 import Foundation
+import ImageIO
 
 // Source: 用户反馈 — 打包后的启动器 app 缺少图标，可用官方应用的 icon
 //
 // 图标来源：HoYoPlay（hyp-connect）公开接口 `getGames`，按 `biz`
-// （hk4e_cn / hkrpg_cn / nap_cn / *_global）取官方游戏图标 PNG。
-// 下载后转成 `.icns` 缓存到 `RuntimeAssets/GameIcons/<GameType>.icns`，
-// 下载或转换失败时可以使用可选的随包图标，游戏 App 仍可创建，后续继续补齐缓存。
+// （hk4e_cn / hkrpg_cn / nap_cn / *_global）取官方图标。主界面沿用
+// `display.icon` 原始方图，缓存到 `GameIcons/<GameType>.icns`；Dock/Finder
+// 的 `.app` 图标用 `display.shortcut`（多尺寸 ICO，回退 `display.icon`）
+// 完整放进 macOS 标准圆角网格，缓存到 `GameIcons/Dock/v2/<GameType>.icns`，
+// 下载或转换失败时，界面和游戏 App 使用随包图标，后续仍可补齐缓存。
 
 /// 官方游戏图标获取与转换。
 public actor GameIconProvider {
@@ -41,6 +45,10 @@ public actor GameIconProvider {
 
             struct Display: Decodable {
                 let icon: Image?
+                /// The official Windows shortcut artwork: a multi-size ICO
+                /// up to 256×256. Preferred over the small promotional
+                /// `icon` PNG so every game gets the same app-icon source.
+                let shortcut: Image?
 
                 struct Image: Decodable {
                     let url: String?
@@ -57,8 +65,13 @@ public actor GameIconProvider {
     private let fileSystemRepository: GameFileSystemRepository
     private let logWriter: LogWriter
 
-    /// 一次运行内缓存 `biz → 图标 URL`，避免每个游戏都拉一次列表。
-    private var cachedIconURLs: [Region: [String: String]] = [:]
+    /// One API read per region per launch. `raw` is the launcher-UI artwork,
+    /// `dock` is the official shortcut artwork used for the rounded bundle icon.
+    private struct IconSources {
+        let raw: URL?
+        let dock: URL?
+    }
+    private var cachedIconSources: [Region: [String: IconSources]] = [:]
 
     public init(
         networkProvider: NetworkDownloadProvider,
@@ -74,8 +87,10 @@ public actor GameIconProvider {
 
     // MARK: - Provisioning
 
-    /// 确保该游戏在缓存目录里有一份官方 `.icns`；已存在则直接返回。
-    /// - Returns: 缓存文件的 URL（成功或已存在时），失败返回 nil。
+    /// Ensures both icon artifacts exist for the game: the original square
+    /// artwork for the launcher UI and the rounded macOS-grid artwork for the
+    /// Dock/Finder app bundle. Each is skipped when already usable.
+    /// - Returns: the launcher-UI cache URL when usable, else the Dock cache.
     @discardableResult
     public func provisionIcon(
         for gameType: GameType,
@@ -88,18 +103,17 @@ public actor GameIconProvider {
         } else {
             rootURL = await defaultAssetRootURL()
         }
-        let destinationURL = GameIconAssets.cacheURL(
-            for: gameType,
-            assetRootURL: rootURL
-        )
-        if GameIconAssets.isUsable(destinationURL) {
-            return destinationURL
+        let rawDestination = GameIconAssets.cacheURL(for: gameType, assetRootURL: rootURL)
+        let dockDestination = GameIconAssets.dockCacheURL(for: gameType, assetRootURL: rootURL)
+        if GameIconAssets.isUsable(rawDestination) && GameIconAssets.isUsable(dockDestination) {
+            return rawDestination
         }
 
         let region = Self.region(for: gameType, installPath: installPath)
         let biz = Self.biz(for: gameType, region: region)
         do {
-            guard let iconURL = try await iconURL(for: biz, region: region) else {
+            guard let sources = try await iconSources(for: biz, region: region),
+                  sources.raw != nil || sources.dock != nil else {
                 await logWriter.record(.init(
                     level: .warning,
                     module: "GameIconProvider",
@@ -112,17 +126,14 @@ public actor GameIconProvider {
                 ))
                 return nil
             }
-            let data = try await networkProvider.requestData(from: iconURL)
-            guard !data.isEmpty else { throw NetworkDownloadProvider.NetworkError.serviceUnavailable(L10n.text("空图标响应")) }
-
-            let temporaryDirectory = FileManager.default.temporaryDirectory
-                .appendingPathComponent("MiPlayIcon-\(UUID().uuidString)", isDirectory: true)
-            defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
-            try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
-            let pngURL = temporaryDirectory.appendingPathComponent("icon.png")
-            try data.write(to: pngURL, options: .atomic)
-
-            try await convertToICNS(pngURL: pngURL, destinationURL: destinationURL, workDirectory: temporaryDirectory)
+            if !GameIconAssets.isUsable(rawDestination), let raw = sources.raw {
+                try await downloadIcon(from: raw, to: rawDestination, standardGrid: false)
+            }
+            if !GameIconAssets.isUsable(dockDestination), let dock = sources.dock ?? sources.raw {
+                try await downloadIcon(from: dock, to: dockDestination, standardGrid: true)
+            }
+            let rawUsable = GameIconAssets.isUsable(rawDestination)
+            let dockUsable = GameIconAssets.isUsable(dockDestination)
             await logWriter.record(.init(
                 level: .info,
                 module: "GameIconProvider",
@@ -131,9 +142,10 @@ public actor GameIconProvider {
                 phase: "completed",
                 result: "completed",
                 messageCode: "icon.provisioned",
-                fields: ["assetSize": String(data.count)]
+                fields: ["rawUsable": String(rawUsable), "dockUsable": String(dockUsable)]
             ))
-            return destinationURL
+            if rawUsable { return rawDestination }
+            return dockUsable ? dockDestination : nil
         } catch {
             await logWriter.record(.init(
                 level: .warning,
@@ -147,6 +159,38 @@ public actor GameIconProvider {
             ))
             return nil
         }
+    }
+
+    /// Downloads one artwork URL and writes an `.icns`. `standardGrid` renders
+    /// the macOS rounded grid (Dock/Finder); otherwise the square artwork is
+    /// converted as-is for the launcher UI.
+    private func downloadIcon(from url: URL, to destination: URL, standardGrid: Bool) async throws {
+        let data = try await networkProvider.requestData(from: url)
+        guard !data.isEmpty else { throw NetworkDownloadProvider.NetworkError.serviceUnavailable(L10n.text("空图标响应")) }
+        let temporaryDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MiPlayIcon-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+        try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
+        let downloadURL = temporaryDirectory.appendingPathComponent("download")
+        try data.write(to: downloadURL, options: .atomic)
+        let sourcePNG = temporaryDirectory.appendingPathComponent("source.png")
+        _ = try await processManager.launchAndWait(
+            executablePath: "/usr/bin/sips",
+            arguments: ["-s", "format", "png", downloadURL.path, "--out", sourcePNG.path],
+            timeout: 30
+        )
+        guard FileManager.default.fileExists(atPath: sourcePNG.path) else {
+            throw NetworkDownloadProvider.NetworkError.serviceUnavailable(L10n.text("图标格式不受支持"))
+        }
+        let iconPNG: URL
+        if standardGrid {
+            let standardPNG = temporaryDirectory.appendingPathComponent("standard.png")
+            try Self.renderStandardIcon(sourcePNG: sourcePNG, destinationURL: standardPNG)
+            iconPNG = standardPNG
+        } else {
+            iconPNG = sourcePNG
+        }
+        try await convertToICNS(pngURL: iconPNG, destinationURL: destination, workDirectory: temporaryDirectory)
     }
 
     private func defaultAssetRootURL() async -> URL {
@@ -197,29 +241,78 @@ public actor GameIconProvider {
         return candidates.first { $0.hasSuffix(suffix) } ?? gameType.definition.mainlandBiz
     }
 
-    private func iconURL(for biz: String, region: Region) async throws -> URL? {
-        if let cached = cachedIconURLs[region]?[biz] {
-            return URL(string: cached)
+    private func iconSources(for biz: String, region: Region) async throws -> IconSources? {
+        if let cached = cachedIconSources[region]?[biz] {
+            return cached
         }
         let data = try await networkProvider.requestData(from: region.gamesListURL)
         let response = try JSONDecoder().decode(GamesResponse.self, from: data)
         guard response.retcode == 0, let games = response.data?.games else {
             throw NetworkDownloadProvider.NetworkError.serviceUnavailable(L10n.text("游戏列表响应异常"))
         }
-        var map: [String: String] = [:]
+        var map: [String: IconSources] = [:]
         for game in games {
-            if let url = game.display?.icon?.url {
-                map[game.biz] = url
-            }
+            map[game.biz] = IconSources(
+                raw: game.display?.icon?.url.flatMap { URL(string: $0) },
+                dock: (game.display?.shortcut?.url ?? game.display?.icon?.url)
+                    .flatMap { URL(string: $0) }
+            )
         }
-        cachedIconURLs[region] = map
-        return map[biz].flatMap { URL(string: $0) }
+        cachedIconSources[region] = map
+        return map[biz]
+    }
+
+    // MARK: - Standard icon rendering
+
+    /// Fits the official artwork inside the macOS app-icon grid: a rounded
+    /// square inset in a transparent 1024×1024 canvas. Preserve the complete
+    /// artwork so logos and lettering at its edges are not clipped.
+    nonisolated static func renderStandardIcon(sourcePNG: URL, destinationURL: URL) throws {
+        let canvas: CGFloat = 1024
+        let contentSide: CGFloat = 824
+        let cornerRadius: CGFloat = 185
+        guard let source = CGImageSourceCreateWithURL(sourcePNG as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let context = CGContext(
+                  data: nil, width: Int(canvas), height: Int(canvas), bitsPerComponent: 8,
+                  bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            throw NetworkDownloadProvider.NetworkError.serviceUnavailable(L10n.text("图标解码失败"))
+        }
+        context.clear(CGRect(x: 0, y: 0, width: canvas, height: canvas))
+        let content = CGRect(
+            x: (canvas - contentSide) / 2, y: (canvas - contentSide) / 2,
+            width: contentSide, height: contentSide
+        )
+        context.addPath(CGPath(
+            roundedRect: content, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil
+        ))
+        context.clip()
+        let scale = min(
+            content.width / CGFloat(image.width),
+            content.height / CGFloat(image.height)
+        )
+        let size = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+        context.draw(image, in: CGRect(
+            x: content.midX - size.width / 2, y: content.midY - size.height / 2,
+            width: size.width, height: size.height
+        ))
+        guard let output = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(
+                  destinationURL as CFURL, "public.png" as CFString, 1, nil
+              ) else {
+            throw NetworkDownloadProvider.NetworkError.serviceUnavailable(L10n.text("图标编码失败"))
+        }
+        CGImageDestinationAddImage(destination, output, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw NetworkDownloadProvider.NetworkError.serviceUnavailable(L10n.text("图标写入失败"))
+        }
     }
 
     // MARK: - ICNS conversion
 
-    /// PNG → `.icns`：`sips` 生成 `AppIcon.iconset` 各档尺寸，`iconutil` 打包。
-    /// 官方接口的图标是 96×96，大尺寸档位由 sips 放大（Dock/强制退出使用 32–128pt）。
+    /// Standard 1024 PNG → `.icns`：`sips` 生成各档尺寸，`iconutil` 打包。
     private func convertToICNS(pngURL: URL, destinationURL: URL, workDirectory: URL) async throws {
         let iconsetURL = workDirectory.appendingPathComponent("AppIcon.iconset", isDirectory: true)
         try FileManager.default.createDirectory(at: iconsetURL, withIntermediateDirectories: true)

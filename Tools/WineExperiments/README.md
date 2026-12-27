@@ -1,6 +1,25 @@
 # Wine 版本与验证记录
 
-在「设置 → Wine 环境 → Wine 版本」全局选择 11.0-1 或 WineForge 11.22 x86_64。每款游戏分别保存图形后端和版本对应的 Wine prefix。切换版本从下一次启动生效。WineForge 首次使用时会自动下载。旧 ARM64 实验版仅保留退出恢复所需的兼容代码和已有环境。
+在 MiPlay 的「设置 → Wine 环境 → Wine 版本」中选择 WineForge 或 [ARM Wine + CrossArch（实验性）](../../Docs/05-implementation/crossarch.md)。选择对所有游戏生效，下次启动时应用。每款游戏分别保存图形后端和版本对应的 Wine prefix。
+
+## CrossOver Preview 源码复查
+
+见[原神与 CrossOver Preview 20261211 源码对照](../../Docs/01-research/crossover-preview-20261211.md)。以下命令从项目根目录执行，使用 Python 3.9 及以上、Git 和带 UBSan 的 Clang。只处理离线输入和临时副本，不启动 Wine、MiPlay 或游戏。
+
+- `RELEASE` 目录放置 [MacGameFix v2.1.0](https://github.com/MathiasKowoll/MacGameFix/releases/tag/v2.1.0) 的 `wine-source-crossover-preview-20261211.tar.xz`、`catalog.json`、`modules.json` 和 `plugins.json`。
+- `MGF` 指向该标签的仓库，包含构建产物和补丁。`WINE_1123` 指向 [wine-mirror 的 wine-11.23 源码归档](https://github.com/wine-mirror/wine/archive/refs/tags/wine-11.23.tar.gz)。
+- `MS_WINE` 指向含有 [MetalSharp 16 的 Wine 提交](https://github.com/metalsharp/MetalSharp-Wine/tree/00e93fb8c0536e968f4edb462bc8892fcf0d4d9e) 的 Git 仓库，脚本读取固定 Git 对象，不使用工作区的改动。仅审计 CrossOver 归档和清单时，可省略两个可选参数。
+
+```sh
+python3 -B Tools/WineExperiments/audit_crossover.py "$RELEASE" "$MGF" \
+  --upstream "$WINE_1123" --metalsharp-wine "$MS_WINE"
+python3 -B Tools/WineExperiments/MetalSharp16/test_patches.py "$MS_WINE"
+python3 -B Tools/WineCompatibility/arm_modules.py
+```
+
+第一项验证归档、补丁组和发布摘要。第二项在临时目录共同应用 DualSense、浏览器、共享窗口和定时器补丁，从提交中提取函数比较修改前后的行为。测试用替身代替窗口消息和 Wine 服务器。第三项只读校验仓库中七个 ARM 模块的架构和 SHA-256。`--record` 供驱动构建脚本在产物完成后刷新自己负责的条目。
+
+`MetalSharp16/metalsharp-shm-flush.patch` 和 `MetalSharp16/threadpool-idle-timer.patch` 是独立的 Wine 核心候选补丁。六模块驱动脚本会关闭部分 Wine 依赖，不能用于生成替代的 `win32u.so` 或 `ntdll.dll`。这两项需要单独使用[同版完整构建配置](https://github.com/metalsharp/MetalSharp-Wine/blob/v16.0/scripts/build-wine.sh)，核对依赖、导出、服务端协议与签名后再做受控验证。MiPlay 当前没有自动部署它们。
 
 ## Wine 存储测量
 
@@ -136,3 +155,5 @@ env MallocSpaceEfficient=1 "$probe_dir/allocator_probe"
 ```
 
 在 M1 Pro、macOS 27.3 上交错运行各四次，工作集峰值均约 147 MiB。最后一次释放后 100 ms 的物理占用中位数从 70.35 MiB 降至 1.78 MiB，八轮分配与释放的总耗时中位数从 0.072 秒升至 0.237 秒。另用同一独立 prefix 和 ARM64 DXMT 交错运行四次合成 D3D11 程序，每次完成 240 次呈现。两轮各自内存中位数的平均值从 80.0 MiB 降到 76.5 MiB，四轮耗时均在 8.2–8.4 秒。实际游戏仍需以相同 Wine、画质和场景重新采集。
+
+[CrossOver Preview 20261211 独立 ARM Wine 构建与签名说明](CrossOverPreview/README.md)（仅开发验证）。

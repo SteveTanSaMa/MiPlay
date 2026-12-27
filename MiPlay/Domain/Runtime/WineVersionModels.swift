@@ -8,7 +8,8 @@ import Foundation
 // Source: Architecture Design -> Service Contract -> WineVersionManager
 // Source: Architecture Design -> Domain Model -> ManagedWineRuntime
 
-/// Fixed runtime catalog information retained for the setup projection.
+/// SwiftUI uses the stable ID for row identity. Keep synthesized value equality
+/// so Observation also detects installation and selection changes.
 public struct WineVersionInfo: Sendable, Identifiable, Hashable {
     public let id: String
     public let tagName: String
@@ -49,14 +50,6 @@ public struct WineVersionInfo: Sendable, Identifiable, Hashable {
         self.expectedSHA256 = expectedSHA256
         self.isDownloaded = isDownloaded
         self.isSelected = isSelected
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-    }
-
-    public static func == (lhs: WineVersionInfo, rhs: WineVersionInfo) -> Bool {
-        lhs.id == rhs.id
     }
 }
 

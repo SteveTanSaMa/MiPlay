@@ -155,6 +155,7 @@ public actor FileIntegrityVerifier {
         gameType: GameType,
         installPath: String?,
         expectedVersion: String? = nil,
+        expectedExecutable: String? = nil,
         forceFullScan: Bool = false,
         progress: (@Sendable (Double?) async -> Void)? = nil
     ) async throws -> VerificationResult {
@@ -184,7 +185,8 @@ public actor FileIntegrityVerifier {
             let cache = await fileSystemRepository.appSupportDirectory().appendingPathComponent("IntegrityCache", isDirectory: true)
             let result = try await InstalledPackageIntegrityVerifier.verify(
                 gameType: gameType, root: URL(fileURLWithPath: path, isDirectory: true),
-                expectedVersion: expectedVersion, cacheDirectory: cache, forceFullScan: forceFullScan, progress: progress
+                expectedVersion: expectedVersion, expectedExecutable: expectedExecutable,
+                cacheDirectory: cache, forceFullScan: forceFullScan, progress: progress
             )
             return await report(result, for: gameType)
         }

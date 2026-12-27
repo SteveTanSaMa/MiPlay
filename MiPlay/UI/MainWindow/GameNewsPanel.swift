@@ -5,6 +5,8 @@ struct GameNewsPanel: View {
     let game: GameType
     let imageCache: NewsBannerImageCache
     @State private var model: GameNewsViewModel
+    @State private var hoveredPostID: GameNews.Post.ID?
+    @State private var showsPostTooltip = false
     @Environment(\.openURL) private var openURL
 
     // Wide enough for the native 17pt overlay scroller plus a small text gap.
@@ -39,6 +41,14 @@ struct GameNewsPanel: View {
         .modifier(DarkGlassSurface(interactive: false, samplingTopInset: hasVisibleBanner ? 160 : 0))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.text("%@游戏新闻", game.displayName))
+        .onChange(of: game) { _, _ in clearPostTooltip() }
+        .onChange(of: model.category) { _, _ in clearPostTooltip() }
+        .task(id: hoveredPostID) {
+            guard let id = hoveredPostID else { return }
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            guard !Task.isCancelled, hoveredPostID == id else { return }
+            showsPostTooltip = true
+        }
         .task(id: game) {
             await model.load(for: game)
         }
@@ -74,6 +84,19 @@ struct GameNewsPanel: View {
                                 return .handled
                             }
                             .foregroundStyle(.primary)
+                            .anchorPreference(key: NewsTitleTooltip.Preference.self, value: .bounds) { bounds in
+                                guard showsPostTooltip, hoveredPostID == post.id else { return nil }
+                                return NewsTitleTooltip(title: post.title, rowBounds: bounds)
+                            }
+                            .onHover { inside in
+                                if inside {
+                                    guard hoveredPostID != post.id else { return }
+                                    showsPostTooltip = false
+                                    hoveredPostID = post.id
+                                } else if hoveredPostID == post.id {
+                                    clearPostTooltip()
+                                }
+                            }
                             .accessibilityLabel(post.title)
                             .accessibilityValue(post.date)
                             .accessibilityHint(L10n.text("在默认浏览器中打开"))
@@ -87,6 +110,9 @@ struct GameNewsPanel: View {
                 .contentMargins(.trailing, 0, for: .scrollIndicators)
                 .padding(.trailing, -horizontalInset)
                 .scrollDisabled(posts.count <= 3)
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, _ in
+                    clearPostTooltip()
+                }
                 .id("\(game.rawValue)-\(model.category.rawValue)")
             }
         } else if model.state == .failed {
@@ -97,6 +123,11 @@ struct GameNewsPanel: View {
         }
     }
 
+    private func clearPostTooltip() {
+        showsPostTooltip = false
+        hoveredPostID = nil
+    }
+
     private func statusRow(_ text: String, symbol: String) -> some View {
         Label {
             Text(text).modifier(AdaptiveForegroundProtection(isText: true))
@@ -105,6 +136,38 @@ struct GameNewsPanel: View {
         }
         .font(.system(size: 14)).foregroundStyle(.secondary)
         .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+    }
+}
+
+struct NewsTitleTooltip: View {
+    let title: String
+    let rowBounds: Anchor<CGRect>
+
+    var body: some View {
+        GeometryReader { geometry in
+            let row = geometry[rowBounds]
+            Text(title)
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.regularMaterial, in: .rect(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.primary.opacity(0.15)))
+                .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
+                .frame(width: row.width, height: max(0, row.minY - 5), alignment: .bottomLeading)
+                .offset(x: row.minX)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    struct Preference: PreferenceKey {
+        static let defaultValue: NewsTitleTooltip? = nil
+
+        static func reduce(value: inout NewsTitleTooltip?, nextValue: () -> NewsTitleTooltip?) {
+            value = nextValue() ?? value
+        }
     }
 }
 
